@@ -608,7 +608,7 @@ pub fn render_topology_canvas(
                 let is_real = lab.mode == LabMode::RealQemu;
                 let is_vm_node = QemuRuntimeManager::is_vm_node(n);
                 let is_desktop_pc = QemuRuntimeManager::is_desktop_node(n);
-                if n.kind.is_office_device() {
+                if n.is_builtin_office() {
                     actions.push(CanvasAction::OpenOfficePanel(nid));
                 } else if n.kind.is_fiber_device() {
                     actions.push(CanvasAction::OpenPonStatus(nid));
@@ -1155,7 +1155,7 @@ pub fn render_topology_canvas(
                                     });
                                     ui.separator();
                                     if is_real_vm {
-                                        let is_office = node.kind.is_office_device();
+                                        let is_office = node.is_builtin_office();
                                         let is_fiber = node.kind.is_fiber_device();
                                         let is_vm = QemuRuntimeManager::is_vm_node(node);
                                         let is_desktop_pc = QemuRuntimeManager::is_desktop_node(node);
@@ -1695,7 +1695,7 @@ fn draw_node(
 
     // Subtitle line (QEMU image / Office Live Device / Optical PON / Virtual Switch)
     let is_l2_fabric = node.kind.is_l2_transparent() && !node.kind.is_fiber_device() && node.vm_image_path.is_none();
-    let is_office = node.kind.is_office_device();
+    let is_office = node.is_builtin_office();
     let is_fiber = node.kind.is_fiber_device();
     if view.show.cpu_ram {
         let sub = if is_real_vm {

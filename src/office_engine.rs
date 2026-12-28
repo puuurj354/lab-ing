@@ -999,7 +999,7 @@ impl OfficeDeviceManager {
                     node.default_gateway = desired_gw;
                     changed = true;
                 }
-                if node.kind.is_office_device() && (st.dirty || node.office_data.is_none()) {
+                if node.is_builtin_office() && (st.dirty || node.office_data.is_none()) {
                     let persisted = st.to_persisted();
                     if node.office_data.as_ref() != Some(&persisted) {
                         node.office_data = Some(persisted);
@@ -1015,7 +1015,7 @@ impl OfficeDeviceManager {
     pub fn canvas_activity_snapshot(&self, lab: &Lab, now_secs: f64) -> HashMap<u32, OfficeCanvasActivity> {
         let mut out = HashMap::new();
         for n in &lab.nodes {
-            if !n.kind.is_office_device() || n.state != crate::model::NodeState::Running {
+            if !n.is_builtin_office() || n.state != crate::model::NodeState::Running {
                 continue;
             }
             if let Some(st_arc) = self.states.get(&n.id) {

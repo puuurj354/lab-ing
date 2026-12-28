@@ -9,7 +9,8 @@ use crate::office_panel::{render_office_device_panels, OfficePanelUiState};
 use crate::pages::*;
 use crate::pro_tools::{render_pro_tool_windows, ProToolsUiState};
 use crate::qemu_engine::{
-    infer_kind_from_filename, AsyncFilePicker, FilePickResult, FilePickerContext, QemuRuntimeManager,
+    build_office_vm_provision_script, infer_kind_from_filename, AsyncFilePicker, FilePickResult,
+    FilePickerContext, QemuRuntimeManager,
 };
 use crate::sim::{compute_routing_summary, generate_capture_frames, simulate_ping, simulate_traceroute};
 use crate::theme::{apply_theme, badge, primary_button, subtle_button, ThemeMode, ThemePalette};
@@ -418,6 +419,8 @@ impl LabingApp {
                     self.add_node_modal.open = true;
                     self.add_node_modal.name_prefix.clear();
                     self.add_node_modal.selected_image_path = None;
+                    self.add_node_modal.use_fabric_switch = self.add_node_modal.kind == NodeKind::Switch;
+                    self.add_node_modal.use_builtin_office = self.add_node_modal.kind.is_office_device();
                 }
                 CanvasAction::OpenConsole(nid) => {
                     self.open_or_focus_console(nid);
@@ -506,7 +509,12 @@ impl LabingApp {
                     self.pro.nmap.source_node_id = src_opt;
                 }
                 CanvasAction::OpenOfficePanel(nid) => {
+                    let is_real = self.active_lab().map(|l| l.mode == LabMode::RealQemu).unwrap_or(false);
                     if let Some(n) = self.active_lab().and_then(|l| l.node(nid)).cloned() {
+                        if is_real && n.is_real_vm_office() {
+                            self.login_info_node_id = Some(nid);
+                            continue;
+                        }
                         let st_arc = self.office_mgr.ensure_state(&n);
                         if !self.office_panels.contains_key(&nid) {
                             if let Ok(st) = st_arc.lock() {
@@ -605,7 +613,7 @@ impl LabingApp {
                     let is_office = self
                         .active_lab()
                         .and_then(|l| l.node(nid))
-                        .map(|n| n.kind.is_office_device())
+                        .map(|n| n.is_builtin_office())
                         .unwrap_or(false);
                     let is_fiber = self
                         .active_lab()
@@ -931,7 +939,7 @@ impl LabingApp {
                             let mut built_in_started = 0usize;
                             let mut first_err: Option<String> = None;
                             for n in &lab_snap.nodes {
-                                if n.kind.is_office_device() {
+                                if n.is_builtin_office() {
                                     match self.office_mgr.start_device(
                                         n,
                                         std::sync::Arc::clone(&self.qemu.fabric),
@@ -1868,36 +1876,108 @@ impl LabingApp {
                             ui.label(RichText::new("HOST ACCESS PORTS").size(10.5).strong().color(p.fg_dim));
                             ui.separator();
                             egui::Grid::new("unified_ports_grid").striped(true).spacing([14.0, 5.0]).show(ui, |ui| {
-                                if show_winbox {
-                                    let wb_addr = format!("127.0.0.1:{wb}");
-                                    ui.label(RichText::new("WinBox").strong());
-                                    ui.label(RichText::new(&wb_addr).monospace().color(p.primary));
+                                if let Some(op) = node.office_vm_ports() {
+                                    let ssh_user = creds.username.split_whitespace().next().unwrap_or("ubuntu");
+                                    let ssh_cmd = format!("ssh -p {} {}@127.0.0.1", op.ssh, ssh_user);
+                                    ui.label(RichText::new("SSH").strong());
+                                    ui.label(RichText::new(&ssh_cmd).monospace().color(p.primary));
                                     if ui.small_button("Copy").clicked() {
-                                        ctx.copy_text(wb_addr);
-                                        copied_msg = Some("Copied WinBox address".to_string());
+                                        ctx.copy_text(ssh_cmd);
+                                        copied_msg = Some("Copied SSH command".to_string());
                                     }
                                     ui.end_row();
-                                }
 
-                                let ssh_user = creds.username.split_whitespace().next().unwrap_or("admin");
-                                let ssh_cmd = format!("ssh -p {ssh} {ssh_user}@127.0.0.1");
-                                ui.label(RichText::new("SSH").strong());
-                                ui.label(RichText::new(&ssh_cmd).monospace().color(p.primary));
-                                if ui.small_button("Copy").clicked() {
-                                    ctx.copy_text(ssh_cmd);
-                                    copied_msg = Some("Copied SSH command".to_string());
-                                }
-                                ui.end_row();
+                                    match node.kind {
+                                        NodeKind::Printer => {
+                                            let cups_url = format!("http://127.0.0.1:{}", op.web);
+                                            ui.label(RichText::new("CUPS / IPP").strong());
+                                            ui.label(RichText::new(&cups_url).monospace().color(p.primary));
+                                            if ui.small_button("Copy").clicked() {
+                                                ctx.copy_text(cups_url);
+                                                copied_msg = Some("Copied CUPS Web URL".to_string());
+                                            }
+                                            ui.end_row();
 
-                                if show_web {
-                                    let web_url = format!("http://127.0.0.1:{web}");
-                                    ui.label(RichText::new("Web UI").strong());
-                                    ui.label(RichText::new(&web_url).monospace().color(p.primary));
+                                            let raw_cmd = format!("echo 'Lab-ing Test Print' | nc 127.0.0.1 {}", op.service_primary);
+                                            ui.label(RichText::new("JetDirect 9100").strong());
+                                            ui.label(RichText::new(&raw_cmd).monospace().color(p.accent));
+                                            if ui.small_button("Copy").clicked() {
+                                                ctx.copy_text(raw_cmd);
+                                                copied_msg = Some("Copied JetDirect print command".to_string());
+                                            }
+                                            ui.end_row();
+
+                                            let http_url = format!("http://127.0.0.1:{}", op.service_secondary);
+                                            ui.label(RichText::new("Spool HTTP").strong());
+                                            ui.label(RichText::new(&http_url).monospace().color(p.info));
+                                            if ui.small_button("Copy").clicked() {
+                                                ctx.copy_text(http_url);
+                                                copied_msg = Some("Copied HTTP Spool URL".to_string());
+                                            }
+                                            ui.end_row();
+                                        }
+                                        NodeKind::Nas => {
+                                            let web_url = format!("http://127.0.0.1:{}", op.web);
+                                            ui.label(RichText::new("NAS Web / HTTP").strong());
+                                            ui.label(RichText::new(&web_url).monospace().color(p.primary));
+                                            if ui.small_button("Copy").clicked() {
+                                                ctx.copy_text(web_url);
+                                                copied_msg = Some("Copied NAS Web URL".to_string());
+                                            }
+                                            ui.end_row();
+
+                                            let smb_url = format!("smb://127.0.0.1:{}/public", op.service_primary);
+                                            ui.label(RichText::new("Samba SMB").strong());
+                                            ui.label(RichText::new(&smb_url).monospace().color(p.accent));
+                                            if ui.small_button("Copy").clicked() {
+                                                ctx.copy_text(smb_url);
+                                                copied_msg = Some("Copied SMB share URI".to_string());
+                                            }
+                                            ui.end_row();
+
+                                            let nfs_addr = format!("127.0.0.1:{}", op.service_secondary);
+                                            ui.label(RichText::new("NFS").strong());
+                                            ui.label(RichText::new(&nfs_addr).monospace().color(p.info));
+                                            if ui.small_button("Copy").clicked() {
+                                                ctx.copy_text(nfs_addr);
+                                                copied_msg = Some("Copied NFS address".to_string());
+                                            }
+                                            ui.end_row();
+                                        }
+                                        _ => {}
+                                    }
+                                } else {
+                                    if show_winbox {
+                                        let wb_addr = format!("127.0.0.1:{wb}");
+                                        ui.label(RichText::new("WinBox").strong());
+                                        ui.label(RichText::new(&wb_addr).monospace().color(p.primary));
+                                        if ui.small_button("Copy").clicked() {
+                                            ctx.copy_text(wb_addr);
+                                            copied_msg = Some("Copied WinBox address".to_string());
+                                        }
+                                        ui.end_row();
+                                    }
+
+                                    let ssh_user = creds.username.split_whitespace().next().unwrap_or("admin");
+                                    let ssh_cmd = format!("ssh -p {ssh} {ssh_user}@127.0.0.1");
+                                    ui.label(RichText::new("SSH").strong());
+                                    ui.label(RichText::new(&ssh_cmd).monospace().color(p.primary));
                                     if ui.small_button("Copy").clicked() {
-                                        ctx.copy_text(web_url);
-                                        copied_msg = Some("Copied Web URL".to_string());
+                                        ctx.copy_text(ssh_cmd);
+                                        copied_msg = Some("Copied SSH command".to_string());
                                     }
                                     ui.end_row();
+
+                                    if show_web {
+                                        let web_url = format!("http://127.0.0.1:{web}");
+                                        ui.label(RichText::new("Web UI").strong());
+                                        ui.label(RichText::new(&web_url).monospace().color(p.primary));
+                                        if ui.small_button("Copy").clicked() {
+                                            ctx.copy_text(web_url);
+                                            copied_msg = Some("Copied Web URL".to_string());
+                                        }
+                                        ui.end_row();
+                                    }
                                 }
 
                                 if let Some(vp) = vm_info.as_ref().and_then(|i| i.vnc_port) {
@@ -1911,6 +1991,20 @@ impl LabingApp {
                                     ui.end_row();
                                 }
                             });
+                            if node.is_real_vm_office() {
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if node.kind == NodeKind::Nas {
+                                        badge(ui, "3× 2 GB RAID Bays (/dev/vdb–vdd)", p.accent, p.tint(p.accent, 24));
+                                    } else {
+                                        badge(ui, "Cloud-init CUPS + JetDirect 9100", p.accent, p.tint(p.accent, 24));
+                                    }
+                                    if subtle_button(ui, p, "Copy Provision Script", false).clicked() {
+                                        ctx.copy_text(build_office_vm_provision_script(node.kind, &node.name));
+                                        copied_msg = Some("Copied guest provisioning script to clipboard".to_string());
+                                    }
+                                });
+                            }
                         }
 
                         ui.add_space(10.0);
@@ -1925,7 +2019,7 @@ impl LabingApp {
 
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
-                            if node.kind.is_office_device() {
+                            if node.is_builtin_office() {
                                 if primary_button(ui, p, "Open Device Panel").clicked() {
                                     launch_office_panel = true;
                                 }
@@ -2331,6 +2425,7 @@ impl eframe::App for LabingApp {
                                     self.add_node_modal.cpus = added.recommended_cpus;
                                     self.add_node_modal.ports = added.recommended_ports;
                                     self.add_node_modal.use_fabric_switch = false;
+                                    self.add_node_modal.use_builtin_office = false;
                                     self.set_toast(format!("Uploaded & selected '{}'", added.label), now);
                                 }
                                 Err(e) => self.set_toast(e, now),

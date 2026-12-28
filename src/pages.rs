@@ -105,6 +105,7 @@ pub struct AddNodeModalState {
     pub cpus: u8,
     pub selected_image_path: Option<String>,
     pub use_fabric_switch: bool,
+    pub use_builtin_office: bool,
 }
 
 impl Default for AddNodeModalState {
@@ -119,6 +120,7 @@ impl Default for AddNodeModalState {
             cpus: 1,
             selected_image_path: None,
             use_fabric_switch: true,
+            use_builtin_office: true,
         }
     }
 }
@@ -631,7 +633,15 @@ fn render_qemu_bulk_page(
                         RichText::new(
                             n.vm_image_label
                                 .as_deref()
-                                .unwrap_or(if QemuRuntimeManager::is_vm_node(n) { "Auto" } else { "L2 Fabric" }),
+                                .unwrap_or(if QemuRuntimeManager::is_vm_node(n) {
+                                    "Auto"
+                                } else if n.is_builtin_office() {
+                                    "Built-in Office"
+                                } else if n.kind.is_fiber_device() {
+                                    "Optical PON"
+                                } else {
+                                    "L2 Fabric"
+                                }),
                         )
                         .size(11.5),
                     );
@@ -653,7 +663,14 @@ fn render_qemu_bulk_page(
                         ui.label(RichText::new(format!(":{}", n.management_port() + 1)).monospace().color(p.fg_dim));
                         ui.label(RichText::new("Offline").size(11.0).color(p.fg_dim));
                     } else {
-                        badge(ui, "L2 Bridge", p.info, p.tint(p.info, 24));
+                        let non_vm_lbl = if n.is_builtin_office() {
+                            "Office Live"
+                        } else if n.kind.is_fiber_device() {
+                            "Optical PON"
+                        } else {
+                            "L2 Bridge"
+                        };
+                        badge(ui, non_vm_lbl, p.info, p.tint(p.info, 24));
                         ui.label("—");
                         ui.label("—");
                         ui.label("—");
@@ -1443,6 +1460,8 @@ pub fn render_images_page(
                             NodeKind::WifiAp,
                             NodeKind::Server,
                             NodeKind::Pc,
+                            NodeKind::Printer,
+                            NodeKind::Nas,
                         ] {
                             ui.selectable_value(&mut custom_img.kind, k, k.label());
                         }
@@ -1831,12 +1850,17 @@ pub fn render_add_node_modal(
     }
     let is_real_vm = lab.mode == LabMode::RealQemu;
 
-    // Strict category-matched disk images
-    let matching_imgs = qemu.host.images_for_kind(modal.kind);
+    // Category-matched disk images (Printer/NAS can also reuse Linux Server images!)
+    let matching_imgs = if modal.kind.supports_real_vm_office() {
+        qemu.host.images_for_office_vm(modal.kind)
+    } else {
+        qemu.host.images_for_kind(modal.kind)
+    };
     let is_pure_fabric = matches!(modal.kind, NodeKind::Hub | NodeKind::Internet)
-        || modal.kind.is_office_device()
         || modal.kind.is_fiber_device()
-        || (modal.kind == NodeKind::Switch && modal.use_fabric_switch);
+        || (modal.kind == NodeKind::Switch && modal.use_fabric_switch)
+        || (modal.kind.is_office_device()
+            && (!modal.kind.supports_real_vm_office() || modal.use_builtin_office));
 
     // Ensure selected_image_path always belongs to the current Device Type (never stale/irrelevant!)
     if is_real_vm && !is_pure_fabric {
@@ -1887,6 +1911,7 @@ pub fn render_add_node_modal(
                             for &k in *kinds {
                                 if ui.selectable_value(&mut modal.kind, k, k.label()).clicked() {
                                     modal.use_fabric_switch = k == NodeKind::Switch;
+                                    modal.use_builtin_office = k.is_office_device();
                                     modal.selected_image_path = None;
                                     if is_real_vm {
                                         if matches!(k, NodeKind::Hub | NodeKind::Internet)
@@ -1922,6 +1947,93 @@ pub fn render_add_node_modal(
                     if matches!(modal.kind, NodeKind::Hub | NodeKind::Internet) {
                         ui.label("Runtime:");
                         badge(ui, "Built-in Virtual Network (0 MB)", p.info, p.tint(p.info, 26));
+                        ui.end_row();
+                    } else if modal.kind.supports_real_vm_office() {
+                        ui.label("Engine Mode:");
+                        ui.vertical(|ui| {
+                            let cur_office_label = if modal.use_builtin_office {
+                                "Built-in Engine (0 MB, Instant)".to_string()
+                            } else {
+                                matching_imgs
+                                    .iter()
+                                    .find(|i| Some(i.path.to_string_lossy().to_string()) == modal.selected_image_path)
+                                    .map(|i| format!("[Real VM] {} ({} MB)", i.label, i.size_mb))
+                                    .unwrap_or_else(|| "Select Linux / appliance .qcow2…".to_string())
+                            };
+                            egui::ComboBox::from_id_salt("add_node_office_mode")
+                                .selected_text(cur_office_label)
+                                .width(265.0)
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_label(
+                                            modal.use_builtin_office,
+                                            "Built-in Engine (0 MB, Instant)",
+                                        )
+                                        .clicked()
+                                    {
+                                        modal.use_builtin_office = true;
+                                        modal.selected_image_path = None;
+                                        modal.ram_mb = 0;
+                                        modal.cpus = 1;
+                                        modal.ports = modal.kind.default_ports();
+                                    }
+                                    if !matching_imgs.is_empty() {
+                                        ui.separator();
+                                        ui.label(
+                                            RichText::new("REAL QEMU VM IMAGES")
+                                                .size(9.5)
+                                                .strong()
+                                                .color(p.fg_dim),
+                                        );
+                                    }
+                                    for img in &matching_imgs {
+                                        let pstr = img.path.to_string_lossy().to_string();
+                                        let sel = !modal.use_builtin_office
+                                            && modal.selected_image_path.as_deref() == Some(pstr.as_str());
+                                        let tag = if img.kind == modal.kind {
+                                            format!("[Dedicated] {} ({} MB)", img.label, img.size_mb)
+                                        } else {
+                                            format!("[Linux Base] {} ({} MB)", img.label, img.size_mb)
+                                        };
+                                        if ui.selectable_label(sel, tag).clicked() {
+                                            modal.use_builtin_office = false;
+                                            modal.selected_image_path = Some(pstr);
+                                            modal.ram_mb = img.recommended_ram_mb.max(256);
+                                            modal.cpus = img.recommended_cpus;
+                                            modal.ports = modal.kind.default_ports();
+                                        }
+                                    }
+                                });
+
+                            ui.horizontal(|ui| {
+                                if subtle_button(ui, p, "Upload / Browse .qcow2…", file_picker.active).clicked() {
+                                    if let Err(e) = file_picker.open(FilePickerContext::AddNodeModal) {
+                                        *toast = Some(e);
+                                    }
+                                }
+                                let dl_url = "https://cloud-images.ubuntu.com/";
+                                if subtle_button(ui, p, "Download Ubuntu Cloud…", false)
+                                    .on_hover_text(format!("Open official Linux cloud images: {dl_url}"))
+                                    .clicked()
+                                {
+                                    ui.ctx().open_url(egui::OpenUrl::new_tab(dl_url));
+                                    *toast = Some(format!("Opened {dl_url}"));
+                                }
+                            });
+
+                            if !modal.use_builtin_office {
+                                let hint = match modal.kind {
+                                    NodeKind::Printer => {
+                                        "Real Linux VM · Auto-forwards CUPS/IPP (:631), JetDirect (:9100), SSH (:22) + cloud-init seed"
+                                    }
+                                    NodeKind::Nas => {
+                                        "Real Linux VM · Auto-attaches 3× 2 GB virtual RAID bays (/dev/vdb–vdd) + forwards SMB (:445), HTTP (:80), NFS (:2049)"
+                                    }
+                                    _ => "Real QEMU VM mode",
+                                };
+                                ui.label(RichText::new(hint).size(10.5).color(p.accent));
+                            }
+                        });
                         ui.end_row();
                     } else if modal.kind.is_office_device() {
                         ui.label("Runtime:");

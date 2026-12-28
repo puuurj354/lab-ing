@@ -189,6 +189,18 @@ impl HostQemuInfo {
         self.images.iter().filter(|i| i.kind == kind).collect()
     }
 
+    /// Returns disk images compatible with a Real-VM Office device (Printer/NAS):
+    /// dedicated images tagged for `kind` appear first, followed by Linux `Server` base images.
+    pub fn images_for_office_vm(&self, kind: NodeKind) -> Vec<&DiscoveredImage> {
+        let mut out: Vec<&DiscoveredImage> = self.images.iter().filter(|i| i.kind == kind).collect();
+        for img in &self.images {
+            if img.kind == NodeKind::Server && !out.iter().any(|e| e.path == img.path) {
+                out.push(img);
+            }
+        }
+        out
+    }
+
     pub fn default_image_for(&self, kind: NodeKind) -> Option<&DiscoveredImage> {
         self.images.iter().find(|i| i.kind == kind)
     }
@@ -210,6 +222,10 @@ pub fn infer_kind_from_filename(path: &Path) -> NodeKind {
         .to_lowercase();
     if lower.contains("opnsense") || lower.contains("pfsense") || lower.contains("forti") || lower.contains("sophos") || lower.contains("fw") {
         NodeKind::Firewall
+    } else if lower.contains("printer") || lower.contains("cups") || lower.contains("jetdirect") {
+        NodeKind::Printer
+    } else if lower.contains("truenas") || lower.contains("openmediavault") || lower.contains("omv") || lower.contains("samba") || lower.contains("nas") {
+        NodeKind::Nas
     } else if lower.contains("openwrt") || lower.contains("wifi") || lower.contains("ap") {
         NodeKind::WifiAp
     } else if lower.contains("iosl2") || lower.contains("switch") || lower.contains("ce6800") {
@@ -278,6 +294,8 @@ fn default_hw_for_kind(kind: NodeKind) -> (&'static str, &'static str, u32, u8, 
         NodeKind::Switch => ("e1000", "virtio", 512, 1, 8),
         NodeKind::WifiAp => ("virtio-net-pci", "virtio", 128, 1, 2),
         NodeKind::Server => ("virtio-net-pci", "virtio", 512, 2, 2),
+        NodeKind::Printer => ("virtio-net-pci", "virtio", 512, 1, 1),
+        NodeKind::Nas => ("virtio-net-pci", "virtio", 512, 2, 2),
         NodeKind::Firewall => ("e1000", "virtio", 1024, 2, 4),
         NodeKind::Pc => ("virtio-net-pci", "virtio", 1024, 2, 1),
         _ => ("e1000", "virtio", 256, 1, 2),
@@ -964,8 +982,11 @@ impl QemuRuntimeManager {
     }
 
     pub fn is_vm_node(node: &Node) -> bool {
-        if !node.kind.has_console() || node.kind.is_office_device() || node.kind.is_fiber_device() {
+        if !node.kind.has_console() || node.kind.is_fiber_device() {
             return false;
+        }
+        if node.kind.is_office_device() {
+            return node.is_real_vm_office();
         }
         if node.kind.is_l2_transparent() && node.vm_image_path.is_none() {
             return false;
@@ -1119,6 +1140,7 @@ impl QemuRuntimeManager {
             args.extend(["-display".into(), "none".into()]);
         }
 
+        let mgmt_netdev = build_mgmt_netdev_arg(node);
         args.extend([
             "-drive".into(),
             format!("file={},format=qcow2,if={}", overlay_path.display(), disk_if),
@@ -1129,9 +1151,7 @@ impl QemuRuntimeManager {
             "-qmp".into(),
             format!("unix:{},server=on,wait=off", qmp_sock.display()),
             "-netdev".into(),
-            format!(
-                "user,id=mgmt,hostfwd=tcp:127.0.0.1:{winbox_port}-:8291,hostfwd=tcp:127.0.0.1:{ssh_port}-:22,hostfwd=tcp:127.0.0.1:{web_port}-:80"
-            ),
+            mgmt_netdev,
             "-device".into(),
             format!(
                 "{nic_model},netdev=mgmt,mac=02:4c:ab:{:02x}:{:02x}:00",
@@ -1139,6 +1159,45 @@ impl QemuRuntimeManager {
                 node.id & 0xFF
             ),
         ]);
+
+        // Real-VM Office Device extensions (Printer / NAS):
+        // - Inject fw_cfg role metadata so guests can self-identify cleanly
+        // - Attach 3 thin sparse 2 GB virtual RAID bays for NAS (/dev/vdb, /dev/vdc, /dev/vdd)
+        // - Attach NoCloud (cidata) seed ISO when an ISO builder is available on host
+        if node.is_real_vm_office() {
+            let role = match node.kind {
+                NodeKind::Printer => "printer",
+                NodeKind::Nas => "nas",
+                _ => "office",
+            };
+            args.push("-fw_cfg".into());
+            args.push(format!("name=opt/labing/role,string={role}"));
+            args.push("-fw_cfg".into());
+            args.push(format!(
+                "name=opt/labing/node,string={}",
+                sanitize_path_component(&node.name)
+            ));
+
+            if node.kind == NodeKind::Nas {
+                let bay_disks = ensure_nas_raid_disks(&qemu_img_bin, &vm_dir, node.id)?;
+                for (bay_idx, disk_path) in bay_disks.iter().enumerate() {
+                    args.push("-drive".into());
+                    args.push(format!(
+                        "file={},format=qcow2,if=virtio,serial=NAS-BAY{}",
+                        disk_path.display(),
+                        bay_idx + 1
+                    ));
+                }
+            }
+
+            if let Some(seed_iso) = ensure_office_seed_iso(&vm_dir, node) {
+                args.push("-drive".into());
+                args.push(format!(
+                    "file={},media=cdrom,readonly=on",
+                    seed_iso.display()
+                ));
+            }
+        }
 
         if self.host.kvm_available {
             args.push("-cpu".into());
@@ -1273,6 +1332,16 @@ impl QemuRuntimeManager {
             fs::remove_file(&overlay).map_err(|e| format!("Failed to delete overlay: {e}"))?;
         }
         let _ = fs::remove_file(&backing_meta);
+        // Clean up any Real-VM Office auxiliary storage (NAS RAID bays, cloud-init seed ISO/dir, provision script)
+        for bay in 1..=3 {
+            let bay_path = vm_dir.join(format!("node-{node_id}-bay{bay}.qcow2"));
+            if bay_path.is_file() {
+                let _ = fs::remove_file(&bay_path);
+            }
+        }
+        let _ = fs::remove_file(vm_dir.join(format!("node-{node_id}-seed.iso")));
+        let _ = fs::remove_file(vm_dir.join(format!("node-{node_id}-provision.sh")));
+        let _ = fs::remove_dir_all(vm_dir.join(format!("seed-{node_id}")));
         Ok("Wiped VM disk overlay — next boot starts fresh from base image".to_string())
     }
 
@@ -1918,6 +1987,243 @@ fn format_mac(b: &[u8]) -> String {
     format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", b[0], b[1], b[2], b[3], b[4], b[5])
 }
 
+/// Builds the QEMU `-netdev user,id=mgmt,...` host-forwarding argument for `node`.
+/// Real-VM Printer & NAS nodes forward their dedicated service ports (CUPS/JetDirect or SMB/NFS)
+/// alongside SSH and Web UI using `node.office_vm_ports()`.
+pub fn build_mgmt_netdev_arg(node: &Node) -> String {
+    if let Some(op) = node.office_vm_ports() {
+        match node.kind {
+            NodeKind::Printer => format!(
+                "user,id=mgmt,hostfwd=tcp:127.0.0.1:{}-:22,hostfwd=tcp:127.0.0.1:{}-:631,hostfwd=tcp:127.0.0.1:{}-:9100,hostfwd=tcp:127.0.0.1:{}-:80",
+                op.ssh, op.web, op.service_primary, op.service_secondary
+            ),
+            NodeKind::Nas => format!(
+                "user,id=mgmt,hostfwd=tcp:127.0.0.1:{}-:22,hostfwd=tcp:127.0.0.1:{}-:80,hostfwd=tcp:127.0.0.1:{}-:445,hostfwd=tcp:127.0.0.1:{}-:2049",
+                op.ssh, op.web, op.service_primary, op.service_secondary
+            ),
+            _ => unreachable!("office_vm_ports only returns Some for Printer and NAS"),
+        }
+    } else {
+        let winbox_port = node.management_port();
+        let ssh_port = winbox_port + 1;
+        let web_port = winbox_port + 2;
+        format!(
+            "user,id=mgmt,hostfwd=tcp:127.0.0.1:{winbox_port}-:8291,hostfwd=tcp:127.0.0.1:{ssh_port}-:22,hostfwd=tcp:127.0.0.1:{web_port}-:80"
+        )
+    }
+}
+
+/// Generates an idempotent POSIX shell provisioning script for a Real-VM Printer or NAS guest.
+/// Supports both Debian/Ubuntu (`apt-get`) and Alpine (`apk`) base images.
+pub fn build_office_vm_provision_script(kind: NodeKind, node_name: &str) -> String {
+    let host = sanitize_path_component(node_name).to_lowercase();
+    match kind {
+        NodeKind::Printer => format!(
+            r#"#!/bin/sh
+# Lab-ing Real-VM Network Printer Provisioning Script ({host})
+set -eu
+hostname "{host}" 2>/dev/null || true
+mkdir -p /var/spool/lab-printer
+
+if command -v apt-get >/dev/null 2>&1; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -y || true
+    apt-get install -y cups cups-pdf socat python3 || true
+    cupsctl --remote-admin --remote-any --share-printers 2>/dev/null || true
+    systemctl enable --now cups 2>/dev/null || service cups start || true
+    lpadmin -p LabPrinter -E -v cups-pdf:/ -m lsb/usr/cups-pdf/CUPS-PDF_opt.ppd 2>/dev/null || true
+    lpoptions -d LabPrinter 2>/dev/null || true
+elif command -v apk >/dev/null 2>&1; then
+    apk add --no-cache cups socat python3 || true
+    rc-service cupsd start 2>/dev/null || cupsd || true
+fi
+
+# Start lightweight JetDirect RAW TCP 9100 spooler if port 9100 is not yet bound
+if command -v socat >/dev/null 2>&1 && ! pgrep -f "TCP-LISTEN:9100" >/dev/null 2>&1; then
+    nohup socat -u TCP-LISTEN:9100,reuseaddr,fork SYSTEM:'cat > /var/spool/lab-printer/job-$(date +%Y%m%d-%H%M%S)-$$.raw' >/var/log/jetdirect9100.log 2>&1 &
+fi
+
+# Expose a minimal HTTP status endpoint on port 80 if nothing is bound yet
+if command -v python3 >/dev/null 2>&1 && ! pgrep -f "http.server 80" >/dev/null 2>&1; then
+    nohup python3 -m http.server 80 --directory /var/spool/lab-printer >/var/log/printer-http.log 2>&1 &
+fi
+echo "[Lab-ing] Printer '{host}' ready: CUPS (:631), JetDirect RAW (:9100), Spool HTTP (:80)."
+"#
+        ),
+        NodeKind::Nas => format!(
+            r#"#!/bin/sh
+# Lab-ing Real-VM NAS Storage Provisioning Script ({host})
+set -eu
+hostname "{host}" 2>/dev/null || true
+mkdir -p /srv/nas
+
+if command -v apt-get >/dev/null 2>&1; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -y || true
+    apt-get install -y mdadm samba python3 || true
+elif command -v apk >/dev/null 2>&1; then
+    apk add --no-cache mdadm e2fsprogs samba python3 || true
+fi
+
+# Auto-assemble 3-bay virtual RAID-5 (/dev/vdb, /dev/vdc, /dev/vdd) when attached by QEMU
+if [ -b /dev/vdb ] && [ -b /dev/vdc ] && [ -b /dev/vdd ] && command -v mdadm >/dev/null 2>&1; then
+    if [ ! -b /dev/md0 ]; then
+        mdadm --assemble /dev/md0 /dev/vdb /dev/vdc /dev/vdd 2>/dev/null || \
+        yes | mdadm --create /dev/md0 --level=5 --raid-devices=3 /dev/vdb /dev/vdc /dev/vdd
+    fi
+    if ! blkid /dev/md0 >/dev/null 2>&1; then
+        mkfs.ext4 -F -L LABING_NAS /dev/md0
+    fi
+    mountpoint -q /srv/nas || mount /dev/md0 /srv/nas
+fi
+
+mkdir -p /srv/nas/public /srv/nas/backups /srv/nas/iso
+chmod -R 0777 /srv/nas/public
+
+# Configure Samba guest-accessible share on TCP 445
+if [ -d /etc/samba ]; then
+    cat > /etc/samba/smb.conf <<'EOF'
+[global]
+   workgroup = LABING
+   server string = Lab-ing Real QEMU NAS
+   security = user
+   map to guest = Bad User
+   dns proxy = no
+
+[public]
+   path = /srv/nas/public
+   browsable = yes
+   writable = yes
+   guest ok = yes
+   read only = no
+   force user = root
+EOF
+    systemctl enable --now smbd 2>/dev/null || service smbd restart 2>/dev/null || smbd -D 2>/dev/null || true
+fi
+
+# Expose HTTP directory browser on port 80 if nothing is bound yet
+if command -v python3 >/dev/null 2>&1 && ! pgrep -f "http.server 80" >/dev/null 2>&1; then
+    nohup python3 -m http.server 80 --directory /srv/nas >/var/log/nas-http.log 2>&1 &
+fi
+echo "[Lab-ing] NAS '{host}' ready: RAID-5 (/srv/nas), Samba SMB (:445), HTTP (:80)."
+"#
+        ),
+        _ => format!("#!/bin/sh\necho 'Lab-ing Office VM ({host})'\n"),
+    }
+}
+
+/// Generates NoCloud (`cidata`) `meta-data` and `user-data` files so Ubuntu/Alpine cloud images
+/// automatically run the Lab-ing Printer or NAS provisioning script on first boot.
+pub fn build_office_cloud_init_files(kind: NodeKind, node_name: &str, node_id: u32) -> (String, String) {
+    let host = sanitize_path_component(node_name).to_lowercase();
+    let script = build_office_vm_provision_script(kind, node_name);
+    let indented_script: String = script
+        .lines()
+        .map(|l| format!("      {l}\n"))
+        .collect();
+
+    let meta_data = format!("instance-id: labing-{host}-{node_id}\nlocal-hostname: {host}\n");
+    let user_data = format!(
+        "#cloud-config\nhostname: {host}\nmanage_etc_hosts: true\nwrite_files:\n  - path: /usr/local/bin/labing-provision.sh\n    permissions: '0755'\n    content: |\n{indented_script}runcmd:\n  - [ sh, /usr/local/bin/labing-provision.sh ]\n"
+    );
+    (meta_data, user_data)
+}
+
+/// Ensures 3 thin sparse 2 GB qcow2 data disks exist for a Real-VM NAS (`bay1`..`bay3`).
+fn ensure_nas_raid_disks(qemu_img_bin: &Path, vm_dir: &Path, node_id: u32) -> Result<Vec<PathBuf>, String> {
+    let mut paths = Vec::with_capacity(3);
+    for bay in 1..=3 {
+        let p = vm_dir.join(format!("node-{node_id}-bay{bay}.qcow2"));
+        if !p.is_file() {
+            let out = Command::new(qemu_img_bin)
+                .args(["create", "-f", "qcow2", &p.to_string_lossy(), "2G"])
+                .output()
+                .map_err(|e| format!("Failed to create NAS virtual disk bay {bay}: {e}"))?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr);
+                return Err(format!("qemu-img failed creating NAS bay {bay}: {err}"));
+            }
+        }
+        paths.push(p);
+    }
+    Ok(paths)
+}
+
+/// Writes the provisioning script and attempts to build a NoCloud (`cidata`) seed ISO if
+/// `xorriso`, `genisoimage`, `mkisofs`, or `cloud-localds` is installed on the host.
+/// Returns `None` gracefully if no ISO tool is present so booting never fails.
+fn ensure_office_seed_iso(vm_dir: &Path, node: &Node) -> Option<PathBuf> {
+    let script_path = vm_dir.join(format!("node-{}-provision.sh", node.id));
+    let script = build_office_vm_provision_script(node.kind, &node.name);
+    let _ = fs::write(&script_path, script);
+
+    let iso_path = vm_dir.join(format!("node-{}-seed.iso", node.id));
+    if iso_path.is_file() {
+        return Some(iso_path);
+    }
+
+    let seed_dir = vm_dir.join(format!("seed-{}", node.id));
+    fs::create_dir_all(&seed_dir).ok()?;
+    let (meta_data, user_data) = build_office_cloud_init_files(node.kind, &node.name, node.id);
+    let meta_file = seed_dir.join("meta-data");
+    let user_file = seed_dir.join("user-data");
+    fs::write(&meta_file, meta_data).ok()?;
+    fs::write(&user_file, user_data).ok()?;
+
+    let status = if let Some(bin) = find_binary("xorriso", &[]) {
+        Command::new(bin)
+            .args([
+                "-as",
+                "mkisofs",
+                "-output",
+                &iso_path.to_string_lossy(),
+                "-volid",
+                "cidata",
+                "-joliet",
+                "-rock",
+                &seed_dir.to_string_lossy(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .ok()
+    } else if let Some(bin) = find_binary("genisoimage", &[]).or_else(|| find_binary("mkisofs", &[])) {
+        Command::new(bin)
+            .args([
+                "-output",
+                &iso_path.to_string_lossy(),
+                "-volid",
+                "cidata",
+                "-joliet",
+                "-rock",
+                &seed_dir.to_string_lossy(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .ok()
+    } else if let Some(bin) = find_binary("cloud-localds", &[]) {
+        Command::new(bin)
+            .args([
+                iso_path.as_os_str(),
+                user_file.as_os_str(),
+                meta_file.as_os_str(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .ok()
+    } else {
+        None
+    };
+
+    if status.map(|s| s.success()).unwrap_or(false) && iso_path.is_file() {
+        Some(iso_path)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2018,5 +2324,115 @@ mod tests {
         assert_eq!(frame.src, "10.0.0.1");
         assert_eq!(frame.dst, "10.0.0.2");
         assert!(frame.info.contains("44321") && frame.info.contains("80"));
+    }
+
+    #[test]
+    fn real_vm_office_printer_and_nas_mode_ports_and_provisioning() {
+        // Built-in Printer & NAS stay non-VM when vm_image_path is None
+        let prt_builtin = Node::new(20, "PRT1".into(), NodeKind::Printer, 0.0, 0.0, 1);
+        let nas_builtin = Node::new(21, "NAS1".into(), NodeKind::Nas, 0.0, 0.0, 2);
+        let cam_builtin = Node::new(22, "CAM1".into(), NodeKind::IpCamera, 0.0, 0.0, 1);
+        assert!(!QemuRuntimeManager::is_vm_node(&prt_builtin));
+        assert!(!QemuRuntimeManager::is_vm_node(&nas_builtin));
+        assert!(!QemuRuntimeManager::is_vm_node(&cam_builtin));
+
+        // Real-VM Printer forwards :22, :631 (CUPS), :9100 (JetDirect), :80
+        let mut prt_vm = prt_builtin.clone();
+        prt_vm.vm_image_path = Some("/tmp/ubuntu.qcow2".into());
+        assert!(QemuRuntimeManager::is_vm_node(&prt_vm));
+        let prt_netdev = build_mgmt_netdev_arg(&prt_vm);
+        assert!(prt_netdev.contains("-:22"));
+        assert!(prt_netdev.contains("-:631"));
+        assert!(prt_netdev.contains("-:9100"));
+        assert!(prt_netdev.contains("-:80"));
+
+        // Real-VM NAS forwards :22, :80, :445 (SMB), :2049 (NFS)
+        let mut nas_vm = nas_builtin.clone();
+        nas_vm.vm_image_path = Some("/tmp/ubuntu.qcow2".into());
+        assert!(QemuRuntimeManager::is_vm_node(&nas_vm));
+        let nas_netdev = build_mgmt_netdev_arg(&nas_vm);
+        assert!(nas_netdev.contains("-:22"));
+        assert!(nas_netdev.contains("-:80"));
+        assert!(nas_netdev.contains("-:445"));
+        assert!(nas_netdev.contains("-:2049"));
+
+        // Provisioning script & cloud-init NoCloud files
+        let prt_script = build_office_vm_provision_script(NodeKind::Printer, "Office-Printer 1");
+        assert!(prt_script.contains("cups"));
+        assert!(prt_script.contains("TCP-LISTEN:9100"));
+        let nas_script = build_office_vm_provision_script(NodeKind::Nas, "Core-NAS");
+        assert!(nas_script.contains("mdadm"));
+        assert!(nas_script.contains("/dev/vdb /dev/vdc /dev/vdd"));
+        assert!(nas_script.contains("smb.conf"));
+        let (meta, user) = build_office_cloud_init_files(NodeKind::Nas, "Core-NAS", 21);
+        assert!(meta.contains("local-hostname: core-nas"));
+        assert!(user.starts_with("#cloud-config\n"));
+        assert!(user.contains("/usr/local/bin/labing-provision.sh"));
+
+        // Filename inference + images_for_office_vm compatibility ordering
+        assert_eq!(infer_kind_from_filename(Path::new("cups-printer.qcow2")), NodeKind::Printer);
+        assert_eq!(infer_kind_from_filename(Path::new("truenas-scale.qcow2")), NodeKind::Nas);
+
+        let host = HostQemuInfo {
+            qemu_bin: None,
+            qemu_img_bin: None,
+            qemu_version: String::new(),
+            kvm_available: false,
+            detected_terminal: None,
+            detected_vnc_viewer: None,
+            detected_shell: "/bin/sh".into(),
+            has_socat: false,
+            has_file_picker: false,
+            data_dir: PathBuf::from("/tmp"),
+            images: vec![
+                DiscoveredImage {
+                    id: "srv-1".into(),
+                    label: "Ubuntu Server".into(),
+                    kind: NodeKind::Server,
+                    version: "24.04".into(),
+                    path: PathBuf::from("/tmp/ubuntu.qcow2"),
+                    size_mb: 600,
+                    nic_model: "virtio-net-pci".into(),
+                    disk_if: "virtio".into(),
+                    recommended_ram_mb: 512,
+                    recommended_cpus: 2,
+                    recommended_ports: 2,
+                    source_note: "test".into(),
+                },
+                DiscoveredImage {
+                    id: "nas-1".into(),
+                    label: "OpenMediaVault".into(),
+                    kind: NodeKind::Nas,
+                    version: "7".into(),
+                    path: PathBuf::from("/tmp/omv.qcow2"),
+                    size_mb: 900,
+                    nic_model: "virtio-net-pci".into(),
+                    disk_if: "virtio".into(),
+                    recommended_ram_mb: 512,
+                    recommended_cpus: 2,
+                    recommended_ports: 2,
+                    source_note: "test".into(),
+                },
+                DiscoveredImage {
+                    id: "fw-1".into(),
+                    label: "OPNsense".into(),
+                    kind: NodeKind::Firewall,
+                    version: "24".into(),
+                    path: PathBuf::from("/tmp/opnsense.qcow2"),
+                    size_mb: 1000,
+                    nic_model: "e1000".into(),
+                    disk_if: "virtio".into(),
+                    recommended_ram_mb: 1024,
+                    recommended_cpus: 2,
+                    recommended_ports: 4,
+                    source_note: "test".into(),
+                },
+            ],
+        };
+        let nas_imgs = host.images_for_office_vm(NodeKind::Nas);
+        assert_eq!(nas_imgs.len(), 2);
+        // Dedicated NAS image must come first, followed by Linux Server base image (Firewall excluded)
+        assert_eq!(nas_imgs[0].id, "nas-1");
+        assert_eq!(nas_imgs[1].id, "srv-1");
     }
 }

@@ -165,6 +165,11 @@ impl NodeKind {
         )
     }
 
+    /// Office devices that support optional Real QEMU VM mode (hybrid Built-in 0 MB vs Real Linux VM).
+    pub fn supports_real_vm_office(&self) -> bool {
+        matches!(self, Self::Printer | Self::Nas)
+    }
+
     pub fn is_fiber_device(&self) -> bool {
         matches!(self, Self::Olt | Self::Onu | Self::Splitter)
     }
@@ -771,10 +776,45 @@ impl Node {
     }
 
     pub fn management_port(&self) -> u16 {
-        // Keep port strictly bounded in 20000..=59990 so +1 (SSH) and +2 (Web) never overflow u16.
+        // Keep port strictly bounded in 20000..=59990 so +1..+9 never overflow u16.
         let slot = (self.id % 4000) as u16;
         20000u16 + slot * 10
     }
+
+    /// True when this Office IT device is configured to boot as a Real QEMU VM instead of the built-in engine.
+    pub fn is_real_vm_office(&self) -> bool {
+        self.kind.supports_real_vm_office() && self.vm_image_path.is_some()
+    }
+
+    /// True when this Office IT device runs on the built-in 0 MB protocol engine.
+    pub fn is_builtin_office(&self) -> bool {
+        self.kind.is_office_device() && !self.is_real_vm_office()
+    }
+
+    /// Dedicated localhost forwarded ports for Real-VM Printer & NAS nodes.
+    pub fn office_vm_ports(&self) -> Option<OfficeVmPorts> {
+        if !self.is_real_vm_office() {
+            return None;
+        }
+        let base = self.management_port();
+        Some(OfficeVmPorts {
+            ssh: base + 1,
+            web: base + 2,
+            service_primary: base + 3,
+            service_secondary: base + 4,
+        })
+    }
+}
+
+/// Host port mappings for Real-VM Office devices:
+/// - Printer: `ssh` (:22), `web` (CUPS/IPP :631), `service_primary` (JetDirect :9100), `service_secondary` (HTTP :80)
+/// - NAS:     `ssh` (:22), `web` (Web UI :80),    `service_primary` (Samba SMB :445),  `service_secondary` (NFS :2049)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OfficeVmPorts {
+    pub ssh: u16,
+    pub web: u16,
+    pub service_primary: u16,
+    pub service_secondary: u16,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1302,7 +1342,7 @@ impl DeviceLoginInfo {
             .to_lowercase();
         let hay = format!("{img} {path} {}", node.os_version.to_lowercase());
 
-        if node.kind.is_office_device() {
+        if node.is_builtin_office() {
             return match node.kind {
                 NodeKind::Printer => Self {
                     os_family: "Network Printer (Real Protocol Engine)".to_string(),
@@ -1415,13 +1455,58 @@ impl DeviceLoginInfo {
                 enable_or_sudo: Some("sudo su (password: kali)".to_string()),
                 notes: "Default Kali Linux credentials are kali / kali. Use 'sudo su' for root privileges.".to_string(),
             }
-        } else if hay.contains("ubuntu") || node.kind == NodeKind::Server {
+        } else if hay.contains("truenas") || hay.contains("openmediavault") || hay.contains("omv") {
             Self {
-                os_family: "Ubuntu Server Linux".to_string(),
+                os_family: if hay.contains("truenas") {
+                    "TrueNAS Appliance (Real QEMU VM)".to_string()
+                } else {
+                    "OpenMediaVault NAS (Real QEMU VM)".to_string()
+                },
+                username: "admin / root".to_string(),
+                password: if hay.contains("truenas") { "truenas / root" } else { "openmediavault" }.to_string(),
+                enable_or_sudo: Some("3× 2 GB Virtual RAID Disks attached (/dev/vdb–vdd)".to_string()),
+                notes: "Real QEMU NAS appliance with 3 virtual RAID disk bays attached. Access Web UI or SMB share on the forwarded host ports, or manage storage directly via SSH/serial console.".to_string(),
+            }
+        } else if hay.contains("alpine") {
+            let role_suffix = match node.kind {
+                NodeKind::Printer => " · Real QEMU Printer",
+                NodeKind::Nas => " · Real QEMU NAS",
+                _ => "",
+            };
+            let extra = match node.kind {
+                NodeKind::Printer => "Auto-forwarded ports: CUPS/IPP (:631), JetDirect RAW (:9100), HTTP (:80). Run the Lab-ing provision script if CUPS/9100 is not yet installed in this image.",
+                NodeKind::Nas => "3× 2 GB virtual RAID disks (/dev/vdb–vdd) are attached automatically. Forwarded ports: Web (:80), Samba SMB (:445), NFS (:2049).",
+                _ => "Lightweight Alpine Linux VM. Log in as root (empty password by default) on the serial console.",
+            };
+            Self {
+                os_family: format!("Alpine Linux{role_suffix}"),
+                username: "root".to_string(),
+                password: "(blank — press Enter)".to_string(),
+                enable_or_sudo: None,
+                notes: extra.to_string(),
+            }
+        } else if hay.contains("ubuntu") || hay.contains("debian") || node.kind == NodeKind::Server || node.is_real_vm_office() {
+            let base_os = if hay.contains("debian") { "Debian Linux" } else { "Ubuntu Server Linux" };
+            let (os_family, notes) = match node.kind {
+                NodeKind::Printer => (
+                    format!("{base_os} · Real QEMU Printer"),
+                    "Real QEMU Linux Printer VM with cloud-init provisioning (CUPS/IPP :631 + JetDirect RAW :9100 + HTTP :80). Send real print jobs via nc/lp or open CUPS Web Admin on the forwarded host port.".to_string(),
+                ),
+                NodeKind::Nas => (
+                    format!("{base_os} · Real QEMU NAS"),
+                    "Real QEMU Linux NAS VM with 3× 2 GB virtual RAID disk bays (/dev/vdb, /dev/vdc, /dev/vdd) and cloud-init provisioning (mdadm RAID-5 + Samba SMB :445 + HTTP :80 + NFS :2049).".to_string(),
+                ),
+                _ => (
+                    base_os.to_string(),
+                    "Standard lab Linux credentials (ubuntu / ubuntu, or root if configured in image). Use SSH on the forwarded host port or direct serial console.".to_string(),
+                ),
+            };
+            Self {
+                os_family,
                 username: "ubuntu".to_string(),
                 password: "ubuntu".to_string(),
                 enable_or_sudo: Some("sudo -i".to_string()),
-                notes: "Standard lab Linux credentials (ubuntu / ubuntu, or root if configured in image). Use SSH on the forwarded host port or direct serial console.".to_string(),
+                notes,
             }
         } else if hay.contains("ios") || hay.contains("cisco") {
             Self {
@@ -1473,5 +1558,43 @@ mod login_tests {
         ow.vm_image_label = Some("OpenWrt Router".into());
         let owc = DeviceLoginInfo::for_node(&ow, true);
         assert_eq!(owc.username, "root");
+    }
+
+    #[test]
+    fn hybrid_office_printer_and_nas_credentials_and_ports() {
+        // Built-in Printer (no vm_image_path) keeps built-in engine creds and no VM ports
+        let builtin_prt = Node::new(10, "PRT1".into(), NodeKind::Printer, 0.0, 0.0, 1);
+        assert!(builtin_prt.is_builtin_office());
+        assert!(!builtin_prt.is_real_vm_office());
+        assert!(builtin_prt.office_vm_ports().is_none());
+        let b_creds = DeviceLoginInfo::for_node(&builtin_prt, true);
+        assert!(b_creds.os_family.contains("Real Protocol Engine"));
+
+        // Real-VM Printer with Ubuntu image switches to Linux credentials & dedicated ports
+        let mut vm_prt = Node::new(11, "PRT-QEMU".into(), NodeKind::Printer, 0.0, 0.0, 1);
+        vm_prt.vm_image_path = Some("/var/lib/silab/images/ubuntu/ubuntu.qcow2".into());
+        vm_prt.vm_image_label = Some("Ubuntu Server 24.04".into());
+        assert!(vm_prt.is_real_vm_office());
+        assert!(!vm_prt.is_builtin_office());
+        let p_ports = vm_prt.office_vm_ports().expect("Real-VM Printer should allocate dedicated ports");
+        let base = vm_prt.management_port();
+        assert_eq!(p_ports.ssh, base + 1);
+        assert_eq!(p_ports.web, base + 2);
+        assert_eq!(p_ports.service_primary, base + 3);
+        assert_eq!(p_ports.service_secondary, base + 4);
+        let p_creds = DeviceLoginInfo::for_node(&vm_prt, true);
+        assert_eq!(p_creds.username, "ubuntu");
+        assert!(p_creds.os_family.contains("Real QEMU Printer"));
+
+        // Real-VM NAS with Alpine image switches to Alpine root creds & RAID notes
+        let mut vm_nas = Node::new(12, "NAS-QEMU".into(), NodeKind::Nas, 0.0, 0.0, 2);
+        vm_nas.vm_image_path = Some("/tmp/alpine-nas.qcow2".into());
+        vm_nas.vm_image_label = Some("Alpine Linux NAS".into());
+        assert!(vm_nas.is_real_vm_office());
+        assert!(vm_nas.office_vm_ports().is_some());
+        let n_creds = DeviceLoginInfo::for_node(&vm_nas, true);
+        assert_eq!(n_creds.username, "root");
+        assert!(n_creds.os_family.contains("Real QEMU NAS"));
+        assert!(n_creds.notes.contains("/dev/vdb"));
     }
 }
