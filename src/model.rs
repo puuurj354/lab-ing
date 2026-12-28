@@ -1,0 +1,1477 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum NodeKind {
+    Router,
+    Switch,
+    Hub,
+    Pc,
+    Server,
+    Firewall,
+    WifiAp,
+    Internet,
+    Printer,
+    Nas,
+    IpCamera,
+    IpPhone,
+    Fingerprint,
+    Olt,
+    Onu,
+    Splitter,
+}
+
+impl NodeKind {
+    #[allow(dead_code)]
+    pub const ALL: &'static [NodeKind] = &[
+        NodeKind::Router,
+        NodeKind::Switch,
+        NodeKind::Hub,
+        NodeKind::Firewall,
+        NodeKind::WifiAp,
+        NodeKind::Internet,
+        NodeKind::Pc,
+        NodeKind::Server,
+        NodeKind::Printer,
+        NodeKind::Nas,
+        NodeKind::IpCamera,
+        NodeKind::IpPhone,
+        NodeKind::Fingerprint,
+        NodeKind::Olt,
+        NodeKind::Onu,
+        NodeKind::Splitter,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Router => "Router",
+            Self::Switch => "Switch",
+            Self::Hub => "Hub",
+            Self::Pc => "Virtual PC",
+            Self::Server => "Linux Server",
+            Self::Firewall => "Firewall",
+            Self::WifiAp => "Wi-Fi AP",
+            Self::Internet => "Internet",
+            Self::Printer => "Network Printer",
+            Self::Nas => "NAS Storage",
+            Self::IpCamera => "CCTV / IP Camera",
+            Self::IpPhone => "IP Phone (VoIP)",
+            Self::Fingerprint => "Attendance / Access",
+            Self::Olt => "FTTH OLT",
+            Self::Onu => "FTTH ONU",
+            Self::Splitter => "Splitter (FTTH)",
+        }
+    }
+
+    pub fn short_prefix(&self) -> &'static str {
+        match self {
+            Self::Router => "R",
+            Self::Switch => "SW",
+            Self::Hub => "HUB",
+            Self::Pc => "PC",
+            Self::Server => "SRV",
+            Self::Firewall => "FW",
+            Self::WifiAp => "AP",
+            Self::Internet => "Internet",
+            Self::Printer => "PRN",
+            Self::Nas => "NAS",
+            Self::IpCamera => "CAM",
+            Self::IpPhone => "VOIP",
+            Self::Fingerprint => "ABS",
+            Self::Olt => "OLT",
+            Self::Onu => "ONU",
+            Self::Splitter => "SPL",
+        }
+    }
+
+    pub fn default_ports(&self) -> usize {
+        match self {
+            Self::Router => 4,
+            Self::Switch => 8,
+            Self::Hub => 6,
+            Self::Pc | Self::Printer | Self::IpCamera | Self::Fingerprint => 1,
+            Self::Server | Self::Nas | Self::IpPhone => 2,
+            Self::Firewall => 4,
+            Self::WifiAp => 2,
+            Self::Internet => 4,
+            Self::Olt => 4,
+            Self::Onu => 2,
+            Self::Splitter => 4,
+        }
+    }
+
+    pub fn default_ram_mb(&self) -> u32 {
+        match self {
+            Self::Router => 256,
+            Self::Switch => 192,
+            Self::Hub => 16,
+            Self::Pc => 64,
+            Self::Server => 512,
+            Self::Firewall => 512,
+            Self::WifiAp => 128,
+            Self::Internet => 32,
+            Self::Printer | Self::IpCamera => 64,
+            Self::Nas => 256,
+            Self::IpPhone | Self::Fingerprint => 32,
+            Self::Olt => 256,
+            Self::Onu => 64,
+            Self::Splitter => 0,
+        }
+    }
+
+    pub fn port_prefix(&self) -> &'static str {
+        match self {
+            Self::Router | Self::Switch | Self::Firewall | Self::WifiAp => "ether",
+            Self::Pc
+            | Self::Server
+            | Self::Printer
+            | Self::Nas
+            | Self::IpCamera
+            | Self::IpPhone
+            | Self::Fingerprint => "eth",
+            Self::Hub => "port",
+            Self::Internet => "wan",
+            Self::Olt => "pon",
+            Self::Onu => "lan",
+            Self::Splitter => "opt",
+        }
+    }
+
+    pub fn is_l3_router(&self) -> bool {
+        matches!(self, Self::Router | Self::Firewall | Self::WifiAp | Self::Olt)
+    }
+
+    pub fn is_l2_transparent(&self) -> bool {
+        matches!(self, Self::Switch | Self::Hub | Self::Splitter | Self::Onu)
+    }
+
+    pub fn is_endpoint(&self) -> bool {
+        matches!(
+            self,
+            Self::Pc
+                | Self::Server
+                | Self::Printer
+                | Self::Nas
+                | Self::IpCamera
+                | Self::IpPhone
+                | Self::Fingerprint
+        )
+    }
+
+    pub fn is_office_device(&self) -> bool {
+        matches!(
+            self,
+            Self::Printer | Self::Nas | Self::IpCamera | Self::IpPhone | Self::Fingerprint
+        )
+    }
+
+    pub fn is_fiber_device(&self) -> bool {
+        matches!(self, Self::Olt | Self::Onu | Self::Splitter)
+    }
+
+    pub fn has_console(&self) -> bool {
+        !matches!(self, Self::Hub | Self::Splitter | Self::Internet)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NodeState {
+    Stopped,
+    Booting,
+    Running,
+    Fault,
+}
+
+impl NodeState {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Stopped => "Stopped",
+            Self::Booting => "Booting…",
+            Self::Running => "Running",
+            Self::Fault => "Fault",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InterfaceConfig {
+    pub name: String,
+    pub ip_cidr: Option<String>,
+    pub enabled: bool,
+    pub vlan_id: Option<u16>,
+    pub vlan_tagged: bool,
+    pub mac: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StaticRoute {
+    pub dst_cidr: String,
+    pub gateway: String,
+    pub distance: u8,
+    pub comment: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LabMode {
+    Simulation,
+    RealQemu,
+}
+
+impl Default for LabMode {
+    fn default() -> Self {
+        Self::Simulation
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PrintJob {
+    pub id: u32,
+    pub title: String,
+    pub source: String,
+    pub pages: u32,
+    pub content: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NasFile {
+    pub folder: String,
+    pub name: String,
+    pub size_kb: u32,
+    pub content: String,
+    pub uploaded_by: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NasDrive {
+    pub bay: u8,
+    pub model: String,
+    pub capacity_gb: u32,
+    pub temp_c: u8,
+    pub healthy: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AttendanceEmployee {
+    pub emp_id: String,
+    pub name: String,
+    pub dept: String,
+    pub rfid_tag: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AttendanceRecord {
+    pub seq: u32,
+    pub time_label: String,
+    pub emp_id: String,
+    pub emp_name: String,
+    pub method: String,
+    pub direction: String,
+}
+
+/// Persisted office device state stored in account workspace & snapshots.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PersistedOfficeData {
+    pub dhcp_enabled: bool,
+    // Printer
+    pub toner_pct: u8,
+    pub paper_sheets: u16,
+    pub paper_jam: bool,
+    pub print_jobs: Vec<PrintJob>,
+    pub next_job_id: u32,
+    pub last_printed_preview: String,
+    // NAS
+    pub nas_drives: Vec<NasDrive>,
+    pub nas_files: Vec<NasFile>,
+    pub active_folder: String,
+    // CCTV
+    pub cctv_recording: bool,
+    pub cctv_night_vision: bool,
+    pub cctv_motion_detect: bool,
+    pub cctv_motion_alerts: u32,
+    pub cctv_pan: f32,
+    pub cctv_tilt: f32,
+    pub cctv_zoom: f32,
+    pub cctv_resolution: String,
+    pub cctv_fps: u8,
+    #[serde(default)]
+    pub cctv_auto_nas: bool,
+    #[serde(default)]
+    pub cctv_target_nas_id: Option<u32>,
+    // VoIP
+    pub voip_extension: String,
+    pub voip_sip_server: String,
+    pub voip_call_history: Vec<String>,
+    // Biometric Attendance
+    pub employees: Vec<AttendanceEmployee>,
+    pub attendance_records: Vec<AttendanceRecord>,
+    pub hr_server_url: String,
+    pub last_hr_sync: String,
+}
+
+/// RF Wall material for Wi-Fi signal attenuation (SILAB Pro RF Radio World).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RfWallMaterial {
+    Drywall,
+    Glass,
+    Wood,
+    Brick,
+    Concrete,
+    Metal,
+    Foliage,
+}
+
+impl RfWallMaterial {
+    pub const ALL: &'static [RfWallMaterial] = &[
+        Self::Drywall,
+        Self::Glass,
+        Self::Wood,
+        Self::Brick,
+        Self::Concrete,
+        Self::Metal,
+        Self::Foliage,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Drywall => "Drywall",
+            Self::Glass => "Glass",
+            Self::Wood => "Wood",
+            Self::Brick => "Brick",
+            Self::Concrete => "Concrete",
+            Self::Metal => "Metal",
+            Self::Foliage => "Trees",
+        }
+    }
+
+    /// Attenuation in dB for 2.4 GHz vs 5 GHz vs 6 GHz.
+    pub fn loss_db(&self, band: RfBand) -> f32 {
+        let base_2g = match self {
+            Self::Drywall => 3.0,
+            Self::Glass => 3.5,
+            Self::Wood => 4.5,
+            Self::Brick => 9.0,
+            Self::Concrete => 13.0,
+            Self::Metal => 22.0,
+            Self::Foliage => 5.0,
+        };
+        match band {
+            RfBand::Band24 => base_2g,
+            RfBand::Band5 => base_2g * 1.25,
+            RfBand::Band6 => base_2g * 1.45,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RfBand {
+    Band24,
+    Band5,
+    Band6,
+}
+
+impl Default for RfBand {
+    fn default() -> Self {
+        Self::Band5
+    }
+}
+
+impl RfBand {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Band24 => "2.4 GHz",
+            Self::Band5 => "5 GHz",
+            Self::Band6 => "6 GHz",
+        }
+    }
+
+    pub fn freq_mhz(&self) -> f32 {
+        match self {
+            Self::Band24 => 2437.0,
+            Self::Band5 => 5180.0,
+            Self::Band6 => 6155.0,
+        }
+    }
+
+    pub fn noise_floor_dbm(&self) -> f32 {
+        match self {
+            Self::Band24 => -92.0,
+            Self::Band5 => -95.0,
+            Self::Band6 => -96.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RfAntennaType {
+    Omni,
+    Sector,
+    Panel,
+    Dish,
+}
+
+impl Default for RfAntennaType {
+    fn default() -> Self {
+        Self::Omni
+    }
+}
+
+impl RfAntennaType {
+    pub const ALL: &'static [RfAntennaType] = &[Self::Omni, Self::Sector, Self::Panel, Self::Dish];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Omni => "Omni (360°)",
+            Self::Sector => "Sector (120°)",
+            Self::Panel => "Panel (60°)",
+            Self::Dish => "Dish (18° PtP)",
+        }
+    }
+
+    pub fn default_gain_dbi(&self) -> f32 {
+        match self {
+            Self::Omni => 4.0,
+            Self::Sector => 14.0,
+            Self::Panel => 16.0,
+            Self::Dish => 24.0,
+        }
+    }
+
+    pub fn default_beamwidth(&self) -> f32 {
+        match self {
+            Self::Omni => 360.0,
+            Self::Sector => 120.0,
+            Self::Panel => 60.0,
+            Self::Dish => 18.0,
+        }
+    }
+
+    pub fn front_to_back_db(&self) -> f32 {
+        match self {
+            Self::Omni => 0.0,
+            Self::Sector => 22.0,
+            Self::Panel => 25.0,
+            Self::Dish => 32.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RfWall {
+    pub id: u32,
+    pub x1: f32,
+    pub y1: f32,
+    pub x2: f32,
+    pub y2: f32,
+    pub material: RfWallMaterial,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RfLabConfig {
+    pub enabled: bool,
+    pub show_heatmap: bool,
+    pub heatmap_node_id: Option<u32>,
+    pub band: RfBand,
+    pub path_loss_exp: f32, // 2.0 free space, 2.7 open office, 3.0 office, 3.5 dense
+    pub scale_m_per_100px: f32,
+    pub walls: Vec<RfWall>,
+    pub next_wall_id: u32,
+}
+
+impl Default for RfLabConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            show_heatmap: false,
+            heatmap_node_id: None,
+            band: RfBand::Band5,
+            path_loss_exp: 3.0,
+            scale_m_per_100px: 2.0,
+            walls: Vec::new(),
+            next_wall_id: 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RfNodeConfig {
+    pub radio_enabled: bool,
+    pub band: RfBand,
+    pub antenna: RfAntennaType,
+    pub gain_dbi: f32,
+    pub azimuth_deg: f32,
+    pub beamwidth_deg: f32,
+    pub tx_power_dbm: f32,
+    pub walk_mode: bool,
+}
+
+impl Default for RfNodeConfig {
+    fn default() -> Self {
+        Self {
+            radio_enabled: false,
+            band: RfBand::Band5,
+            antenna: RfAntennaType::Omni,
+            gain_dbi: 4.0,
+            azimuth_deg: 0.0,
+            beamwidth_deg: 360.0,
+            tx_power_dbm: 20.0,
+            walk_mode: false,
+        }
+    }
+}
+
+/// FTTH / GPON optical settings on OLT / Splitter / ONU nodes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PonNodeConfig {
+    pub splitter_ratio: String, // "1:2", "1:4", "1:8", "1:16", "1:32", "1:64"
+    pub tx_power_dbm: f32,      // OLT +4.0 dBm, ONU +2.0 dBm
+    pub serial_number: String,  // e.g. LBNG0001A2B3
+    pub gpon_password: String,
+    pub loid: String,
+    pub power_adapter_on: bool, // false = dying gasp / offline
+}
+
+impl Default for PonNodeConfig {
+    fn default() -> Self {
+        Self {
+            splitter_ratio: "1:8".to_string(),
+            tx_power_dbm: 4.0,
+            serial_number: "LBNG00000001".to_string(),
+            gpon_password: String::new(),
+            loid: String::new(),
+            power_adapter_on: true,
+        }
+    }
+}
+
+impl PonNodeConfig {
+    pub fn splitter_loss_db(&self) -> f32 {
+        match self.splitter_ratio.as_str() {
+            "1:2" => 3.6,
+            "1:4" => 7.2,
+            "1:8" => 10.5,
+            "1:16" => 13.8,
+            "1:32" => 17.2,
+            "1:64" => 20.5,
+            _ => 10.5,
+        }
+    }
+}
+
+/// Optical fiber cable properties (SILAB Pro FTTH).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FiberLinkConfig {
+    pub length_km: f32,
+    pub connectors: u8,
+    pub splices: u8,
+    pub tight_bends: u8,
+    pub bend_insensitive_g657: bool,
+    pub dirty_connector: bool,
+}
+
+impl Default for FiberLinkConfig {
+    fn default() -> Self {
+        Self {
+            length_km: 1.2,
+            connectors: 2,
+            splices: 1,
+            tight_bends: 0,
+            bend_insensitive_g657: false,
+            dirty_connector: false,
+        }
+    }
+}
+
+impl FiberLinkConfig {
+    /// Calculates total insertion loss in dB at the given wavelength (1310 / 1490 / 1550 / 1625 / 1650 nm).
+    pub fn total_loss_db(&self, wavelength_nm: u16) -> f32 {
+        let db_per_km = match wavelength_nm {
+            1310 => 0.35,
+            1490 => 0.25,
+            1550 => 0.22,
+            1625 => 0.25,
+            _ => 0.28, // 1650 nm OTDR live test
+        };
+        let bend_unit = if self.bend_insensitive_g657 {
+            0.15
+        } else if wavelength_nm >= 1550 {
+            2.4
+        } else {
+            0.5
+        };
+        let mut loss = self.length_km.max(0.01) * db_per_km;
+        loss += self.connectors as f32 * 0.30;
+        loss += self.splices as f32 * 0.05;
+        loss += self.tight_bends as f32 * bend_unit;
+        if self.dirty_connector {
+            loss += 1.8;
+        }
+        loss
+    }
+}
+
+/// Room or network zone box drawn behind nodes on the topology canvas.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CanvasZone {
+    pub id: u32,
+    pub label: String,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub color_idx: u8,
+}
+
+fn default_next_zone_id() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Node {
+    pub id: u32,
+    pub name: String,
+    pub kind: NodeKind,
+    pub x: f32,
+    pub y: f32,
+    pub state: NodeState,
+    pub ram_mb: u32,
+    pub cpus: u8,
+    pub os_version: String,
+    #[serde(default)]
+    pub vm_image_path: Option<String>,
+    #[serde(default)]
+    pub vm_image_label: Option<String>,
+    pub interfaces: Vec<InterfaceConfig>,
+    pub loopback_ip: Option<String>,
+    pub static_routes: Vec<StaticRoute>,
+    pub default_gateway: Option<String>,
+    pub ospf_enabled: bool,
+    pub ospf_area: String,
+    pub bgp_as: Option<u32>,
+    pub nat_masquerade: bool,
+    pub dhcp_server: bool,
+    pub wifi_ssid: Option<String>,
+    pub wifi_channel: u8,
+    pub cpu_pct: f32,
+    pub mem_used_mb: u32,
+    pub boot_progress: f32,
+    pub logs: Vec<String>,
+    #[serde(default)]
+    pub office_data: Option<PersistedOfficeData>,
+    #[serde(default)]
+    pub rf: RfNodeConfig,
+    #[serde(default)]
+    pub pon: PonNodeConfig,
+}
+
+impl Node {
+    pub fn new(id: u32, name: String, kind: NodeKind, x: f32, y: f32, port_count: usize) -> Self {
+        let mut interfaces = Vec::with_capacity(port_count);
+        let prefix = kind.port_prefix();
+        for idx in 1..=port_count {
+            let mac = format!("02:4C:AB:{:02X}:{:02X}:{:02X}", (id >> 8) & 0xFF, id & 0xFF, idx & 0xFF);
+            interfaces.push(InterfaceConfig {
+                name: format!("{prefix}{idx}"),
+                ip_cidr: None,
+                enabled: true,
+                vlan_id: None,
+                vlan_tagged: false,
+                mac,
+            });
+        }
+        let os_version = match kind {
+            NodeKind::Router | NodeKind::Switch | NodeKind::WifiAp => "7.24.4".to_string(),
+            NodeKind::Firewall => "24.7.1".to_string(),
+            NodeKind::Server => "Ubuntu 24.04".to_string(),
+            NodeKind::Pc => "LabPC 2.1".to_string(),
+            NodeKind::Printer => "JetDirect 4.0".to_string(),
+            NodeKind::Nas => "LabNAS RAID-5".to_string(),
+            NodeKind::IpCamera => "ONVIF 2.4 / RTSP".to_string(),
+            NodeKind::IpPhone => "SIP VoIP 3.2".to_string(),
+            NodeKind::Fingerprint => "BioTime 5.0".to_string(),
+            NodeKind::Olt | NodeKind::Onu => "PON-OS 4.2".to_string(),
+            _ => String::new(),
+        };
+        let wifi_ssid = if kind == NodeKind::WifiAp {
+            Some(format!("LabWiFi-{name}"))
+        } else {
+            None
+        };
+        let rf = RfNodeConfig {
+            radio_enabled: kind == NodeKind::WifiAp,
+            tx_power_dbm: if kind == NodeKind::WifiAp { 20.0 } else { 15.0 },
+            ..Default::default()
+        };
+        let pon = PonNodeConfig {
+            splitter_ratio: "1:8".to_string(),
+            tx_power_dbm: if kind == NodeKind::Olt { 3.0 } else { 2.0 },
+            serial_number: format!("LBNG{:04X}{:04X}", id, (id.wrapping_mul(2654435761)) & 0xFFFF),
+            gpon_password: String::new(),
+            loid: format!("ONU-{id:03}"),
+            power_adapter_on: true,
+        };
+        Self {
+            id,
+            name,
+            kind,
+            x,
+            y,
+            state: NodeState::Stopped,
+            ram_mb: kind.default_ram_mb(),
+            cpus: 1,
+            os_version,
+            vm_image_path: None,
+            vm_image_label: None,
+            interfaces,
+            loopback_ip: None,
+            static_routes: Vec::new(),
+            default_gateway: None,
+            ospf_enabled: false,
+            ospf_area: "0.0.0.0".to_string(),
+            bgp_as: None,
+            nat_masquerade: kind == NodeKind::Internet,
+            dhcp_server: false,
+            wifi_ssid,
+            wifi_channel: 6,
+            cpu_pct: 0.0,
+            mem_used_mb: 0,
+            boot_progress: 0.0,
+            logs: vec!["system: node initialized".to_string()],
+            office_data: None,
+            rf,
+            pon,
+        }
+    }
+
+    pub fn interface_mut(&mut self, port_name: &str) -> Option<&mut InterfaceConfig> {
+        self.interfaces.iter_mut().find(|i| i.name == port_name)
+    }
+
+    pub fn interface(&self, port_name: &str) -> Option<&InterfaceConfig> {
+        self.interfaces.iter().find(|i| i.name == port_name)
+    }
+
+    pub fn first_ip(&self) -> Option<String> {
+        for iface in &self.interfaces {
+            if let Some(cidr) = &iface.ip_cidr {
+                if let Some(ip) = cidr.split('/').next() {
+                    return Some(ip.to_string());
+                }
+            }
+        }
+        self.loopback_ip
+            .as_ref()
+            .and_then(|c| c.split('/').next().map(|s| s.to_string()))
+    }
+
+    pub fn set_ip(&mut self, port_name: &str, cidr: &str) {
+        if let Some(iface) = self.interface_mut(port_name) {
+            iface.ip_cidr = Some(cidr.to_string());
+        }
+    }
+
+    pub fn management_port(&self) -> u16 {
+        // Keep port strictly bounded in 20000..=59990 so +1 (SSH) and +2 (Web) never overflow u16.
+        let slot = (self.id % 4000) as u16;
+        20000u16 + slot * 10
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinkImpairment {
+    pub delay_ms: u32,
+    pub jitter_ms: u32,
+    pub loss_pct: f32,
+    pub bandwidth_mbps: u32,
+}
+
+impl Default for LinkImpairment {
+    fn default() -> Self {
+        Self {
+            delay_ms: 0,
+            jitter_ms: 0,
+            loss_pct: 0.0,
+            bandwidth_mbps: 1000,
+        }
+    }
+}
+
+impl LinkImpairment {
+    pub fn is_impaired(&self) -> bool {
+        self.delay_ms > 0 || self.jitter_ms > 0 || self.loss_pct > 0.0 || self.bandwidth_mbps < 1000
+    }
+
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if self.delay_ms > 0 {
+            if self.jitter_ms > 0 {
+                parts.push(format!("{}±{}ms", self.delay_ms, self.jitter_ms));
+            } else {
+                parts.push(format!("{}ms", self.delay_ms));
+            }
+        }
+        if self.loss_pct > 0.0 {
+            parts.push(format!("{:.1}% loss", self.loss_pct));
+        }
+        if self.bandwidth_mbps < 1000 {
+            parts.push(format!("{}M", self.bandwidth_mbps));
+        }
+        parts.join(" · ")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Link {
+    pub id: u32,
+    pub a_node: u32,
+    pub a_port: String,
+    pub b_node: u32,
+    pub b_port: String,
+    pub up: bool,
+    pub fiber: bool,
+    pub impairment: LinkImpairment,
+    pub traffic_kbps: f32,
+    #[serde(default)]
+    pub fiber_cfg: FiberLinkConfig,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LabOriginKind {
+    Custom,
+    Learning,
+    Diagnosis,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LabCheckSpec {
+    pub id: String,
+    pub title: String,
+    pub kind: CheckKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum CheckKind {
+    NodeRunning(String),
+    AllLinksUp,
+    LinkUp { a: String, b: String },
+    PingReachable { from: String, to: String },
+    OspfNeighbors { node: String, min_neighbors: usize },
+    HasDefaultRoute(String),
+    HasIpOnPort { node: String, port: String },
+    NoAddressErrors,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CourseMetadata {
+    pub catalog_id: String,
+    pub code: String,
+    pub title: String,
+    pub level: String,
+    pub summary: String,
+    pub guide_steps: Vec<String>,
+    pub hints: Vec<String>,
+    pub checks: Vec<LabCheckSpec>,
+    pub faults_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Lab {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    #[serde(default)]
+    pub mode: LabMode,
+    pub origin: LabOriginKind,
+    pub running: bool,
+    pub nodes: Vec<Node>,
+    pub links: Vec<Link>,
+    pub next_node_id: u32,
+    pub next_link_id: u32,
+    pub course: Option<CourseMetadata>,
+    #[serde(default)]
+    pub zones: Vec<CanvasZone>,
+    #[serde(default = "default_next_zone_id")]
+    pub next_zone_id: u32,
+    #[serde(default)]
+    pub rf_cfg: RfLabConfig,
+}
+
+impl Lab {
+    pub fn empty(id: String, name: String, description: String) -> Self {
+        Self {
+            id,
+            name,
+            description,
+            mode: LabMode::Simulation,
+            origin: LabOriginKind::Custom,
+            running: false,
+            nodes: Vec::new(),
+            links: Vec::new(),
+            next_node_id: 1,
+            next_link_id: 1,
+            course: None,
+            zones: Vec::new(),
+            next_zone_id: 1,
+            rf_cfg: RfLabConfig::default(),
+        }
+    }
+
+    pub fn add_zone(&mut self, label: String, x: f32, y: f32, w: f32, h: f32, color_idx: u8) -> u32 {
+        let id = self.next_zone_id.max(1);
+        self.next_zone_id = id + 1;
+        self.zones.push(CanvasZone {
+            id,
+            label,
+            x,
+            y,
+            w: w.max(160.0),
+            h: h.max(110.0),
+            color_idx,
+        });
+        id
+    }
+
+    pub fn zone_mut(&mut self, id: u32) -> Option<&mut CanvasZone> {
+        self.zones.iter_mut().find(|z| z.id == id)
+    }
+
+    pub fn delete_zone(&mut self, id: u32) {
+        self.zones.retain(|z| z.id != id);
+    }
+
+    pub fn node(&self, id: u32) -> Option<&Node> {
+        self.nodes.iter().find(|n| n.id == id)
+    }
+
+    pub fn node_mut(&mut self, id: u32) -> Option<&mut Node> {
+        self.nodes.iter_mut().find(|n| n.id == id)
+    }
+
+    pub fn node_by_name(&self, name: &str) -> Option<&Node> {
+        self.nodes.iter().find(|n| n.name.eq_ignore_ascii_case(name))
+    }
+
+    #[allow(dead_code)]
+    pub fn node_by_name_mut(&mut self, name: &str) -> Option<&mut Node> {
+        self.nodes.iter_mut().find(|n| n.name.eq_ignore_ascii_case(name))
+    }
+
+    pub fn link(&self, id: u32) -> Option<&Link> {
+        self.links.iter().find(|l| l.id == id)
+    }
+
+    pub fn link_mut(&mut self, id: u32) -> Option<&mut Link> {
+        self.links.iter_mut().find(|l| l.id == id)
+    }
+
+    pub fn is_port_connected(&self, node_id: u32, port_name: &str) -> bool {
+        self.links.iter().any(|l| {
+            (l.a_node == node_id && l.a_port == port_name)
+                || (l.b_node == node_id && l.b_port == port_name)
+        })
+    }
+
+    pub fn free_ports(&self, node_id: u32) -> Vec<String> {
+        let Some(node) = self.node(node_id) else {
+            return Vec::new();
+        };
+        node.interfaces
+            .iter()
+            .filter(|i| !self.is_port_connected(node_id, &i.name))
+            .map(|i| i.name.clone())
+            .collect()
+    }
+
+    pub fn add_node(&mut self, name: String, kind: NodeKind, x: f32, y: f32, ports: usize, ram_mb: u32, cpus: u8) -> u32 {
+        let id = self.next_node_id;
+        self.next_node_id += 1;
+        let mut node = Node::new(id, name, kind, x, y, ports.max(1));
+        node.ram_mb = ram_mb;
+        node.cpus = cpus.max(1);
+        if self.running {
+            node.state = NodeState::Running;
+            node.boot_progress = 1.0;
+            node.cpu_pct = if kind.is_l3_router() { 4.2 } else { 1.1 };
+            node.mem_used_mb = (ram_mb as f32 * 0.62) as u32;
+        }
+        self.nodes.push(node);
+        id
+    }
+
+    pub fn add_link(&mut self, a_node: u32, a_port: String, b_node: u32, b_port: String) -> Option<u32> {
+        if a_node == b_node {
+            return None;
+        }
+        if self.is_port_connected(a_node, &a_port) || self.is_port_connected(b_node, &b_port) {
+            return None;
+        }
+        let fiber = self
+            .node(a_node)
+            .map(|n| n.kind.is_fiber_device())
+            .unwrap_or(false)
+            || self
+                .node(b_node)
+                .map(|n| n.kind.is_fiber_device())
+                .unwrap_or(false);
+        let id = self.next_link_id;
+        self.next_link_id += 1;
+        self.links.push(Link {
+            id,
+            a_node,
+            a_port,
+            b_node,
+            b_port,
+            up: true,
+            fiber,
+            impairment: LinkImpairment::default(),
+            traffic_kbps: 0.0,
+            fiber_cfg: FiberLinkConfig::default(),
+        });
+        Some(id)
+    }
+
+    pub fn delete_node(&mut self, node_id: u32) {
+        self.links.retain(|l| l.a_node != node_id && l.b_node != node_id);
+        self.nodes.retain(|n| n.id != node_id);
+    }
+
+    pub fn delete_link(&mut self, link_id: u32) {
+        self.links.retain(|l| l.id != link_id);
+    }
+
+    pub fn start_all(&mut self) {
+        self.running = true;
+        for n in &mut self.nodes {
+            n.state = NodeState::Running;
+            n.boot_progress = 1.0;
+            n.cpu_pct = match n.kind {
+                NodeKind::Router | NodeKind::Firewall => 4.8,
+                NodeKind::Server => 6.2,
+                NodeKind::Switch | NodeKind::WifiAp | NodeKind::Olt => 2.4,
+                NodeKind::Pc | NodeKind::Onu => 1.2,
+                _ => 0.2,
+            };
+            n.mem_used_mb = (n.ram_mb as f32 * 0.64) as u32;
+            n.logs.push("power: started cleanly".to_string());
+        }
+    }
+
+    pub fn stop_all(&mut self) {
+        self.running = false;
+        for n in &mut self.nodes {
+            n.state = NodeState::Stopped;
+            n.boot_progress = 0.0;
+            n.cpu_pct = 0.0;
+            n.mem_used_mb = 0;
+            n.logs.push("power: stopped".to_string());
+        }
+        for l in &mut self.links {
+            l.traffic_kbps = 0.0;
+        }
+    }
+
+    pub fn next_auto_name(&self, kind: NodeKind, custom_prefix: &str) -> String {
+        let base = if custom_prefix.trim().is_empty() {
+            kind.short_prefix()
+        } else {
+            custom_prefix.trim()
+        };
+        if kind == NodeKind::Internet && self.node_by_name(base).is_none() {
+            return base.to_string();
+        }
+        for idx in 1..=999 {
+            let candidate = format!("{base}{idx}");
+            if self.node_by_name(&candidate).is_none() {
+                return candidate;
+            }
+        }
+        format!("{base}{}", self.next_node_id)
+    }
+
+    pub fn total_ram_mb(&self) -> u32 {
+        self.nodes.iter().map(|n| n.ram_mb).sum()
+    }
+
+    pub fn running_count(&self) -> usize {
+        self.nodes.iter().filter(|n| n.state == NodeState::Running).count()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LabSnapshot {
+    pub id: u32,
+    pub name: String,
+    pub timestamp: String,
+    pub lab_state: Lab,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct DeviceImage {
+    pub name: String,
+    pub kind: NodeKind,
+    pub version: String,
+    pub size_mb: u32,
+    pub verified: bool,
+    pub installed: bool,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CanvasShowFlags {
+    pub ports: bool,
+    pub ipv4: bool,
+    pub subnets: bool,
+    pub cpu_ram: bool,
+    pub traffic_flow: bool,
+    pub wifi_waves: bool,
+}
+
+impl Default for CanvasShowFlags {
+    fn default() -> Self {
+        Self {
+            ports: true,
+            ipv4: true,
+            subnets: true,
+            cpu_ram: true,
+            traffic_flow: true,
+            wifi_waves: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CanvasInsightFlags {
+    pub address_check: bool,
+    pub protocol_neighbors: bool,
+    pub vlan_tags: bool,
+    pub traffic_heatmap: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConsoleWindowState {
+    pub node_id: u32,
+    pub open: bool,
+    pub input: String,
+    pub output_lines: Vec<String>,
+    pub history: Vec<String>,
+    pub history_idx: Option<usize>,
+}
+
+impl ConsoleWindowState {
+    pub fn new(node: &Node) -> Self {
+        let banner = if node.kind.is_endpoint() {
+            vec![
+                format!("Lab-ing Virtual PC Console — {} ({})", node.name, node.os_version),
+                "Type 'help' for commands (ip, show ip, ping, trace, arp, route, web, clear).".to_string(),
+                String::new(),
+            ]
+        } else {
+            vec![
+                format!("Lab-ing Network OS {} — {}", node.os_version, node.name),
+                format!("Management port: localhost:{} | User: admin", node.management_port()),
+                "Type 'help' for commands (ip address print, ip route print, ospf, ping, trace, export).".to_string(),
+                String::new(),
+            ]
+        };
+        Self {
+            node_id: node.id,
+            open: true,
+            input: String::new(),
+            output_lines: banner,
+            history: Vec::new(),
+            history_idx: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PingHop {
+    pub node_id: u32,
+    pub node_name: String,
+    pub ip: String,
+    pub rtt_ms: f32,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct PingResult {
+    pub from_node: u32,
+    pub from_name: String,
+    pub to_name: String,
+    pub target_ip: String,
+    pub sent: usize,
+    pub received: usize,
+    pub avg_rtt_ms: f32,
+    pub lines: Vec<String>,
+    pub path_links: Vec<u32>,
+    pub success: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct TraceResult {
+    pub from_name: String,
+    pub to_name: String,
+    pub target_ip: String,
+    pub hops: Vec<PingHop>,
+    pub path_links: Vec<u32>,
+    pub reached: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct PacketFrame {
+    pub seq: u32,
+    pub time_s: f32,
+    pub src: String,
+    pub dst: String,
+    pub proto: String,
+    pub length: u16,
+    pub info: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct AddressIssue {
+    pub link_id: u32,
+    pub severity: IssueSeverity,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssueSeverity {
+    Warning,
+    Error,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct CheckResult {
+    pub id: String,
+    pub title: String,
+    pub passed: bool,
+    pub detail: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct OspfAdjacency {
+    pub node_a: u32,
+    pub node_b: u32,
+    pub link_id: u32,
+    pub area: String,
+    pub state: &'static str,
+    pub up: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ComputedRoute {
+    pub dst_cidr: String,
+    pub gateway: String,
+    pub interface: String,
+    pub protocol: &'static str,
+    pub distance: u8,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct RoutingSummary {
+    pub routes_by_node: BTreeMap<u32, Vec<ComputedRoute>>,
+    pub ospf_adjacencies: Vec<OspfAdjacency>,
+    pub address_issues: Vec<AddressIssue>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeviceLoginInfo {
+    pub os_family: String,
+    pub username: String,
+    pub password: String,
+    pub enable_or_sudo: Option<String>,
+    pub notes: String,
+}
+
+impl DeviceLoginInfo {
+    pub fn for_node(node: &Node, is_real_vm: bool) -> Self {
+        let img = node
+            .vm_image_label
+            .as_deref()
+            .unwrap_or("")
+            .to_lowercase();
+        let path = node
+            .vm_image_path
+            .as_deref()
+            .unwrap_or("")
+            .to_lowercase();
+        let hay = format!("{img} {path} {}", node.os_version.to_lowercase());
+
+        if node.kind.is_office_device() {
+            return match node.kind {
+                NodeKind::Printer => Self {
+                    os_family: "Network Printer (Real Protocol Engine)".to_string(),
+                    username: "admin".to_string(),
+                    password: "admin".to_string(),
+                    enable_or_sudo: Some("Live Ports: TCP 9100 (RAW Print) · TCP 80 (HTTP Status)".to_string()),
+                    notes: "Built-in real Ethernet office printer. Replies to ARP/ICMP/DHCP and accepts live TCP 9100 print jobs from real Linux/Kali VMs (e.g., echo 'Hello' | nc <ip> 9100). Double-click to open the Printer Control Panel.".to_string(),
+                },
+                NodeKind::Nas => Self {
+                    os_family: "NAS Storage Server (Real Protocol Engine)".to_string(),
+                    username: "admin".to_string(),
+                    password: "nasadmin".to_string(),
+                    enable_or_sudo: Some("Live Ports: TCP 80 (HTTP File API) · SMB 445 · RAID-5".to_string()),
+                    notes: "Built-in real Ethernet NAS with 3-bay RAID-5 monitor and live HTTP file upload/download (POST /upload/<name>, GET /file/<name>). Double-click to open the NAS Manager.".to_string(),
+                },
+                NodeKind::IpCamera => Self {
+                    os_family: "CCTV / IP Camera (Real Protocol Engine)".to_string(),
+                    username: "admin".to_string(),
+                    password: "admin123".to_string(),
+                    enable_or_sudo: Some("Live Ports: TCP 554 (RTSP) · TCP 80 (JSON Status)".to_string()),
+                    notes: "Built-in real Ethernet security camera with live animated feed, PTZ pan/tilt/zoom, IR night vision, motion alerts, and RTSP responder. Double-click to view Live Feed.".to_string(),
+                },
+                NodeKind::IpPhone => Self {
+                    os_family: "VoIP IP Phone (Real SIP Protocol Engine)".to_string(),
+                    username: "admin".to_string(),
+                    password: "1234".to_string(),
+                    enable_or_sudo: Some("Live Ports: UDP 5060 (SIP) · TCP 80 (Web Status)".to_string()),
+                    notes: "Built-in real Ethernet VoIP desk phone with dialpad and live phone-to-phone SIP calling across the lab! Add two IP Phones and dial the other's extension. Double-click to open the Desk Phone.".to_string(),
+                },
+                NodeKind::Fingerprint => Self {
+                    os_family: "Biometric Attendance & Access Terminal".to_string(),
+                    username: "admin".to_string(),
+                    password: "12345".to_string(),
+                    enable_or_sudo: Some("Live Ports: TCP 4370 / TCP 80 (Attendance JSON & /unlock)".to_string()),
+                    notes: "Built-in real Ethernet biometric attendance & door access controller. Supports fingerprint/RFID punches, live door lock relay, employee enrollment, and HTTP attendance export.".to_string(),
+                },
+                other => Self {
+                    os_family: format!("{} (Office Device)", other.label()),
+                    username: "admin".to_string(),
+                    password: "admin".to_string(),
+                    enable_or_sudo: None,
+                    notes: "Built-in real Ethernet office device.".to_string(),
+                },
+            };
+        }
+
+        if !is_real_vm {
+            return match node.kind {
+                NodeKind::Pc => Self {
+                    os_family: "LabPC Workstation (Simulated)".to_string(),
+                    username: "(no login required)".to_string(),
+                    password: "(none)".to_string(),
+                    enable_or_sudo: None,
+                    notes: "Opens directly into the Virtual PC prompt or Desktop. Type 'help', 'show ip', 'ip dhcp', or 'ping <target>'.".to_string(),
+                },
+                NodeKind::Server => Self {
+                    os_family: format!("{} (Simulated)", node.os_version),
+                    username: "ubuntu".to_string(),
+                    password: "ubuntu".to_string(),
+                    enable_or_sudo: Some("sudo -i".to_string()),
+                    notes: "Simulated Linux Server console is pre-authenticated for instant lab commands.".to_string(),
+                },
+                _ => Self {
+                    os_family: format!("{} (Simulated)", node.kind.label()),
+                    username: "admin".to_string(),
+                    password: "admin".to_string(),
+                    enable_or_sudo: None,
+                    notes: "Built-in RouterOS-style simulator CLI. Double-click the device to run commands directly.".to_string(),
+                },
+            };
+        }
+
+        if hay.contains("chr") || hay.contains("routeros") || hay.contains("mikrotik") {
+            Self {
+                os_family: "MikroTik RouterOS (CHR)".to_string(),
+                username: "admin".to_string(),
+                password: "(blank — press Enter)".to_string(),
+                enable_or_sudo: None,
+                notes: "On a fresh disk overlay, login as 'admin' with an empty password (press Enter). RouterOS will prompt you to set a new password. Also reachable via WinBox, SSH, and WebFig on the forwarded host ports.".to_string(),
+            }
+        } else if hay.contains("openwrt") {
+            Self {
+                os_family: "OpenWrt Linux Router".to_string(),
+                username: "root".to_string(),
+                password: "(blank — press Enter)".to_string(),
+                enable_or_sudo: None,
+                notes: "Press Enter on the serial console to enter the root shell immediately. Run 'passwd' if you want to set a password for SSH or LuCI web interface.".to_string(),
+            }
+        } else if hay.contains("opnsense") {
+            Self {
+                os_family: "OPNsense Firewall".to_string(),
+                username: "root".to_string(),
+                password: "opnsense".to_string(),
+                enable_or_sudo: None,
+                notes: "Wait for boot to finish, then sign in as root / opnsense on serial console or the forwarded HTTP web UI.".to_string(),
+            }
+        } else if hay.contains("pfsense") {
+            Self {
+                os_family: "pfSense Firewall".to_string(),
+                username: "admin".to_string(),
+                password: "pfsense".to_string(),
+                enable_or_sudo: None,
+                notes: "Serial console opens the pfSense menu automatically. WebConfigurator uses admin / pfsense.".to_string(),
+            }
+        } else if hay.contains("kali") {
+            Self {
+                os_family: "Kali Linux".to_string(),
+                username: "kali".to_string(),
+                password: "kali".to_string(),
+                enable_or_sudo: Some("sudo su (password: kali)".to_string()),
+                notes: "Default Kali Linux credentials are kali / kali. Use 'sudo su' for root privileges.".to_string(),
+            }
+        } else if hay.contains("ubuntu") || node.kind == NodeKind::Server {
+            Self {
+                os_family: "Ubuntu Server Linux".to_string(),
+                username: "ubuntu".to_string(),
+                password: "ubuntu".to_string(),
+                enable_or_sudo: Some("sudo -i".to_string()),
+                notes: "Standard lab Linux credentials (ubuntu / ubuntu, or root if configured in image). Use SSH on the forwarded host port or direct serial console.".to_string(),
+            }
+        } else if hay.contains("ios") || hay.contains("cisco") {
+            Self {
+                os_family: "Cisco IOSv / IOSvL2".to_string(),
+                username: "cisco (or press Enter on console)".to_string(),
+                password: "cisco".to_string(),
+                enable_or_sudo: Some("enable (password: cisco)".to_string()),
+                notes: "Press Enter on the serial console to reach the Router> prompt, then type 'enable' to enter privileged EXEC mode.".to_string(),
+            }
+        } else if node.kind.is_l2_transparent() && node.vm_image_path.is_none() {
+            Self {
+                os_family: "Built-in Virtual Switch / Hub".to_string(),
+                username: "(no login required)".to_string(),
+                password: "(none)".to_string(),
+                enable_or_sudo: None,
+                notes: "Forwards real Ethernet frames automatically between connected VMs with no setup needed.".to_string(),
+            }
+        } else {
+            Self {
+                os_family: node.vm_image_label.clone().unwrap_or_else(|| node.kind.label().to_string()),
+                username: "admin / root".to_string(),
+                password: "admin (or blank)".to_string(),
+                enable_or_sudo: None,
+                notes: "Custom VM image: check the image vendor's default credentials if 'admin' or 'root' is not accepted.".to_string(),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod login_tests {
+    use super::*;
+
+    #[test]
+    fn login_credentials_match_each_os_family() {
+        let mut r = Node::new(1, "R1-CHR".into(), NodeKind::Router, 0.0, 0.0, 4);
+        r.vm_image_label = Some("RouterOS CHR 7.25.3".into());
+        let rc = DeviceLoginInfo::for_node(&r, true);
+        assert_eq!(rc.username, "admin");
+        assert!(rc.os_family.contains("MikroTik"));
+
+        let mut u = Node::new(2, "Ubuntu-1".into(), NodeKind::Server, 0.0, 0.0, 2);
+        u.vm_image_label = Some("Ubuntu Server 24.04".into());
+        let uc = DeviceLoginInfo::for_node(&u, true);
+        assert_eq!(uc.username, "ubuntu");
+        assert_eq!(uc.password, "ubuntu");
+
+        let mut ow = Node::new(3, "AP1".into(), NodeKind::WifiAp, 0.0, 0.0, 2);
+        ow.vm_image_label = Some("OpenWrt Router".into());
+        let owc = DeviceLoginInfo::for_node(&ow, true);
+        assert_eq!(owc.username, "root");
+    }
+}

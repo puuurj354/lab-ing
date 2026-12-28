@@ -1,0 +1,14 @@
+# Rust / Cargo build artifacts
+/target/
+
+# Temporary atomic write files
+*.tmp.*
+
+# Editor & OS files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.vscode/
+.idea/

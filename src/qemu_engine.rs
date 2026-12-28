@@ -1,0 +1,2022 @@
+use crate::model::{Lab, Node, NodeKind, PacketFrame};
+use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::fs;
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+/// Sanitizes an account name or lab ID for safe use as a single filesystem path component.
+pub fn sanitize_path_component(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        "default".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn backing_format_for_image(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "qcow2" | "qcow" => "qcow2",
+        "vmdk" => "vmdk",
+        "vdi" => "vdi",
+        "vpc" | "vhd" => "vpc",
+        "vhdx" => "vhdx",
+        _ => "raw",
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredImage {
+    pub id: String,
+    pub label: String,
+    pub kind: NodeKind,
+    pub version: String,
+    pub path: PathBuf,
+    pub size_mb: u64,
+    pub nic_model: String,
+    pub disk_if: String,
+    pub recommended_ram_mb: u32,
+    pub recommended_cpus: u8,
+    pub recommended_ports: usize,
+    pub source_note: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct HostQemuInfo {
+    pub qemu_bin: Option<PathBuf>,
+    pub qemu_img_bin: Option<PathBuf>,
+    pub qemu_version: String,
+    pub kvm_available: bool,
+    pub detected_terminal: Option<String>,
+    pub detected_vnc_viewer: Option<String>,
+    pub detected_shell: String,
+    pub has_socat: bool,
+    pub has_file_picker: bool,
+    pub images: Vec<DiscoveredImage>,
+    pub data_dir: PathBuf,
+}
+
+impl HostQemuInfo {
+    pub fn detect() -> Self {
+        let qemu_bin = find_binary("qemu-system-x86_64", &["/opt/silab/qemu/bin/qemu-system-x86_64"]);
+        let qemu_img_bin = find_binary("qemu-img", &["/opt/silab/qemu/bin/qemu-img"]);
+
+        let qemu_version = qemu_bin
+            .as_ref()
+            .and_then(|bin| Command::new(bin).arg("--version").output().ok())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|s| s.lines().next().map(|l| l.trim().to_string()))
+            .unwrap_or_else(|| "Not installed".to_string());
+
+        let kvm_available = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/kvm")
+            .is_ok();
+
+        let detected_terminal = detect_terminal_emulator();
+        let detected_vnc_viewer = detect_vnc_viewer();
+        let detected_shell = std::env::var("SHELL")
+            .ok()
+            .filter(|s| Path::new(s).is_file())
+            .or_else(|| find_binary("zsh", &[]).map(|p| p.to_string_lossy().to_string()))
+            .unwrap_or_else(|| "/bin/sh".to_string());
+        let has_socat = find_binary("socat", &[]).is_some();
+        let has_file_picker =
+            find_binary("zenity", &[]).is_some() || find_binary("kdialog", &[]).is_some();
+
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+        let data_dir = PathBuf::from(&home).join(".local/share/lab-ing");
+        let _ = fs::create_dir_all(data_dir.join("images"));
+        let _ = fs::create_dir_all(data_dir.join("vms"));
+
+        let mut images = Vec::new();
+        load_persisted_custom_images(&data_dir, &mut images);
+        scan_image_dir(&data_dir.join("images"), "Lab-ing local", &mut images);
+        scan_silab_images(Path::new("/var/lib/silab/images"), &mut images);
+
+        Self {
+            qemu_bin,
+            qemu_img_bin,
+            qemu_version,
+            kvm_available,
+            detected_terminal,
+            detected_vnc_viewer,
+            detected_shell,
+            has_socat,
+            has_file_picker,
+            images,
+            data_dir,
+        }
+    }
+
+    pub fn add_custom_image(&mut self, path_str: &str, kind: NodeKind) -> Result<DiscoveredImage, String> {
+        let path = PathBuf::from(path_str.trim());
+        if !path.is_file() {
+            return Err(format!("File not found: {}", path.display()));
+        }
+        let meta = fs::metadata(&path).map_err(|e| format!("Cannot read file: {e}"))?;
+        let fname = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("custom.qcow2")
+            .to_string();
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&fname)
+            .to_string();
+
+        // Avoid duplicates of same path
+        if let Some(existing) = self.images.iter().find(|i| i.path == path).cloned() {
+            return Ok(existing);
+        }
+
+        let (nic_model, disk_if, rec_ram, rec_cpus, rec_ports) = default_hw_for_kind(kind);
+        let next_custom_num = self
+            .images
+            .iter()
+            .filter_map(|i| i.id.strip_prefix("custom-").and_then(|n| n.parse::<u32>().ok()))
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let entry = DiscoveredImage {
+            id: format!("custom-{next_custom_num}"),
+            label: format!("{} ({stem})", kind.label()),
+            kind,
+            version: "custom".to_string(),
+            path,
+            size_mb: (meta.len() / (1024 * 1024)).max(1),
+            nic_model: nic_model.to_string(),
+            disk_if: disk_if.to_string(),
+            recommended_ram_mb: rec_ram,
+            recommended_cpus: rec_cpus,
+            recommended_ports: rec_ports,
+            source_note: "Uploaded by user".to_string(),
+        };
+        self.images.insert(0, entry.clone());
+        if let Err(err) = save_persisted_custom_images(&self.data_dir, &self.images) {
+            self.images.remove(0);
+            return Err(format!("Failed to persist custom image list: {err}"));
+        }
+        Ok(entry)
+    }
+
+    /// Strict image filter: returns ONLY images relevant to `kind`.
+    pub fn images_for_kind(&self, kind: NodeKind) -> Vec<&DiscoveredImage> {
+        self.images.iter().filter(|i| i.kind == kind).collect()
+    }
+
+    pub fn default_image_for(&self, kind: NodeKind) -> Option<&DiscoveredImage> {
+        self.images.iter().find(|i| i.kind == kind)
+    }
+
+    pub fn accel_label(&self) -> &'static str {
+        if self.kvm_available {
+            "KVM"
+        } else {
+            "TCG"
+        }
+    }
+}
+
+pub fn infer_kind_from_filename(path: &Path) -> NodeKind {
+    let lower = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    if lower.contains("opnsense") || lower.contains("pfsense") || lower.contains("forti") || lower.contains("sophos") || lower.contains("fw") {
+        NodeKind::Firewall
+    } else if lower.contains("openwrt") || lower.contains("wifi") || lower.contains("ap") {
+        NodeKind::WifiAp
+    } else if lower.contains("iosl2") || lower.contains("switch") || lower.contains("ce6800") {
+        NodeKind::Switch
+    } else if lower.contains("ubuntu") || lower.contains("debian") || lower.contains("alpine") || lower.contains("server") || lower.contains("centos") {
+        NodeKind::Server
+    } else if lower.contains("kali") || lower.contains("desktop") || lower.contains("win") || lower.contains("pc") {
+        NodeKind::Pc
+    } else {
+        NodeKind::Router
+    }
+}
+
+fn detect_terminal_emulator() -> Option<String> {
+    let candidates = [
+        "gnome-terminal",
+        "ptyxis",
+        "kgx",
+        "konsole",
+        "kitty",
+        "alacritty",
+        "wezterm",
+        "xfce4-terminal",
+        "tilix",
+        "x-terminal-emulator",
+        "xterm",
+    ];
+    for c in candidates {
+        if find_binary(c, &[]).is_some() {
+            return Some(c.to_string());
+        }
+    }
+    None
+}
+
+fn detect_vnc_viewer() -> Option<String> {
+    for c in ["xtigervncviewer", "vncviewer", "gvncviewer", "remmina"] {
+        if find_binary(c, &[]).is_some() {
+            return Some(c.to_string());
+        }
+    }
+    None
+}
+
+fn find_binary(name: &str, extras: &[&str]) -> Option<PathBuf> {
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in path_var.split(':') {
+            let cand = Path::new(dir).join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    for e in extras {
+        let p = PathBuf::from(e);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn default_hw_for_kind(kind: NodeKind) -> (&'static str, &'static str, u32, u8, usize) {
+    match kind {
+        NodeKind::Router => ("virtio-net-pci", "virtio", 256, 1, 4),
+        NodeKind::Switch => ("e1000", "virtio", 512, 1, 8),
+        NodeKind::WifiAp => ("virtio-net-pci", "virtio", 128, 1, 2),
+        NodeKind::Server => ("virtio-net-pci", "virtio", 512, 2, 2),
+        NodeKind::Firewall => ("e1000", "virtio", 1024, 2, 4),
+        NodeKind::Pc => ("virtio-net-pci", "virtio", 1024, 2, 1),
+        _ => ("e1000", "virtio", 256, 1, 2),
+    }
+}
+
+fn load_persisted_custom_images(data_dir: &Path, out: &mut Vec<DiscoveredImage>) {
+    let file = data_dir.join("custom_images.yaml");
+    let Ok(text) = fs::read_to_string(&file) else {
+        return;
+    };
+    if let Ok(saved) = serde_yaml::from_str::<Vec<DiscoveredImage>>(&text) {
+        for img in saved {
+            if img.path.is_file() {
+                out.push(img);
+            }
+        }
+    }
+}
+
+fn save_persisted_custom_images(data_dir: &Path, all_images: &[DiscoveredImage]) -> Result<(), String> {
+    let customs: Vec<&DiscoveredImage> = all_images
+        .iter()
+        .filter(|i| i.source_note == "Uploaded by user")
+        .collect();
+    let yaml = serde_yaml::to_string(&customs).map_err(|e| e.to_string())?;
+    fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
+    let target = data_dir.join("custom_images.yaml");
+    let tmp = data_dir.join(format!("custom_images.yaml.tmp.{}", std::process::id()));
+    fs::write(&tmp, yaml).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, &target).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        e.to_string()
+    })
+}
+
+fn scan_image_dir(dir: &Path, source_note: &str, out: &mut Vec<DiscoveredImage>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if !p.is_file() || out.iter().any(|existing| existing.path == p) {
+            continue;
+        }
+        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+        if !matches!(ext.as_str(), "qcow2" | "img" | "raw" | "vmdk") {
+            continue;
+        }
+        let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("disk").to_string();
+        let kind = infer_kind_from_filename(&p);
+        let (nic, dif, ram, cpus, ports) = default_hw_for_kind(kind);
+        let size_mb = ent.metadata().map(|m| (m.len() / (1024 * 1024)).max(1)).unwrap_or(1);
+        out.push(DiscoveredImage {
+            id: format!("local-{fname}"),
+            label: format!("{} ({fname})", kind.label()),
+            kind,
+            version: fname,
+            path: p,
+            size_mb,
+            nic_model: nic.to_string(),
+            disk_if: dif.to_string(),
+            recommended_ram_mb: ram,
+            recommended_cpus: cpus,
+            recommended_ports: ports,
+            source_note: source_note.to_string(),
+        });
+    }
+}
+
+fn scan_silab_images(root: &Path, out: &mut Vec<DiscoveredImage>) {
+    if !root.is_dir() {
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(root.join("x86_64")) {
+        let mut ros_files: Vec<(String, PathBuf, u64)> = Vec::new();
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("qcow2") {
+                let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("chr").to_string();
+                let sz = ent.metadata().map(|m| m.len() / (1024 * 1024)).unwrap_or(0);
+                ros_files.push((stem, p, sz));
+            }
+        }
+        ros_files.sort_by(|a, b| b.0.cmp(&a.0));
+        for (ver, p, sz) in ros_files {
+            if out.iter().any(|existing| existing.path == p) {
+                continue;
+            }
+            out.push(DiscoveredImage {
+                id: format!("chr-{ver}"),
+                label: format!("RouterOS CHR {ver}"),
+                kind: NodeKind::Router,
+                version: ver,
+                path: p,
+                size_mb: sz,
+                nic_model: "virtio-net-pci".to_string(),
+                disk_if: "virtio".to_string(),
+                recommended_ram_mb: 256,
+                recommended_cpus: 1,
+                recommended_ports: 4,
+                source_note: "Host image library".to_string(),
+            });
+        }
+    }
+
+    let known: &[(&str, &str, NodeKind, &str, &str, &str, u32, u8, usize)] = &[
+        ("openwrt/openwrt.qcow2", "OpenWrt Router", NodeKind::WifiAp, "25.12", "virtio-net-pci", "virtio", 128, 1, 2),
+        ("ubuntu/ubuntu.qcow2", "Ubuntu Server 24.04", NodeKind::Server, "24.04 LTS", "virtio-net-pci", "virtio", 512, 2, 2),
+        ("opnsense/opnsense.qcow2", "OPNsense Firewall", NodeKind::Firewall, "24.7", "e1000", "virtio", 1024, 2, 4),
+        ("opnsense/pfsense.qcow2", "pfSense Firewall", NodeKind::Firewall, "CE", "e1000", "virtio", 1024, 2, 4),
+        ("cisco/ios.qcow2", "Cisco IOSv Router", NodeKind::Router, "15.9", "e1000", "virtio", 512, 1, 4),
+        ("cisco/iosl2.qcow2", "Cisco IOSvL2 Switch", NodeKind::Switch, "L2", "e1000", "virtio", 768, 1, 8),
+        ("ubuntu/kali.qcow2", "Kali Linux Workstation", NodeKind::Pc, "Rolling", "virtio-net-pci", "virtio", 2048, 2, 1),
+    ];
+    for (rel, label, kind, ver, nic, disk_if, ram, cpus, ports) in known {
+        let p = root.join(rel);
+        if p.is_file() && !out.iter().any(|existing| existing.path == p) {
+            let sz = fs::metadata(&p).map(|m| m.len() / (1024 * 1024)).unwrap_or(0);
+            out.push(DiscoveredImage {
+                id: rel.replace('/', "-"),
+                label: (*label).to_string(),
+                kind: *kind,
+                version: (*ver).to_string(),
+                path: p,
+                size_mb: sz,
+                nic_model: (*nic).to_string(),
+                disk_if: (*disk_if).to_string(),
+                recommended_ram_mb: *ram,
+                recommended_cpus: *cpus,
+                recommended_ports: *ports,
+                source_note: "Host image library".to_string(),
+            });
+        }
+    }
+}
+
+/// Non-blocking native OS file picker (Zenity / KDialog) so clicking the path field immediately
+/// opens a file upload window without freezing the egui UI.
+#[derive(Debug, Clone)]
+pub enum FilePickResult {
+    Selected(PathBuf),
+    Cancelled,
+    Error(String),
+}
+
+pub struct AsyncFilePicker {
+    pub active: bool,
+    pub target_context: FilePickerContext,
+    result: Arc<Mutex<Option<FilePickResult>>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilePickerContext {
+    ImagesPage,
+    AddNodeModal,
+}
+
+impl Default for AsyncFilePicker {
+    fn default() -> Self {
+        Self {
+            active: false,
+            target_context: FilePickerContext::ImagesPage,
+            result: Arc::new(Mutex::new(None)),
+        }
+    }
+}
+
+impl AsyncFilePicker {
+    pub fn open(&mut self, context: FilePickerContext) -> Result<(), String> {
+        if self.active {
+            return Ok(());
+        }
+        let picker_cmd = if let Some(z) = find_binary("zenity", &[]) {
+            (true, z)
+        } else if let Some(k) = find_binary("kdialog", &[]) {
+            (false, k)
+        } else {
+            return Err("No native file picker (zenity or kdialog) found on this system.".to_string());
+        };
+
+        self.active = true;
+        self.target_context = context;
+        if let Ok(mut r) = self.result.lock() {
+            *r = None;
+        }
+        let slot = Arc::clone(&self.result);
+
+        thread::spawn(move || {
+            let output = if picker_cmd.0 {
+                Command::new(&picker_cmd.1)
+                    .args([
+                        "--file-selection",
+                        "--title=Lab-ing — Select QEMU Disk Image",
+                        "--file-filter=VM Disk Images (*.qcow2 *.img *.raw *.vmdk *.iso) | *.qcow2 *.img *.raw *.vmdk *.iso",
+                        "--file-filter=All files | *",
+                    ])
+                    .output()
+            } else {
+                Command::new(&picker_cmd.1)
+                    .args([
+                        "--getopenfilename",
+                        ".",
+                        "*.qcow2 *.img *.raw *.vmdk *.iso | VM Disk Images",
+                    ])
+                    .output()
+            };
+
+            let res = match output {
+                Ok(out) if out.status.success() => {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if s.is_empty() {
+                        FilePickResult::Cancelled
+                    } else {
+                        FilePickResult::Selected(PathBuf::from(s))
+                    }
+                }
+                Ok(_) => FilePickResult::Cancelled,
+                Err(e) => FilePickResult::Error(format!("File dialog failed: {e}")),
+            };
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(res);
+            }
+        });
+        Ok(())
+    }
+
+    pub fn poll(&mut self) -> Option<(FilePickerContext, FilePickResult)> {
+        if !self.active {
+            return None;
+        }
+        let picked = self.result.lock().ok().and_then(|mut g| g.take());
+        if let Some(res) = picked {
+            self.active = false;
+            return Some((self.target_context, res));
+        }
+        None
+    }
+}
+
+/// Shared live topology snapshot consumed by the in-process L2 UDP Ethernet Fabric thread.
+#[derive(Debug, Clone, Default)]
+pub struct FabricLinkRule {
+    pub link_id: u32,
+    pub a_node: u32,
+    pub a_port_idx: usize,
+    pub b_node: u32,
+    pub b_port_idx: usize,
+    pub up: bool,
+    pub delay_ms: u32,
+    pub loss_pct: f32,
+}
+
+#[derive(Debug, Default)]
+pub struct FabricShared {
+    pub links: Arc<Vec<FabricLinkRule>>,
+    pub l2_bridge_nodes: Arc<HashSet<u32>>,
+    pub capture_link_id: Option<u32>,
+    pub captured_frames: VecDeque<PacketFrame>,
+    pub frame_counter: u32,
+    pub link_bytes: HashMap<u32, u64>,
+}
+
+pub fn vm_udp_port(node_id: u32, port_idx: usize) -> u16 {
+    let slot = (node_id % 200) as u16;
+    42000u16 + slot * 16 + (port_idx as u16).min(15)
+}
+
+pub fn fabric_udp_port(node_id: u32, port_idx: usize) -> u16 {
+    let slot = (node_id % 200) as u16;
+    46000u16 + slot * 16 + (port_idx as u16).min(15)
+}
+
+pub fn console_tcp_port(node_id: u32) -> u16 {
+    let slot = (node_id % 90) as u16;
+    24000u16 + slot * 10
+}
+
+/// Multi-client local serial proxy port that native terminals (gnome-terminal + socat) attach to!
+pub fn console_proxy_port(node_id: u32) -> u16 {
+    let slot = (node_id % 90) as u16;
+    25000u16 + slot * 10
+}
+
+/// VNC display number and TCP port for GUI Desktop Virtual PCs (e.g. Kali Linux).
+pub fn vnc_display_num(node_id: u32) -> u16 {
+    10u16.saturating_add((node_id % 80) as u16)
+}
+
+#[allow(dead_code)]
+pub fn vnc_tcp_port(node_id: u32) -> u16 {
+    5900u16.saturating_add(vnc_display_num(node_id))
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct LiveVmHandleInfo {
+    pub node_id: u32,
+    pub pid: u32,
+    pub image_path: PathBuf,
+    pub overlay_path: PathBuf,
+    pub qmp_sock: PathBuf,
+    pub console_port: u16,
+    pub proxy_port: u16,
+    pub vnc_port: Option<u16>,
+    pub winbox_port: u16,
+    pub ssh_port: u16,
+    pub web_port: u16,
+    pub accel: String,
+    pub cmdline_preview: String,
+    pub rss_mb: u32,
+    pub started_at: Instant,
+}
+
+#[allow(dead_code)]
+pub struct SerialSession {
+    pub output: Arc<Mutex<VecDeque<String>>>,
+    pub partial_line: Arc<Mutex<String>>,
+    pub tx_queue: Arc<Mutex<VecDeque<Vec<u8>>>>,
+    pub connected: Arc<AtomicBool>,
+    pub stop_flag: Arc<AtomicBool>,
+}
+
+impl SerialSession {
+    pub fn send_text(&self, text: &str) {
+        if let Ok(mut q) = self.tx_queue.lock() {
+            q.push_back(text.as_bytes().to_vec());
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn send_bytes(&self, bytes: &[u8]) {
+        if let Ok(mut q) = self.tx_queue.lock() {
+            q.push_back(bytes.to_vec());
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn lines_snapshot(&self) -> Vec<String> {
+        let mut lines: Vec<String> = self
+            .output
+            .lock()
+            .map(|o| o.iter().cloned().collect())
+            .unwrap_or_default();
+        if let Ok(part) = self.partial_line.lock() {
+            if !part.is_empty() {
+                lines.push(part.clone());
+            }
+        }
+        lines
+    }
+
+    #[allow(dead_code)]
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Relaxed)
+    }
+
+    pub fn stop(&self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+    }
+}
+
+struct RunningVm {
+    child: Child,
+    info: LiveVmHandleInfo,
+    serial: SerialSession,
+    port_sockets_stop: Arc<AtomicBool>,
+    relay_handles: Vec<JoinHandle<()>>,
+}
+
+pub struct QemuRuntimeManager {
+    pub host: HostQemuInfo,
+    pub active_account: String,
+    vms: HashMap<u32, RunningVm>,
+    pub fabric: Arc<Mutex<FabricShared>>,
+    fabric_started_at: Instant,
+}
+
+impl QemuRuntimeManager {
+    pub fn new() -> Self {
+        Self {
+            host: HostQemuInfo::detect(),
+            active_account: "admin".to_string(),
+            vms: HashMap::new(),
+            fabric: Arc::new(Mutex::new(FabricShared::default())),
+            fabric_started_at: Instant::now(),
+        }
+    }
+
+    pub fn set_active_account(&mut self, username: &str) {
+        let safe_acct = sanitize_path_component(username);
+        if self.active_account != safe_acct {
+            self.stop_all();
+            self.active_account = safe_acct;
+        }
+    }
+
+    pub fn vm_lab_dir(&self, lab_id: &str) -> PathBuf {
+        let safe_acct = sanitize_path_component(&self.active_account);
+        let safe_lab = sanitize_path_component(lab_id);
+        self.host.data_dir.join("vms").join(safe_acct).join(safe_lab)
+    }
+
+    pub fn fabric_started_at(&self) -> Instant {
+        self.fabric_started_at
+    }
+
+    pub fn is_running(&self, node_id: u32) -> bool {
+        self.vms.contains_key(&node_id)
+    }
+
+    pub fn running_count(&self) -> usize {
+        self.vms.len()
+    }
+
+    pub fn vm_info(&self, node_id: u32) -> Option<&LiveVmHandleInfo> {
+        self.vms.get(&node_id).map(|v| &v.info)
+    }
+
+    #[allow(dead_code)]
+    pub fn serial_lines(&self, node_id: u32) -> Option<(Vec<String>, bool)> {
+        self.vms
+            .get(&node_id)
+            .map(|v| (v.serial.lines_snapshot(), v.serial.is_connected()))
+    }
+
+    pub fn send_serial_command(&self, node_id: u32, line: &str) -> bool {
+        if let Some(vm) = self.vms.get(&node_id) {
+            vm.serial.send_text(&format!("{line}\r\n"));
+            true
+        } else {
+            false
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn send_serial_bytes(&self, node_id: u32, bytes: &[u8]) -> bool {
+        if let Some(vm) = self.vms.get(&node_id) {
+            vm.serial.send_bytes(bytes);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Launches the user's real laptop terminal (gnome-terminal / x-terminal-emulator with zsh + socat)
+    /// attached directly to this VM's live raw serial console!
+    pub fn open_native_terminal(&self, node_name: &str, node_id: u32, ssh_mode: bool) -> Result<String, String> {
+        let vm = self
+            .vms
+            .get(&node_id)
+            .ok_or_else(|| format!("{node_name} is not running. Boot the VM first."))?;
+
+        let term = self
+            .host
+            .detected_terminal
+            .as_deref()
+            .ok_or_else(|| "No terminal emulator found (install gnome-terminal or xterm).".to_string())?;
+        let shell = self.host.detected_shell.as_str();
+        let safe_name: String = node_name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            .collect();
+
+        let (title, inner_cmd) = if ssh_mode {
+            let ssh_p = vm.info.ssh_port;
+            (
+                format!("Lab-ing SSH — {safe_name} (:{ssh_p})"),
+                format!(
+                    "printf '\\033[1;36mLab-ing SSH Console -> {safe_name} (127.0.0.1:{ssh_p})\\033[0m\\n'; ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p {ssh_p} admin@127.0.0.1; printf '\\nPress Enter to close… '; read _dummy"
+                ),
+            )
+        } else {
+            let proxy_p = vm.info.proxy_port;
+            let connect_cmd = if self.host.has_socat {
+                format!("socat -,raw,echo=0,escape=0x1d TCP:127.0.0.1:{proxy_p}")
+            } else {
+                format!("nc 127.0.0.1 {proxy_p}")
+            };
+            (
+                format!("Lab-ing Console — {safe_name} (QEMU Serial)"),
+                format!(
+                    "printf '\\033[1;34m╔══════════════════════════════════════════════════════════╗\\033[0m\\n'; \
+                     printf '\\033[1;34m║\\033[0m  Lab-ing Live QEMU Serial Console: \\033[1;32m{safe_name}\\033[0m (PID {})  \\033[1;34m║\\033[0m\\n'; \
+                     printf '\\033[1;34m║\\033[0m  Press \\033[1;33mEnter\\033[0m for prompt · \\033[1;33mCtrl+]\\033[0m to detach terminal      \\033[1;34m║\\033[0m\\n'; \
+                     printf '\\033[1;34m╚══════════════════════════════════════════════════════════╝\\033[0m\\n'; \
+                     {connect_cmd}",
+                    vm.info.pid
+                ),
+            )
+        };
+
+        let mut cmd = Command::new(term);
+        match term {
+            "gnome-terminal" | "ptyxis" | "kgx" => {
+                cmd.args(["--title", &title, "--", shell, "-c", &inner_cmd]);
+            }
+            "konsole" | "kitty" | "alacritty" | "xfce4-terminal" => {
+                cmd.args(["--title", &title, "-e", shell, "-c", &inner_cmd]);
+            }
+            "wezterm" => {
+                cmd.args(["start", "--", shell, "-c", &inner_cmd]);
+            }
+            "tilix" => {
+                cmd.args(["-t", &title, "-e", &format!("{shell} -c \"{inner_cmd}\"")]);
+            }
+            "xterm" => {
+                cmd.args(["-T", &title, "-e", shell, "-c", &inner_cmd]);
+            }
+            _ => {
+                cmd.args(["-e", shell, "-c", &inner_cmd]);
+            }
+        }
+
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed to launch {term}: {e}"))?;
+
+        Ok(format!(
+            "Opened {} in {} ({})",
+            node_name,
+            term,
+            if ssh_mode { "SSH" } else { "QEMU Serial" }
+        ))
+    }
+
+    pub fn sync_fabric(&self, lab: &Lab) {
+        let Ok(mut shared) = self.fabric.lock() else {
+            return;
+        };
+        let bridges: HashSet<u32> = lab
+            .nodes
+            .iter()
+            .filter(|n| n.kind.is_l2_transparent() && n.vm_image_path.is_none())
+            .map(|n| n.id)
+            .collect();
+        shared.l2_bridge_nodes = Arc::new(bridges);
+
+        let links: Vec<FabricLinkRule> = lab
+            .links
+            .iter()
+            .filter_map(|l| {
+                let na = lab.node(l.a_node)?;
+                let nb = lab.node(l.b_node)?;
+                let a_idx = na.interfaces.iter().position(|i| i.name == l.a_port)?;
+                let b_idx = nb.interfaces.iter().position(|i| i.name == l.b_port)?;
+                Some(FabricLinkRule {
+                    link_id: l.id,
+                    a_node: l.a_node,
+                    a_port_idx: a_idx,
+                    b_node: l.b_node,
+                    b_port_idx: b_idx,
+                    up: l.up,
+                    delay_ms: l.impairment.delay_ms,
+                    loss_pct: l.impairment.loss_pct,
+                })
+            })
+            .collect();
+        shared.links = Arc::new(links);
+    }
+
+    pub fn set_capture_link(&self, link_id: Option<u32>) {
+        if let Ok(mut shared) = self.fabric.lock() {
+            if shared.capture_link_id != link_id {
+                shared.capture_link_id = link_id;
+                shared.captured_frames.clear();
+            }
+        }
+    }
+
+    pub fn drain_captured_frames(&self) -> Vec<PacketFrame> {
+        if let Ok(mut shared) = self.fabric.lock() {
+            shared.captured_frames.drain(..).collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn link_traffic_bytes(&self, link_id: u32) -> u64 {
+        self.fabric
+            .lock()
+            .ok()
+            .and_then(|s| s.link_bytes.get(&link_id).copied())
+            .unwrap_or(0)
+    }
+
+    pub fn poll_processes(&mut self, lab: &mut Lab) {
+        let mut exited = Vec::new();
+        for (&nid, vm) in &mut self.vms {
+            match vm.child.try_wait() {
+                Ok(Some(_status)) => exited.push(nid),
+                Ok(None) => {
+                    vm.info.rss_mb = read_proc_rss_mb(vm.info.pid);
+                    if let Some(n) = lab.node_mut(nid) {
+                        n.mem_used_mb = vm.info.rss_mb;
+                        n.state = crate::model::NodeState::Running;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        for nid in exited {
+            if let Some(vm) = self.vms.remove(&nid) {
+                vm.serial.stop();
+                vm.port_sockets_stop.store(true, Ordering::Relaxed);
+                let _ = fs::remove_file(&vm.info.qmp_sock);
+            }
+            if let Some(n) = lab.node_mut(nid) {
+                n.state = crate::model::NodeState::Stopped;
+                n.cpu_pct = 0.0;
+                n.mem_used_mb = 0;
+            }
+        }
+    }
+
+    pub fn is_desktop_node(node: &Node) -> bool {
+        if node.kind == NodeKind::Pc {
+            return true;
+        }
+        let hay = format!(
+            "{} {}",
+            node.vm_image_label.as_deref().unwrap_or("").to_lowercase(),
+            node.vm_image_path.as_deref().unwrap_or("").to_lowercase()
+        );
+        hay.contains("kali") || hay.contains("desktop") || hay.contains("gui")
+    }
+
+    /// Launches a dedicated pop-up GUI Desktop window (TigerVNC / VNC Viewer) connected to a
+    /// Virtual PC's live QEMU VirtIO-VGA + VNC display! Runs connection wait off-thread so the UI never freezes.
+    pub fn open_desktop_window(&self, node_name: &str, node_id: u32) -> Result<String, String> {
+        let vm = self
+            .vms
+            .get(&node_id)
+            .ok_or_else(|| format!("{node_name} is not running. Boot the Virtual PC first."))?;
+        let vnc_port = vm.info.vnc_port.ok_or_else(|| {
+            format!("{node_name} was booted without GUI desktop display. Reboot it as a Desktop PC.")
+        })?;
+        let viewer = self
+            .host
+            .detected_vnc_viewer
+            .clone()
+            .ok_or_else(|| "No VNC viewer found (install tigervnc-viewer or remmina).".to_string())?;
+
+        thread::spawn(move || {
+            // Wait up to 3 seconds for QEMU's VNC port to accept connections (e.g., right after boot)
+            for _ in 0..30 {
+                if TcpStream::connect(("127.0.0.1", vnc_port)).is_ok() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+
+            let mut cmd = Command::new(&viewer);
+            match viewer.as_str() {
+                "xtigervncviewer" | "vncviewer" => {
+                    cmd.args([
+                        "-RemoteResize=1",
+                        "-DesktopSize=1280x800",
+                        "-CursorType=System",
+                        &format!("127.0.0.1::{vnc_port}"),
+                    ]);
+                }
+                "remmina" => {
+                    cmd.args(["-c", &format!("vnc://127.0.0.1:{vnc_port}")]);
+                }
+                _ => {
+                    cmd.arg(format!("127.0.0.1::{vnc_port}"));
+                }
+            }
+            let _ = cmd
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        });
+
+        Ok(format!(
+            "Opening Desktop GUI window for {} (VNC 127.0.0.1:{})",
+            node_name, vnc_port
+        ))
+    }
+
+    pub fn is_vm_node(node: &Node) -> bool {
+        if !node.kind.has_console() || node.kind.is_office_device() || node.kind.is_fiber_device() {
+            return false;
+        }
+        if node.kind.is_l2_transparent() && node.vm_image_path.is_none() {
+            return false;
+        }
+        true
+    }
+
+    pub fn start_node(&mut self, lab: &Lab, node: &Node) -> Result<String, String> {
+        if !Self::is_vm_node(node) {
+            return Ok(format!("{} runs natively in the Lab-ing L2 fabric (no VM needed)", node.name));
+        }
+        if self.vms.contains_key(&node.id) {
+            return Ok(format!("{} is already running", node.name));
+        }
+        let qemu_bin = self
+            .host
+            .qemu_bin
+            .clone()
+            .ok_or_else(|| "qemu-system-x86_64 was not found on this machine.".to_string())?;
+        let qemu_img_bin = self
+            .host
+            .qemu_img_bin
+            .clone()
+            .ok_or_else(|| "qemu-img was not found on this machine.".to_string())?;
+
+        let (image_path, nic_model, disk_if) = if let Some(explicit) = &node.vm_image_path {
+            let p = PathBuf::from(explicit);
+            if !p.is_file() {
+                return Err(format!("Configured image not found: {}", p.display()));
+            }
+            let (nic, dif) = self
+                .host
+                .images
+                .iter()
+                .find(|i| i.path == p)
+                .map(|i| (i.nic_model.clone(), i.disk_if.clone()))
+                .unwrap_or_else(|| {
+                    let (a, b, _, _, _) = default_hw_for_kind(node.kind);
+                    (a.to_string(), b.to_string())
+                });
+            (p, nic, dif)
+        } else if let Some(img) = self.host.default_image_for(node.kind) {
+            (img.path.clone(), img.nic_model.clone(), img.disk_if.clone())
+        } else {
+            return Err(format!(
+                "No disk image installed for {}. Upload one in Device Images.",
+                node.kind.label()
+            ));
+        };
+
+        let vm_dir = self.vm_lab_dir(&lab.id);
+        fs::create_dir_all(&vm_dir).map_err(|e| format!("Failed to create VM dir: {e}"))?;
+        let overlay_path = vm_dir.join(format!("node-{}.qcow2", node.id));
+        let backing_meta = vm_dir.join(format!("node-{}.backing", node.id));
+        let qmp_sock = vm_dir.join(format!("node-{}.qmp", node.id));
+        let _ = fs::remove_file(&qmp_sock);
+
+        let requested_base = image_path.to_string_lossy().to_string();
+        let needs_new_overlay = if overlay_path.is_file() {
+            match fs::read_to_string(&backing_meta) {
+                Ok(recorded) => recorded.trim() != requested_base,
+                Err(_) => {
+                    // Legacy overlay created before sidecar tracking: verify via `qemu-img info`
+                    let matches_base = Command::new(&qemu_img_bin)
+                        .args(["info", &overlay_path.to_string_lossy()])
+                        .output()
+                        .ok()
+                        .map(|o| String::from_utf8_lossy(&o.stdout).contains(&requested_base))
+                        .unwrap_or(true);
+                    !matches_base
+                }
+            }
+        } else {
+            true
+        };
+
+        if needs_new_overlay {
+            let _ = fs::remove_file(&overlay_path);
+            let fmt = backing_format_for_image(&image_path);
+            let out = Command::new(&qemu_img_bin)
+                .args([
+                    "create",
+                    "-f",
+                    "qcow2",
+                    "-F",
+                    fmt,
+                    "-b",
+                    &requested_base,
+                    &overlay_path.to_string_lossy(),
+                ])
+                .output()
+                .map_err(|e| format!("Failed to run qemu-img: {e}"))?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr);
+                return Err(format!("qemu-img overlay failed: {err}"));
+            }
+            let _ = fs::write(&backing_meta, &requested_base);
+        }
+
+        let con_port = console_tcp_port(node.id);
+        let proxy_port = console_proxy_port(node.id);
+        let has_desktop = Self::is_desktop_node(node);
+        let used_vnc_ports: HashSet<u16> = self.vms.values().filter_map(|v| v.info.vnc_port).collect();
+        let mut vnc_disp = vnc_display_num(node.id);
+        while has_desktop && used_vnc_ports.contains(&(5900u16.saturating_add(vnc_disp))) {
+            vnc_disp = 10 + ((vnc_disp - 10 + 1) % 80);
+            if vnc_disp == vnc_display_num(node.id) {
+                break;
+            }
+        }
+        let vnc_port = if has_desktop { Some(5900u16.saturating_add(vnc_disp)) } else { None };
+        let winbox_port = node.management_port();
+        let ssh_port = winbox_port + 1;
+        let web_port = winbox_port + 2;
+        let ram = if has_desktop {
+            node.ram_mb.max(1024)
+        } else {
+            node.ram_mb.max(128)
+        };
+        let cpus = node.cpus.max(1);
+        let accel = if self.host.kvm_available { "kvm" } else { "tcg" };
+        let machine_arg = if self.host.kvm_available {
+            "pc,accel=kvm:tcg"
+        } else {
+            "pc,accel=tcg"
+        };
+
+        let mut args: Vec<String> = vec![
+            "-name".into(),
+            format!("labing-{}", node.name),
+            "-machine".into(),
+            machine_arg.into(),
+            "-m".into(),
+            ram.to_string(),
+            "-smp".into(),
+            cpus.to_string(),
+        ];
+
+        if has_desktop {
+            // Virtual GPU + seamless USB tablet mouse + localhost VNC server for pop-up Desktop GUI!
+            args.extend([
+                "-vga".into(),
+                "virtio".into(),
+                "-usb".into(),
+                "-device".into(),
+                "usb-tablet".into(),
+                "-vnc".into(),
+                format!("127.0.0.1:{vnc_disp}"),
+            ]);
+        } else {
+            args.extend(["-display".into(), "none".into()]);
+        }
+
+        args.extend([
+            "-drive".into(),
+            format!("file={},format=qcow2,if={}", overlay_path.display(), disk_if),
+            "-chardev".into(),
+            format!("socket,id=con0,host=127.0.0.1,port={con_port},server=on,wait=off"),
+            "-serial".into(),
+            "chardev:con0".into(),
+            "-qmp".into(),
+            format!("unix:{},server=on,wait=off", qmp_sock.display()),
+            "-netdev".into(),
+            format!(
+                "user,id=mgmt,hostfwd=tcp:127.0.0.1:{winbox_port}-:8291,hostfwd=tcp:127.0.0.1:{ssh_port}-:22,hostfwd=tcp:127.0.0.1:{web_port}-:80"
+            ),
+            "-device".into(),
+            format!(
+                "{nic_model},netdev=mgmt,mac=02:4c:ab:{:02x}:{:02x}:00",
+                (node.id >> 8) & 0xFF,
+                node.id & 0xFF
+            ),
+        ]);
+
+        if self.host.kvm_available {
+            args.push("-cpu".into());
+            args.push("host".into());
+        }
+
+        let data_ports = node.interfaces.len().min(8);
+        for port_idx in 0..data_ports {
+            let vm_p = vm_udp_port(node.id, port_idx);
+            let fab_p = fabric_udp_port(node.id, port_idx);
+            let mac = &node.interfaces[port_idx].mac;
+            args.push("-netdev".into());
+            args.push(format!(
+                "socket,id=p{port_idx},udp=127.0.0.1:{fab_p},localaddr=127.0.0.1:{vm_p}"
+            ));
+            args.push("-device".into());
+            args.push(format!("{nic_model},netdev=p{port_idx},mac={mac}"));
+        }
+
+        let cmdline_preview = format!("{} {}", qemu_bin.display(), args.join(" "));
+
+        let port_stop = Arc::new(AtomicBool::new(false));
+        let mut relay_handles = Vec::with_capacity(data_ports);
+        for port_idx in 0..data_ports {
+            if let Some(h) = spawn_fabric_port_relay(
+                node.id,
+                port_idx,
+                Arc::clone(&self.fabric),
+                Arc::clone(&port_stop),
+                self.fabric_started_at,
+            ) {
+                relay_handles.push(h);
+            }
+        }
+
+        let child = Command::new(&qemu_bin)
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| {
+                port_stop.store(true, Ordering::Relaxed);
+                for h in relay_handles.drain(..) {
+                    let _ = h.join();
+                }
+                format!("Failed to launch QEMU: {e}")
+            })?;
+
+        let pid = child.id();
+        let serial = spawn_serial_console_proxy(node.name.clone(), con_port, proxy_port);
+
+        let info = LiveVmHandleInfo {
+            node_id: node.id,
+            pid,
+            image_path,
+            overlay_path,
+            qmp_sock,
+            console_port: con_port,
+            proxy_port,
+            vnc_port,
+            winbox_port,
+            ssh_port,
+            web_port,
+            accel: accel.to_uppercase(),
+            cmdline_preview,
+            rss_mb: 0,
+            started_at: Instant::now(),
+        };
+
+        self.vms.insert(
+            node.id,
+            RunningVm {
+                child,
+                info,
+                serial,
+                port_sockets_stop: port_stop,
+                relay_handles,
+            },
+        );
+        self.sync_fabric(lab);
+
+        Ok(format!(
+            "Booted {} (PID {}, {}) — double-click to open terminal",
+            node.name,
+            pid,
+            accel.to_uppercase()
+        ))
+    }
+
+    pub fn stop_node(&mut self, node_id: u32, graceful: bool) -> String {
+        let Some(mut vm) = self.vms.remove(&node_id) else {
+            return "VM is already stopped".to_string();
+        };
+        if graceful {
+            let _ = send_qmp_command(&vm.info.qmp_sock, r#"{"execute":"system_powerdown"}"#);
+            let deadline = Instant::now() + Duration::from_millis(1800);
+            while Instant::now() < deadline {
+                if let Ok(Some(_)) = vm.child.try_wait() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(60));
+            }
+        }
+        let _ = vm.child.kill();
+        let _ = vm.child.wait();
+        vm.serial.stop();
+        vm.port_sockets_stop.store(true, Ordering::Relaxed);
+        for handle in vm.relay_handles {
+            let _ = handle.join();
+        }
+        let _ = fs::remove_file(&vm.info.qmp_sock);
+        format!("Stopped QEMU VM (PID {})", vm.info.pid)
+    }
+
+    pub fn reset_node(&self, node_id: u32) -> Result<String, String> {
+        let Some(vm) = self.vms.get(&node_id) else {
+            return Err("VM is not running".to_string());
+        };
+        send_qmp_command(&vm.info.qmp_sock, r#"{"execute":"system_reset"}"#)?;
+        Ok(format!("Sent QMP hard reset to PID {}", vm.info.pid))
+    }
+
+    pub fn wipe_node_disk(&mut self, lab_id: &str, node_id: u32) -> Result<String, String> {
+        if self.vms.contains_key(&node_id) {
+            self.stop_node(node_id, false);
+        }
+        let vm_dir = self.vm_lab_dir(lab_id);
+        let overlay = vm_dir.join(format!("node-{node_id}.qcow2"));
+        let backing_meta = vm_dir.join(format!("node-{node_id}.backing"));
+        if overlay.is_file() {
+            fs::remove_file(&overlay).map_err(|e| format!("Failed to delete overlay: {e}"))?;
+        }
+        let _ = fs::remove_file(&backing_meta);
+        Ok("Wiped VM disk overlay — next boot starts fresh from base image".to_string())
+    }
+
+    pub fn stop_all(&mut self) {
+        let ids: Vec<u32> = self.vms.keys().copied().collect();
+        for id in ids {
+            self.stop_node(id, false);
+        }
+    }
+}
+
+impl Drop for QemuRuntimeManager {
+    fn drop(&mut self) {
+        self.stop_all();
+    }
+}
+
+fn send_qmp_command(sock_path: &Path, json_cmd: &str) -> Result<(), String> {
+    let mut stream = UnixStream::connect(sock_path).map_err(|e| format!("QMP connect failed: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+    let mut greeting = String::new();
+    let _ = reader.read_line(&mut greeting);
+    stream
+        .write_all(b"{\"execute\":\"qmp_capabilities\"}\n")
+        .map_err(|e| e.to_string())?;
+    let mut ack = String::new();
+    let _ = reader.read_line(&mut ack);
+    stream
+        .write_all(format!("{json_cmd}\n").as_bytes())
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn read_proc_rss_mb(pid: u32) -> u32 {
+    // Prefer /proc/<pid>/status VmRSS (reported in kB, independent of host page size)
+    if let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+                    return (kb / 1024) as u32;
+                }
+            }
+        }
+    }
+    let Ok(text) = fs::read_to_string(format!("/proc/{pid}/statm")) else {
+        return 0;
+    };
+    let mut parts = text.split_whitespace();
+    let _size = parts.next();
+    let resident_pages: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    ((resident_pages * 4096) / (1024 * 1024)) as u32
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnsiStripState {
+    Normal,
+    EscSeen,
+    Csi,
+    Osc,
+    OscEsc,
+}
+
+fn strip_ansi_into_lines(
+    slice: &[u8],
+    state: &mut AnsiStripState,
+    out: &mut VecDeque<String>,
+    part: &mut String,
+) {
+    for &b in slice {
+        match *state {
+            AnsiStripState::EscSeen => {
+                *state = match b {
+                    b'[' => AnsiStripState::Csi,
+                    b']' => AnsiStripState::Osc,
+                    // 2-byte escape sequence complete
+                    _ => AnsiStripState::Normal,
+                };
+                continue;
+            }
+            AnsiStripState::Csi => {
+                if (0x40..=0x7E).contains(&b) {
+                    *state = AnsiStripState::Normal;
+                }
+                continue;
+            }
+            AnsiStripState::Osc => {
+                if b == 0x07 {
+                    *state = AnsiStripState::Normal;
+                } else if b == 0x1B {
+                    *state = AnsiStripState::OscEsc;
+                }
+                continue;
+            }
+            AnsiStripState::OscEsc => {
+                *state = if b == b'\\' {
+                    AnsiStripState::Normal
+                } else {
+                    AnsiStripState::Osc
+                };
+                continue;
+            }
+            AnsiStripState::Normal => {}
+        }
+
+        if b == 0x1B {
+            *state = AnsiStripState::EscSeen;
+            continue;
+        }
+        match b {
+            b'\n' => {
+                out.push_back(std::mem::take(part));
+                while out.len() > 500 {
+                    out.pop_front();
+                }
+            }
+            b'\r' => {}
+            0x08 | 0x7F => {
+                part.pop();
+            }
+            b'\t' => part.push_str("    "),
+            0x20..=0x7E => part.push(b as char),
+            _ => {}
+        }
+    }
+}
+
+struct SerialClient {
+    stream: TcpStream,
+    tx_buf: VecDeque<u8>,
+}
+
+impl SerialClient {
+    fn enqueue(&mut self, bytes: &[u8]) {
+        const MAX_BUF: usize = 32 * 1024;
+        if self.tx_buf.len() + bytes.len() > MAX_BUF {
+            let overflow = (self.tx_buf.len() + bytes.len()).saturating_sub(MAX_BUF);
+            let drop_n = overflow.min(self.tx_buf.len());
+            self.tx_buf.drain(..drop_n);
+        }
+        self.tx_buf.extend(bytes.iter().copied());
+    }
+
+    /// Flushes buffered bytes to the non-blocking client socket. Returns `false` only on fatal I/O error.
+    fn flush(&mut self) -> bool {
+        while !self.tx_buf.is_empty() {
+            let (head, _) = self.tx_buf.as_slices();
+            if head.is_empty() {
+                self.tx_buf.make_contiguous();
+                continue;
+            }
+            match self.stream.write(head) {
+                Ok(0) => return false,
+                Ok(n) => {
+                    self.tx_buf.drain(..n);
+                }
+                Err(ref e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => {
+                    return true;
+                }
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+}
+
+/// Connects to QEMU's internal serial TCP socket AND exposes a multi-client local TCP Serial Proxy
+/// on `proxy_port` so native laptop terminals (gnome-terminal + socat) can attach, detach,
+/// and re-attach seamlessly at any time with full raw VT100/ANSI fidelity and scrollback replay!
+fn spawn_serial_console_proxy(node_name: String, qemu_port: u16, proxy_port: u16) -> SerialSession {
+    let output = Arc::new(Mutex::new(VecDeque::with_capacity(400)));
+    let partial_line = Arc::new(Mutex::new(String::new()));
+    let tx_queue: Arc<Mutex<VecDeque<Vec<u8>>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let connected = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+
+    if let Ok(mut out) = output.lock() {
+        out.push_back(format!(
+            "[Lab-ing QEMU Serial] Connecting to {} (proxy :{})…",
+            node_name, proxy_port
+        ));
+    }
+
+    let out_c = Arc::clone(&output);
+    let part_c = Arc::clone(&partial_line);
+    let tx_c = Arc::clone(&tx_queue);
+    let conn_c = Arc::clone(&connected);
+    let stop_c = Arc::clone(&stop_flag);
+
+    thread::spawn(move || {
+        let proxy_listener = TcpListener::bind(("127.0.0.1", proxy_port)).ok();
+        if let Some(ref l) = proxy_listener {
+            let _ = l.set_nonblocking(true);
+        }
+
+        let mut stream_opt = None;
+        for _ in 0..45 {
+            if stop_c.load(Ordering::Relaxed) {
+                return;
+            }
+            if let Ok(s) = TcpStream::connect(("127.0.0.1", qemu_port)) {
+                let _ = s.set_nonblocking(true);
+                stream_opt = Some(s);
+                break;
+            }
+            thread::sleep(Duration::from_millis(120));
+        }
+
+        let Some(mut qemu_stream) = stream_opt else {
+            if let Ok(mut out) = out_c.lock() {
+                out.push_back("[Lab-ing QEMU Serial] Could not connect to VM serial socket.".to_string());
+            }
+            return;
+        };
+
+        conn_c.store(true, Ordering::Relaxed);
+        if let Ok(mut out) = out_c.lock() {
+            out.push_back("[Lab-ing QEMU Serial] Connected! Open in Laptop Terminal for full interactive CLI.".to_string());
+        }
+
+        let mut clients: Vec<SerialClient> = Vec::new();
+        let mut raw_scrollback: VecDeque<u8> = VecDeque::with_capacity(8192);
+        let mut buf = [0u8; 2048];
+        let mut client_buf = [0u8; 1024];
+        let mut ansi_state = AnsiStripState::Normal;
+
+        'proxy: while !stop_c.load(Ordering::Relaxed) {
+            // 1. Accept any newly opened laptop terminal connections and replay recent raw bytes
+            if let Some(ref listener) = proxy_listener {
+                while let Ok((stream, _)) = listener.accept() {
+                    let _ = stream.set_nonblocking(true);
+                    let mut sc = SerialClient {
+                        stream,
+                        tx_buf: VecDeque::new(),
+                    };
+                    if !raw_scrollback.is_empty() {
+                        let replay: Vec<u8> = raw_scrollback.iter().copied().collect();
+                        sc.enqueue(&replay);
+                        sc.flush();
+                    }
+                    clients.push(sc);
+                }
+            }
+
+            // 2. Forward keystrokes from built-in UI queue -> QEMU
+            let pending: Vec<Vec<u8>> = tx_c
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain(..)
+                .collect();
+            for chunk in pending {
+                if let Err(e) = qemu_stream.write_all(&chunk) {
+                    if e.kind() != ErrorKind::WouldBlock && e.kind() != ErrorKind::Interrupted {
+                        break 'proxy;
+                    }
+                }
+            }
+
+            // 3. Forward raw keystrokes from every connected laptop terminal -> QEMU
+            let mut dead_clients = Vec::new();
+            for (idx, client) in clients.iter_mut().enumerate() {
+                match client.stream.read(&mut client_buf) {
+                    Ok(0) => dead_clients.push(idx),
+                    Ok(n) => {
+                        if let Err(e) = qemu_stream.write_all(&client_buf[..n]) {
+                            if e.kind() != ErrorKind::WouldBlock && e.kind() != ErrorKind::Interrupted {
+                                break 'proxy;
+                            }
+                        }
+                    }
+                    Err(ref e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => {}
+                    Err(_) => dead_clients.push(idx),
+                }
+            }
+            for idx in dead_clients.into_iter().rev() {
+                clients.remove(idx);
+            }
+
+            // Flush any queued outbound bytes to slow non-blocking clients
+            clients.retain_mut(|c| c.flush());
+
+            // 4. Read raw bytes from QEMU -> broadcast to all laptop terminals + update built-in preview buffer
+            match qemu_stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let slice = &buf[..n];
+                    for &b in slice {
+                        raw_scrollback.push_back(b);
+                        while raw_scrollback.len() > 8192 {
+                            raw_scrollback.pop_front();
+                        }
+                    }
+
+                    // Broadcast raw ANSI/VT100 bytes directly to attached native terminals without dropping on WouldBlock
+                    clients.retain_mut(|c| {
+                        c.enqueue(slice);
+                        c.flush()
+                    });
+
+                    // Update stripped text lines for optional in-app quick console
+                    let mut out = out_c.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut part = part_c.lock().unwrap_or_else(|e| e.into_inner());
+                    strip_ansi_into_lines(slice, &mut ansi_state, &mut out, &mut part);
+                }
+                Err(ref e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => {
+                    thread::sleep(Duration::from_millis(12));
+                }
+                Err(_) => break,
+            }
+        }
+        conn_c.store(false, Ordering::Relaxed);
+    });
+
+    SerialSession {
+        output,
+        partial_line,
+        tx_queue,
+        connected,
+        stop_flag,
+    }
+}
+
+#[derive(Eq, PartialEq)]
+struct ScheduledFrame {
+    deliver_at: Instant,
+    seq: u64,
+    dst_udp: u16,
+    payload: Vec<u8>,
+}
+
+impl Ord for ScheduledFrame {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.deliver_at
+            .cmp(&other.deliver_at)
+            .then_with(|| self.seq.cmp(&other.seq))
+    }
+}
+
+impl PartialOrd for ScheduledFrame {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+pub fn spawn_fabric_port_relay(
+    src_node: u32,
+    src_port_idx: usize,
+    fabric: Arc<Mutex<FabricShared>>,
+    stop: Arc<AtomicBool>,
+    started_at: Instant,
+) -> Option<JoinHandle<()>> {
+    let bind_port = fabric_udp_port(src_node, src_port_idx);
+    let sock = match UdpSocket::bind(("127.0.0.1", bind_port)) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!(
+                "[lab-ing fabric] failed to bind UDP 127.0.0.1:{bind_port} for node {src_node} port {src_port_idx}: {err}"
+            );
+            return None;
+        }
+    };
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(40)));
+
+    let handle = thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        let mut delayed_queue: BinaryHeap<Reverse<ScheduledFrame>> = BinaryHeap::new();
+        let mut loss_accum: HashMap<(u32, usize), f32> = HashMap::new();
+        let mut sched_seq: u64 = 0;
+
+        while !stop.load(Ordering::Relaxed) {
+            // Drain any due delayed frames without blocking the socket receive loop
+            let now = Instant::now();
+            while let Some(Reverse(top)) = delayed_queue.peek() {
+                if top.deliver_at <= now {
+                    if let Some(Reverse(item)) = delayed_queue.pop() {
+                        let _ = sock.send_to(&item.payload, ("127.0.0.1", item.dst_udp));
+                    }
+                } else {
+                    break;
+                }
+            }
+
+            let timeout_ms = if delayed_queue.is_empty() { 40 } else { 8 };
+            let _ = sock.set_read_timeout(Some(Duration::from_millis(timeout_ms)));
+
+            let Ok((len, _addr)) = sock.recv_from(&mut buf) else {
+                continue;
+            };
+            if len < 14 {
+                continue;
+            }
+
+            let targets: Vec<(u32, usize, u32, f32)> = {
+                let Ok(mut shared) = fabric.lock() else {
+                    continue;
+                };
+                let mut dests = Vec::new();
+                let mut visited_l2 = Vec::new();
+                // O(1) Arc refcount clones — zero Vec/HashSet allocation per Ethernet frame!
+                let links_snap = Arc::clone(&shared.links);
+                let bridges_snap = Arc::clone(&shared.l2_bridge_nodes);
+                let mut traversed_link_ids: Vec<u32> = Vec::new();
+
+                for l in links_snap.iter() {
+                    if !l.up {
+                        continue;
+                    }
+                    let peer = if l.a_node == src_node && l.a_port_idx == src_port_idx {
+                        Some((l.b_node, l.b_port_idx, l.link_id, l.delay_ms, l.loss_pct))
+                    } else if l.b_node == src_node && l.b_port_idx == src_port_idx {
+                        Some((l.a_node, l.a_port_idx, l.link_id, l.delay_ms, l.loss_pct))
+                    } else {
+                        None
+                    };
+                    if let Some((pn, pp, lid, dly, loss)) = peer {
+                        traversed_link_ids.push(lid);
+                        if bridges_snap.contains(&pn) {
+                            visited_l2.push((pn, pp, dly, loss));
+                        } else {
+                            dests.push((pn, pp, dly, loss));
+                        }
+                    }
+                }
+
+                // Multi-hop BFS through chained Virtual Switches / Hubs
+                let mut seen_switches = HashSet::new();
+                let mut queue = VecDeque::new();
+                for item in visited_l2 {
+                    if seen_switches.insert(item.0) {
+                        queue.push_back(item);
+                    }
+                }
+                while let Some((sw_id, in_port, d0, l0)) = queue.pop_front() {
+                    for l in links_snap.iter() {
+                        if !l.up {
+                            continue;
+                        }
+                        let combined_loss =
+                            100.0 * (1.0 - (1.0 - (l0 / 100.0).clamp(0.0, 1.0)) * (1.0 - (l.loss_pct / 100.0).clamp(0.0, 1.0)));
+                        let out = if l.a_node == sw_id && l.a_port_idx != in_port {
+                            Some((l.b_node, l.b_port_idx, l.link_id, d0.saturating_add(l.delay_ms), combined_loss))
+                        } else if l.b_node == sw_id && l.b_port_idx != in_port {
+                            Some((l.a_node, l.a_port_idx, l.link_id, d0.saturating_add(l.delay_ms), combined_loss))
+                        } else {
+                            None
+                        };
+                        if let Some((pn, pp, lid, dly, loss)) = out {
+                            // Allow hairpinning between two different ports of the same node, block self-port loop
+                            if pn == src_node && pp == src_port_idx {
+                                continue;
+                            }
+                            traversed_link_ids.push(lid);
+                            if bridges_snap.contains(&pn) {
+                                if seen_switches.insert(pn) {
+                                    queue.push_back((pn, pp, dly, loss));
+                                }
+                            } else {
+                                dests.push((pn, pp, dly, loss));
+                            }
+                        }
+                    }
+                }
+
+                // Update traffic counters & capture on every traversed link (including downstream switch links)
+                for lid in traversed_link_ids {
+                    *shared.link_bytes.entry(lid).or_insert(0) += len as u64;
+                    if shared.capture_link_id == Some(lid) {
+                        shared.frame_counter = shared.frame_counter.wrapping_add(1);
+                        let frame = decode_ethernet_frame(
+                            shared.frame_counter,
+                            started_at.elapsed().as_secs_f32(),
+                            &buf[..len],
+                        );
+                        shared.captured_frames.push_back(frame);
+                        while shared.captured_frames.len() > 120 {
+                            shared.captured_frames.pop_front();
+                        }
+                    }
+                }
+                dests
+            };
+
+            let recv_now = Instant::now();
+            for (dst_node, dst_port_idx, delay_ms, loss_pct) in targets {
+                if loss_pct > 0.0 {
+                    let acc = loss_accum.entry((dst_node, dst_port_idx)).or_insert(0.0);
+                    *acc += (loss_pct / 100.0).clamp(0.0, 1.0);
+                    if *acc >= 1.0 - 1e-4 {
+                        *acc -= 1.0;
+                        continue;
+                    }
+                }
+                let dst_udp = vm_udp_port(dst_node, dst_port_idx);
+                if delay_ms > 0 {
+                    // Bound queue size to prevent unbounded memory growth under saturation
+                    if delayed_queue.len() < 1024 {
+                        sched_seq = sched_seq.wrapping_add(1);
+                        delayed_queue.push(Reverse(ScheduledFrame {
+                            deliver_at: recv_now + Duration::from_millis(delay_ms.min(2000) as u64),
+                            seq: sched_seq,
+                            dst_udp,
+                            payload: buf[..len].to_vec(),
+                        }));
+                    }
+                } else {
+                    let _ = sock.send_to(&buf[..len], ("127.0.0.1", dst_udp));
+                }
+            }
+        }
+    });
+    Some(handle)
+}
+
+fn decode_ethernet_frame(seq: u32, time_s: f32, data: &[u8]) -> PacketFrame {
+    let dst_mac = format_mac(&data[0..6]);
+    let src_mac = format_mac(&data[6..12]);
+    let ethertype = u16::from_be_bytes([data[12], data[13]]);
+
+    match ethertype {
+        0x0806 => PacketFrame {
+            seq,
+            time_s,
+            src: src_mac.clone(),
+            dst: dst_mac,
+            proto: "ARP".to_string(),
+            length: data.len() as u16,
+            info: if data.len() >= 42 {
+                let op = u16::from_be_bytes([data[20], data[21]]);
+                let spa = format!("{}.{}.{}.{}", data[28], data[29], data[30], data[31]);
+                let tpa = format!("{}.{}.{}.{}", data[38], data[39], data[40], data[41]);
+                if op == 1 {
+                    format!("Who has {tpa}? Tell {spa}")
+                } else {
+                    format!("{spa} is at {src_mac}")
+                }
+            } else {
+                "ARP frame".to_string()
+            },
+        },
+        0x0800 if data.len() >= 34 => {
+            let ihl = ((data[14] & 0x0F) as usize) * 4;
+            let proto_num = data[23];
+            let sip = format!("{}.{}.{}.{}", data[26], data[27], data[28], data[29]);
+            let dip = format!("{}.{}.{}.{}", data[30], data[31], data[32], data[33]);
+            let l4_off = 14 + ihl;
+            let l4 = if ihl >= 20 && data.len() >= l4_off {
+                &data[l4_off..]
+            } else {
+                &[]
+            };
+            let (proto, info) = match proto_num {
+                1 => {
+                    let detail = if !l4.is_empty() {
+                        match l4[0] {
+                            8 => "ICMP Echo request".to_string(),
+                            0 => "ICMP Echo reply".to_string(),
+                            t => format!("ICMP type={t}"),
+                        }
+                    } else {
+                        "ICMP message".to_string()
+                    };
+                    ("ICMP", detail)
+                }
+                6 => {
+                    let detail = if l4.len() >= 4 {
+                        let sp = u16::from_be_bytes([l4[0], l4[1]]);
+                        let dp = u16::from_be_bytes([l4[2], l4[3]]);
+                        format!("TCP {sp} → {dp}")
+                    } else {
+                        "TCP segment".to_string()
+                    };
+                    ("TCP", detail)
+                }
+                17 => {
+                    let detail = if l4.len() >= 4 {
+                        let sp = u16::from_be_bytes([l4[0], l4[1]]);
+                        let dp = u16::from_be_bytes([l4[2], l4[3]]);
+                        format!("UDP {sp} → {dp}")
+                    } else {
+                        "UDP datagram".to_string()
+                    };
+                    ("UDP", detail)
+                }
+                89 => ("OSPF", "OSPF routing packet".to_string()),
+                _ => ("IPv4", format!("IP proto={proto_num}")),
+            };
+            PacketFrame {
+                seq,
+                time_s,
+                src: sip,
+                dst: dip,
+                proto: proto.to_string(),
+                length: data.len() as u16,
+                info,
+            }
+        }
+        0x86DD => PacketFrame {
+            seq,
+            time_s,
+            src: src_mac,
+            dst: dst_mac,
+            proto: "IPv6".to_string(),
+            length: data.len() as u16,
+            info: "IPv6 packet".to_string(),
+        },
+        0x88CC => PacketFrame {
+            seq,
+            time_s,
+            src: src_mac,
+            dst: dst_mac,
+            proto: "LLDP".to_string(),
+            length: data.len() as u16,
+            info: "Link Layer Discovery Protocol".to_string(),
+        },
+        0x8100 => PacketFrame {
+            seq,
+            time_s,
+            src: src_mac,
+            dst: dst_mac,
+            proto: "802.1Q".to_string(),
+            length: data.len() as u16,
+            info: if data.len() >= 16 {
+                let vid = u16::from_be_bytes([data[14], data[15]]) & 0x0FFF;
+                format!("VLAN ID={vid}")
+            } else {
+                "VLAN tagged frame".to_string()
+            },
+        },
+        _ => PacketFrame {
+            seq,
+            time_s,
+            src: src_mac,
+            dst: dst_mac,
+            proto: format!("0x{ethertype:04X}"),
+            length: data.len() as u16,
+            info: "Raw Ethernet frame".to_string(),
+        },
+    }
+}
+
+fn format_mac(b: &[u8]) -> String {
+    format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", b[0], b[1], b[2], b[3], b[4], b[5])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog_data::build_real_qemu_starter_lab;
+
+    #[test]
+    fn host_qemu_discovery_and_real_vm_boot() {
+        let mut mgr = QemuRuntimeManager::new();
+        assert!(mgr.host.qemu_bin.is_some(), "qemu-system-x86_64 should be detected");
+        assert!(mgr.host.qemu_img_bin.is_some(), "qemu-img should be detected");
+        assert!(!mgr.host.images.is_empty(), "at least one .qcow2 image should be discovered");
+
+        // Strict image filtering check: PC should NEVER receive Firewall images
+        for img in mgr.host.images_for_kind(NodeKind::Pc) {
+            assert_eq!(img.kind, NodeKind::Pc);
+        }
+        for img in mgr.host.images_for_kind(NodeKind::Firewall) {
+            assert_eq!(img.kind, NodeKind::Firewall);
+        }
+
+        // Desktop PC detection + VNC viewer detection
+        let mut kali_pc = Node::new(9, "PC-Kali".into(), NodeKind::Pc, 0.0, 0.0, 1);
+        kali_pc.vm_image_label = Some("Kali Linux Workstation".into());
+        assert!(QemuRuntimeManager::is_desktop_node(&kali_pc));
+        assert_eq!(vnc_tcp_port(9), 5919);
+        assert!(mgr.host.detected_vnc_viewer.is_some());
+
+        let mut lab = build_real_qemu_starter_lab(&mgr.host);
+        lab.id = "unit-test-qemu-boot".to_string();
+        // Use a dedicated high node ID so unit tests never collide with a user's live Lab-ing VM ports
+        let mut node = lab.nodes[0].clone();
+        node.id = 99;
+        lab.nodes[0].id = 99;
+
+        let msg = mgr.start_node(&lab, &node).expect("QEMU VM should start cleanly");
+        assert!(msg.contains("Booted"), "unexpected start msg: {msg}");
+        assert!(mgr.is_running(node.id));
+
+        let mut connected = false;
+        for _ in 0..20 {
+            thread::sleep(Duration::from_millis(200));
+            if let Some((lines, is_conn)) = mgr.serial_lines(node.id) {
+                connected = is_conn;
+                if connected && lines.len() > 2 {
+                    break;
+                }
+            }
+        }
+        assert!(connected, "TCP serial proxy should connect to running QEMU VM");
+
+        // Also verify multi-client serial proxy accepts external terminal connection
+        let proxy_p = console_proxy_port(node.id);
+        let client = TcpStream::connect(("127.0.0.1", proxy_p));
+        assert!(client.is_ok(), "External terminal proxy port should accept connections");
+
+        let _ = mgr.stop_node(node.id, false);
+        assert!(!mgr.is_running(node.id));
+        let _ = mgr.wipe_node_disk(&lab.id, node.id);
+        let _ = fs::remove_dir_all(mgr.vm_lab_dir(&lab.id));
+    }
+
+    #[test]
+    fn sanitize_path_and_backing_format() {
+        assert_eq!(sanitize_path_component("../../etc/passwd"), "etcpasswd");
+        assert_eq!(sanitize_path_component("   "), "default");
+        assert_eq!(sanitize_path_component("lab-01_test"), "lab-01_test");
+        assert_eq!(backing_format_for_image(Path::new("router.qcow2")), "qcow2");
+        assert_eq!(backing_format_for_image(Path::new("vm.VMDK")), "vmdk");
+        assert_eq!(backing_format_for_image(Path::new("disk.img")), "raw");
+    }
+
+    #[test]
+    fn ansi_stripper_handles_csi_and_osc_bel_sequences() {
+        let mut st = AnsiStripState::Normal;
+        let mut out = VecDeque::new();
+        let mut part = String::new();
+        let input = b"\x1b]0;Window Title\x07\x1b[1;32m[admin@R1]\x1b[0m > \x1b]2;Title2\x1b\\ok\r\n";
+        strip_ansi_into_lines(input, &mut st, &mut out, &mut part);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0], "[admin@R1] > ok");
+    }
+
+    #[test]
+    fn decode_ipv4_respects_variable_ihl() {
+        // Ethernet (14) + IPv4 with IHL=6 (24 bytes, 4 bytes options) + TCP header (4 bytes src/dst port)
+        let mut pkt = vec![0u8; 14 + 24 + 4];
+        pkt[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        pkt[14] = 0x46; // version 4, IHL = 6 (24 bytes)
+        pkt[23] = 6; // TCP
+        pkt[26..30].copy_from_slice(&[10, 0, 0, 1]);
+        pkt[30..34].copy_from_slice(&[10, 0, 0, 2]);
+        // TCP src=44321, dst=80 starting at byte 14 + 24 = 38
+        pkt[38..40].copy_from_slice(&44321u16.to_be_bytes());
+        pkt[40..42].copy_from_slice(&80u16.to_be_bytes());
+
+        let frame = decode_ethernet_frame(1, 0.5, &pkt);
+        assert_eq!(frame.proto, "TCP");
+        assert_eq!(frame.src, "10.0.0.1");
+        assert_eq!(frame.dst, "10.0.0.2");
+        assert!(frame.info.contains("44321") && frame.info.contains("80"));
+    }
+}

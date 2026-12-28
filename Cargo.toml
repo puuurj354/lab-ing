@@ -1,0 +1,12 @@
+[package]
+name = "lab-ing"
+version = "1.0.0"
+edition = "2021"
+description = "Lab-ing — Interactive Network Simulation Laboratory"
+
+[dependencies]
+eframe = { version = "0.31", default-features = true }
+egui = "0.31"
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
