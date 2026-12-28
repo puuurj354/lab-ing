@@ -1944,6 +1944,90 @@ impl LabingApp {
                                             }
                                             ui.end_row();
                                         }
+                                        NodeKind::IpCamera => {
+                                            let web_url = format!("http://127.0.0.1:{}", op.web);
+                                            ui.label(RichText::new("Camera Web UI").strong());
+                                            ui.label(RichText::new(&web_url).monospace().color(p.primary));
+                                            if ui.small_button("Copy").clicked() {
+                                                ctx.copy_text(web_url);
+                                                copied_msg = Some("Copied Camera Web URL".to_string());
+                                            }
+                                            ui.end_row();
+
+                                            let rtsp_url = format!("rtsp://127.0.0.1:{}/live", op.service_primary);
+                                            ui.label(RichText::new("RTSP Stream").strong());
+                                            ui.label(RichText::new(&rtsp_url).monospace().color(p.accent));
+                                            if ui.small_button("Copy").clicked() {
+                                                ctx.copy_text(rtsp_url);
+                                                copied_msg = Some("Copied RTSP stream URL".to_string());
+                                            }
+                                            ui.end_row();
+
+                                            let onvif_url = format!("http://127.0.0.1:{}/status.json", op.service_secondary);
+                                            ui.label(RichText::new("ONVIF / Status").strong());
+                                            ui.label(RichText::new(&onvif_url).monospace().color(p.info));
+                                            if ui.small_button("Copy").clicked() {
+                                                ctx.copy_text(onvif_url);
+                                                copied_msg = Some("Copied ONVIF status URL".to_string());
+                                            }
+                                            ui.end_row();
+                                        }
+                                        NodeKind::IpPhone => {
+                                            let web_url = format!("http://127.0.0.1:{}", op.web);
+                                            ui.label(RichText::new("VoIP Web UI").strong());
+                                            ui.label(RichText::new(&web_url).monospace().color(p.primary));
+                                            if ui.small_button("Copy").clicked() {
+                                                ctx.copy_text(web_url);
+                                                copied_msg = Some("Copied VoIP Web URL".to_string());
+                                            }
+                                            ui.end_row();
+
+                                            let sip_addr = format!("127.0.0.1:{} (TCP/UDP)", op.service_primary);
+                                            ui.label(RichText::new("SIP Signaling").strong());
+                                            ui.label(RichText::new(&sip_addr).monospace().color(p.accent));
+                                            if ui.small_button("Copy").clicked() {
+                                                ctx.copy_text(format!("127.0.0.1:{}", op.service_primary));
+                                                copied_msg = Some("Copied SIP endpoint".to_string());
+                                            }
+                                            ui.end_row();
+
+                                            let tls_addr = format!("127.0.0.1:{}", op.service_secondary);
+                                            ui.label(RichText::new("SIP TLS").strong());
+                                            ui.label(RichText::new(&tls_addr).monospace().color(p.info));
+                                            if ui.small_button("Copy").clicked() {
+                                                ctx.copy_text(tls_addr);
+                                                copied_msg = Some("Copied SIP TLS address".to_string());
+                                            }
+                                            ui.end_row();
+                                        }
+                                        NodeKind::Fingerprint => {
+                                            let web_url = format!("http://127.0.0.1:{}", op.web);
+                                            ui.label(RichText::new("Terminal Web").strong());
+                                            ui.label(RichText::new(&web_url).monospace().color(p.primary));
+                                            if ui.small_button("Copy").clicked() {
+                                                ctx.copy_text(web_url);
+                                                copied_msg = Some("Copied terminal Web URL".to_string());
+                                            }
+                                            ui.end_row();
+
+                                            let bio_addr = format!("127.0.0.1:{}", op.service_primary);
+                                            ui.label(RichText::new("Biometric 4370").strong());
+                                            ui.label(RichText::new(&bio_addr).monospace().color(p.accent));
+                                            if ui.small_button("Copy").clicked() {
+                                                ctx.copy_text(bio_addr);
+                                                copied_msg = Some("Copied biometric port address".to_string());
+                                            }
+                                            ui.end_row();
+
+                                            let unlock_cmd = format!("curl -X POST http://127.0.0.1:{}/unlock", op.service_secondary);
+                                            ui.label(RichText::new("Door Relay API").strong());
+                                            ui.label(RichText::new(&unlock_cmd).monospace().color(p.info));
+                                            if ui.small_button("Copy").clicked() {
+                                                ctx.copy_text(unlock_cmd);
+                                                copied_msg = Some("Copied door relay curl command".to_string());
+                                            }
+                                            ui.end_row();
+                                        }
                                         _ => {}
                                     }
                                 } else {
@@ -1994,11 +2078,15 @@ impl LabingApp {
                             if node.is_real_vm_office() {
                                 ui.add_space(6.0);
                                 ui.horizontal_wrapped(|ui| {
-                                    if node.kind == NodeKind::Nas {
-                                        badge(ui, "3× 2 GB RAID Bays (/dev/vdb–vdd)", p.accent, p.tint(p.accent, 24));
-                                    } else {
-                                        badge(ui, "Cloud-init CUPS + JetDirect 9100", p.accent, p.tint(p.accent, 24));
-                                    }
+                                    let cap_badge = match node.kind {
+                                        NodeKind::Nas => "3× 2 GB RAID Bays (/dev/vdb–vdd)",
+                                        NodeKind::Printer => "Cloud-init CUPS + JetDirect 9100",
+                                        NodeKind::IpCamera => "Cloud-init RTSP 554 + ONVIF API",
+                                        NodeKind::IpPhone => "Cloud-init Asterisk + SIP 5060",
+                                        NodeKind::Fingerprint => "Cloud-init Biometric 4370 + /unlock",
+                                        _ => "Real QEMU Office VM",
+                                    };
+                                    badge(ui, cap_badge, p.accent, p.tint(p.accent, 24));
                                     if subtle_button(ui, p, "Copy Provision Script", false).clicked() {
                                         ctx.copy_text(build_office_vm_provision_script(node.kind, &node.name));
                                         copied_msg = Some("Copied guest provisioning script to clipboard".to_string());

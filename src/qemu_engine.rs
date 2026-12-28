@@ -226,6 +226,12 @@ pub fn infer_kind_from_filename(path: &Path) -> NodeKind {
         NodeKind::Printer
     } else if lower.contains("truenas") || lower.contains("openmediavault") || lower.contains("omv") || lower.contains("samba") || lower.contains("nas") {
         NodeKind::Nas
+    } else if lower.contains("cctv") || lower.contains("camera") || lower.contains("rtsp") || lower.contains("nvr") || lower.contains("zoneminder") {
+        NodeKind::IpCamera
+    } else if lower.contains("voip") || lower.contains("asterisk") || lower.contains("freepbx") || lower.contains("pbx") || lower.contains("sip") || lower.contains("phone") {
+        NodeKind::IpPhone
+    } else if lower.contains("fingerprint") || lower.contains("biometric") || lower.contains("zkteco") || lower.contains("attendance") {
+        NodeKind::Fingerprint
     } else if lower.contains("openwrt") || lower.contains("wifi") || lower.contains("ap") {
         NodeKind::WifiAp
     } else if lower.contains("iosl2") || lower.contains("switch") || lower.contains("ce6800") {
@@ -296,6 +302,9 @@ fn default_hw_for_kind(kind: NodeKind) -> (&'static str, &'static str, u32, u8, 
         NodeKind::Server => ("virtio-net-pci", "virtio", 512, 2, 2),
         NodeKind::Printer => ("virtio-net-pci", "virtio", 512, 1, 1),
         NodeKind::Nas => ("virtio-net-pci", "virtio", 512, 2, 2),
+        NodeKind::IpCamera => ("virtio-net-pci", "virtio", 512, 1, 1),
+        NodeKind::IpPhone => ("virtio-net-pci", "virtio", 512, 1, 1),
+        NodeKind::Fingerprint => ("virtio-net-pci", "virtio", 512, 1, 1),
         NodeKind::Firewall => ("e1000", "virtio", 1024, 2, 4),
         NodeKind::Pc => ("virtio-net-pci", "virtio", 1024, 2, 1),
         _ => ("e1000", "virtio", 256, 1, 2),
@@ -1168,6 +1177,9 @@ impl QemuRuntimeManager {
             let role = match node.kind {
                 NodeKind::Printer => "printer",
                 NodeKind::Nas => "nas",
+                NodeKind::IpCamera => "camera",
+                NodeKind::IpPhone => "phone",
+                NodeKind::Fingerprint => "fingerprint",
                 _ => "office",
             };
             args.push("-fw_cfg".into());
@@ -2001,7 +2013,19 @@ pub fn build_mgmt_netdev_arg(node: &Node) -> String {
                 "user,id=mgmt,hostfwd=tcp:127.0.0.1:{}-:22,hostfwd=tcp:127.0.0.1:{}-:80,hostfwd=tcp:127.0.0.1:{}-:445,hostfwd=tcp:127.0.0.1:{}-:2049",
                 op.ssh, op.web, op.service_primary, op.service_secondary
             ),
-            _ => unreachable!("office_vm_ports only returns Some for Printer and NAS"),
+            NodeKind::IpCamera => format!(
+                "user,id=mgmt,hostfwd=tcp:127.0.0.1:{}-:22,hostfwd=tcp:127.0.0.1:{}-:80,hostfwd=tcp:127.0.0.1:{}-:554,hostfwd=tcp:127.0.0.1:{}-:8080",
+                op.ssh, op.web, op.service_primary, op.service_secondary
+            ),
+            NodeKind::IpPhone => format!(
+                "user,id=mgmt,hostfwd=tcp:127.0.0.1:{}-:22,hostfwd=tcp:127.0.0.1:{}-:80,hostfwd=tcp:127.0.0.1:{}-:5060,hostfwd=udp:127.0.0.1:{}-:5060,hostfwd=tcp:127.0.0.1:{}-:5061",
+                op.ssh, op.web, op.service_primary, op.service_primary, op.service_secondary
+            ),
+            NodeKind::Fingerprint => format!(
+                "user,id=mgmt,hostfwd=tcp:127.0.0.1:{}-:22,hostfwd=tcp:127.0.0.1:{}-:80,hostfwd=tcp:127.0.0.1:{}-:4370,hostfwd=tcp:127.0.0.1:{}-:8080",
+                op.ssh, op.web, op.service_primary, op.service_secondary
+            ),
+            _ => unreachable!("office_vm_ports only returns Some for Office devices"),
         }
     } else {
         let winbox_port = node.management_port();
@@ -2106,6 +2130,125 @@ if command -v python3 >/dev/null 2>&1 && ! pgrep -f "http.server 80" >/dev/null 
     nohup python3 -m http.server 80 --directory /srv/nas >/var/log/nas-http.log 2>&1 &
 fi
 echo "[Lab-ing] NAS '{host}' ready: RAID-5 (/srv/nas), Samba SMB (:445), HTTP (:80)."
+"#
+        ),
+        NodeKind::IpCamera => format!(
+            r#"#!/bin/sh
+# Lab-ing Real-VM IP Camera / CCTV Provisioning Script ({host})
+set -eu
+hostname "{host}" 2>/dev/null || true
+mkdir -p /srv/cctv
+
+if command -v apt-get >/dev/null 2>&1; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -y || true
+    apt-get install -y socat python3 ffmpeg || true
+elif command -v apk >/dev/null 2>&1; then
+    apk add --no-cache socat python3 ffmpeg || true
+fi
+
+cat > /srv/cctv/status.json <<'EOF'
+{{"device":"ip-camera","host":"{host}","rtsp_port":554,"onvif_port":8080,"status":"online"}}
+EOF
+
+if command -v socat >/dev/null 2>&1 && ! pgrep -f "TCP-LISTEN:554" >/dev/null 2>&1; then
+    nohup socat -T 30 TCP-LISTEN:554,reuseaddr,fork EXEC:'/bin/sh -c "printf \"RTSP/1.0 200 OK\r\nCSeq: 1\r\nPublic: OPTIONS, DESCRIBE, SETUP, PLAY\r\n\r\n\""' >/var/log/cctv-rtsp.log 2>&1 &
+fi
+
+if command -v python3 >/dev/null 2>&1 && ! pgrep -f "http.server 8080" >/dev/null 2>&1; then
+    nohup python3 -m http.server 8080 --directory /srv/cctv >/var/log/cctv-onvif.log 2>&1 &
+fi
+if command -v python3 >/dev/null 2>&1 && ! pgrep -f "http.server 80 " >/dev/null 2>&1; then
+    nohup python3 -m http.server 80 --directory /srv/cctv >/var/log/cctv-http.log 2>&1 &
+fi
+echo "[Lab-ing] IP Camera '{host}' ready: RTSP (:554), ONVIF/HTTP (:8080), Web (:80)."
+"#
+        ),
+        NodeKind::IpPhone => format!(
+            r#"#!/bin/sh
+# Lab-ing Real-VM VoIP / IP Phone Provisioning Script ({host})
+set -eu
+hostname "{host}" 2>/dev/null || true
+mkdir -p /srv/voip
+
+if command -v apt-get >/dev/null 2>&1; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -y || true
+    apt-get install -y asterisk socat python3 || true
+    systemctl enable --now asterisk 2>/dev/null || service asterisk start 2>/dev/null || true
+elif command -v apk >/dev/null 2>&1; then
+    apk add --no-cache asterisk socat python3 || true
+    rc-service asterisk start 2>/dev/null || true
+fi
+
+cat > /srv/voip/status.json <<'EOF'
+{{"device":"ip-phone","host":"{host}","sip_port":5060,"sip_tls_port":5061,"status":"online"}}
+EOF
+
+if command -v socat >/dev/null 2>&1 && ! pgrep -f "UDP-LISTEN:5060" >/dev/null 2>&1 && ! pgrep -x asterisk >/dev/null 2>&1; then
+    nohup socat -u UDP-LISTEN:5060,reuseaddr,fork SYSTEM:'cat >> /var/log/sip-rx.log' >/var/log/sip-udp.log 2>&1 &
+fi
+
+if command -v python3 >/dev/null 2>&1 && ! pgrep -f "http.server 80 " >/dev/null 2>&1; then
+    nohup python3 -m http.server 80 --directory /srv/voip >/var/log/voip-http.log 2>&1 &
+fi
+echo "[Lab-ing] IP Phone '{host}' ready: SIP TCP/UDP (:5060), SIP TLS (:5061), Web (:80)."
+"#
+        ),
+        NodeKind::Fingerprint => format!(
+            r#"#!/bin/sh
+# Lab-ing Real-VM Biometric Attendance Terminal Provisioning Script ({host})
+set -eu
+hostname "{host}" 2>/dev/null || true
+mkdir -p /srv/attendance
+
+if command -v apt-get >/dev/null 2>&1; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -y || true
+    apt-get install -y python3 socat || true
+elif command -v apk >/dev/null 2>&1; then
+    apk add --no-cache python3 socat || true
+fi
+
+cat > /srv/attendance/server.py <<'PYEOF'
+import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+LOGS = []
+
+class Handler(BaseHTTPRequestHandler):
+    def _send(self, code, payload):
+        body = json.dumps(payload).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path == "/logs":
+            return self._send(200, {{"logs": LOGS}})
+        self._send(200, {{"device": "fingerprint", "host": "{host}", "port_biometric": 4370, "count": len(LOGS)}})
+
+    def do_POST(self):
+        if self.path == "/unlock":
+            LOGS.append({{"event": "unlock"}})
+            return self._send(200, {{"ok": True, "relay": "unlocked"}})
+        self._send(404, {{"error": "not found"}})
+
+HTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
+PYEOF
+
+if command -v python3 >/dev/null 2>&1 && ! pgrep -f "/srv/attendance/server.py" >/dev/null 2>&1; then
+    nohup python3 /srv/attendance/server.py >/var/log/attendance-api.log 2>&1 &
+fi
+if command -v socat >/dev/null 2>&1 && ! pgrep -f "TCP-LISTEN:4370" >/dev/null 2>&1; then
+    nohup socat -u TCP-LISTEN:4370,reuseaddr,fork SYSTEM:'cat >> /var/log/biometric-4370.log' >/var/log/biometric.log 2>&1 &
+fi
+if command -v python3 >/dev/null 2>&1 && ! pgrep -f "http.server 80 " >/dev/null 2>&1; then
+    nohup python3 -m http.server 80 --directory /srv/attendance >/var/log/attendance-http.log 2>&1 &
+fi
+echo "[Lab-ing] Fingerprint terminal '{host}' ready: Biometric (:4370), API (:8080), Web (:80)."
 "#
         ),
         _ => format!("#!/bin/sh\necho 'Lab-ing Office VM ({host})'\n"),
@@ -2372,6 +2515,31 @@ mod tests {
         // Filename inference + images_for_office_vm compatibility ordering
         assert_eq!(infer_kind_from_filename(Path::new("cups-printer.qcow2")), NodeKind::Printer);
         assert_eq!(infer_kind_from_filename(Path::new("truenas-scale.qcow2")), NodeKind::Nas);
+        assert_eq!(infer_kind_from_filename(Path::new("cctv-nvr.qcow2")), NodeKind::IpCamera);
+        assert_eq!(infer_kind_from_filename(Path::new("asterisk-pbx.qcow2")), NodeKind::IpPhone);
+        assert_eq!(infer_kind_from_filename(Path::new("zkteco-attendance.qcow2")), NodeKind::Fingerprint);
+
+        // Real-VM IP Camera, IP Phone (TCP+UDP SIP), and Fingerprint port forwarding + scripts
+        let mut cam_vm = cam_builtin.clone();
+        cam_vm.vm_image_path = Some("/tmp/ubuntu.qcow2".into());
+        assert!(QemuRuntimeManager::is_vm_node(&cam_vm));
+        let cam_netdev = build_mgmt_netdev_arg(&cam_vm);
+        assert!(cam_netdev.contains("-:554") && cam_netdev.contains("-:8080"));
+        assert!(build_office_vm_provision_script(NodeKind::IpCamera, "CAM-Lobby").contains("TCP-LISTEN:554"));
+
+        let mut phone_vm = Node::new(23, "SIP1".into(), NodeKind::IpPhone, 0.0, 0.0, 1);
+        phone_vm.vm_image_path = Some("/tmp/ubuntu.qcow2".into());
+        assert!(QemuRuntimeManager::is_vm_node(&phone_vm));
+        let phone_netdev = build_mgmt_netdev_arg(&phone_vm);
+        assert!(phone_netdev.contains("hostfwd=tcp:") && phone_netdev.contains("hostfwd=udp:") && phone_netdev.contains("-:5060"));
+        assert!(build_office_vm_provision_script(NodeKind::IpPhone, "PBX1").contains("asterisk"));
+
+        let mut fp_vm = Node::new(24, "FP1".into(), NodeKind::Fingerprint, 0.0, 0.0, 1);
+        fp_vm.vm_image_path = Some("/tmp/ubuntu.qcow2".into());
+        assert!(QemuRuntimeManager::is_vm_node(&fp_vm));
+        let fp_netdev = build_mgmt_netdev_arg(&fp_vm);
+        assert!(fp_netdev.contains("-:4370") && fp_netdev.contains("-:8080"));
+        assert!(build_office_vm_provision_script(NodeKind::Fingerprint, "Door1").contains("/unlock"));
 
         let host = HostQemuInfo {
             qemu_bin: None,

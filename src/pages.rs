@@ -1462,6 +1462,9 @@ pub fn render_images_page(
                             NodeKind::Pc,
                             NodeKind::Printer,
                             NodeKind::Nas,
+                            NodeKind::IpCamera,
+                            NodeKind::IpPhone,
+                            NodeKind::Fingerprint,
                         ] {
                             ui.selectable_value(&mut custom_img.kind, k, k.label());
                         }
@@ -2028,6 +2031,15 @@ pub fn render_add_node_modal(
                                     }
                                     NodeKind::Nas => {
                                         "Real Linux VM · Auto-attaches 3× 2 GB virtual RAID bays (/dev/vdb–vdd) + forwards SMB (:445), HTTP (:80), NFS (:2049)"
+                                    }
+                                    NodeKind::IpCamera => {
+                                        "Real Linux VM · Auto-forwards RTSP (:554), ONVIF/HTTP (:8080), Web (:80), SSH (:22) + cloud-init seed"
+                                    }
+                                    NodeKind::IpPhone => {
+                                        "Real Linux VM · Auto-forwards SIP TCP/UDP (:5060), SIP TLS (:5061), Web (:80), SSH (:22) + cloud-init seed"
+                                    }
+                                    NodeKind::Fingerprint => {
+                                        "Real Linux VM · Auto-forwards Biometric (:4370), Attendance API (:8080), Web (:80), SSH (:22) + cloud-init seed"
                                     }
                                     _ => "Real QEMU VM mode",
                                 };

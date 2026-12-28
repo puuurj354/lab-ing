@@ -167,7 +167,7 @@ impl NodeKind {
 
     /// Office devices that support optional Real QEMU VM mode (hybrid Built-in 0 MB vs Real Linux VM).
     pub fn supports_real_vm_office(&self) -> bool {
-        matches!(self, Self::Printer | Self::Nas)
+        self.is_office_device()
     }
 
     pub fn is_fiber_device(&self) -> bool {
@@ -791,7 +791,7 @@ impl Node {
         self.kind.is_office_device() && !self.is_real_vm_office()
     }
 
-    /// Dedicated localhost forwarded ports for Real-VM Printer & NAS nodes.
+    /// Dedicated localhost forwarded ports for Real-VM Office devices (Printer, NAS, CCTV, IP Phone, Fingerprint).
     pub fn office_vm_ports(&self) -> Option<OfficeVmPorts> {
         if !self.is_real_vm_office() {
             return None;
@@ -807,8 +807,11 @@ impl Node {
 }
 
 /// Host port mappings for Real-VM Office devices:
-/// - Printer: `ssh` (:22), `web` (CUPS/IPP :631), `service_primary` (JetDirect :9100), `service_secondary` (HTTP :80)
-/// - NAS:     `ssh` (:22), `web` (Web UI :80),    `service_primary` (Samba SMB :445),  `service_secondary` (NFS :2049)
+/// - Printer:     `ssh` (:22), `web` (CUPS/IPP :631), `service_primary` (JetDirect :9100), `service_secondary` (HTTP :80)
+/// - NAS:         `ssh` (:22), `web` (Web UI :80),    `service_primary` (Samba SMB :445),  `service_secondary` (NFS :2049)
+/// - IP Camera:   `ssh` (:22), `web` (Web UI :80),    `service_primary` (RTSP :554),       `service_secondary` (ONVIF/HTTP :8080)
+/// - IP Phone:    `ssh` (:22), `web` (Web UI :80),    `service_primary` (SIP TCP/UDP :5060), `service_secondary` (SIP TLS :5061)
+/// - Fingerprint: `ssh` (:22), `web` (Web UI :80),    `service_primary` (Biometric :4370), `service_secondary` (API/HTTP :8080)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OfficeVmPorts {
     pub ssh: u16,
@@ -1471,11 +1474,17 @@ impl DeviceLoginInfo {
             let role_suffix = match node.kind {
                 NodeKind::Printer => " · Real QEMU Printer",
                 NodeKind::Nas => " · Real QEMU NAS",
+                NodeKind::IpCamera => " · Real QEMU IP Camera",
+                NodeKind::IpPhone => " · Real QEMU IP Phone / PBX",
+                NodeKind::Fingerprint => " · Real QEMU Biometric Terminal",
                 _ => "",
             };
             let extra = match node.kind {
                 NodeKind::Printer => "Auto-forwarded ports: CUPS/IPP (:631), JetDirect RAW (:9100), HTTP (:80). Run the Lab-ing provision script if CUPS/9100 is not yet installed in this image.",
                 NodeKind::Nas => "3× 2 GB virtual RAID disks (/dev/vdb–vdd) are attached automatically. Forwarded ports: Web (:80), Samba SMB (:445), NFS (:2049).",
+                NodeKind::IpCamera => "Auto-forwarded ports: Web (:80), RTSP (:554), ONVIF/HTTP (:8080). Run the Lab-ing provision script to start the RTSP stream and status API.",
+                NodeKind::IpPhone => "Auto-forwarded ports: Web (:80), SIP TCP/UDP (:5060), SIP TLS (:5061). Ideal for Asterisk / FreePBX / SIP lab testing.",
+                NodeKind::Fingerprint => "Auto-forwarded ports: Web (:80), Biometric TCP (:4370), Attendance API (:8080). Run the Lab-ing provision script to launch the attendance & door-relay API.",
                 _ => "Lightweight Alpine Linux VM. Log in as root (empty password by default) on the serial console.",
             };
             Self {
@@ -1495,6 +1504,18 @@ impl DeviceLoginInfo {
                 NodeKind::Nas => (
                     format!("{base_os} · Real QEMU NAS"),
                     "Real QEMU Linux NAS VM with 3× 2 GB virtual RAID disk bays (/dev/vdb, /dev/vdc, /dev/vdd) and cloud-init provisioning (mdadm RAID-5 + Samba SMB :445 + HTTP :80 + NFS :2049).".to_string(),
+                ),
+                NodeKind::IpCamera => (
+                    format!("{base_os} · Real QEMU IP Camera"),
+                    "Real QEMU Linux CCTV/IP Camera VM with cloud-init provisioning (RTSP :554 + Web :80 + ONVIF/HTTP :8080). Test streams via ffplay/vlc or curl the camera status endpoint.".to_string(),
+                ),
+                NodeKind::IpPhone => (
+                    format!("{base_os} · Real QEMU IP Phone / PBX"),
+                    "Real QEMU Linux VoIP/SIP VM with cloud-init provisioning (Asterisk / SIP TCP & UDP :5060 + SIP TLS :5061 + Web :80).".to_string(),
+                ),
+                NodeKind::Fingerprint => (
+                    format!("{base_os} · Real QEMU Biometric Terminal"),
+                    "Real QEMU Linux Attendance & Access Controller VM with cloud-init provisioning (Biometric TCP :4370 + Attendance JSON & /unlock HTTP API :8080 / :80).".to_string(),
                 ),
                 _ => (
                     base_os.to_string(),
