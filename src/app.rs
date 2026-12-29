@@ -22,8 +22,9 @@ use crate::pages::*;
 use crate::pcap_capture::{CaptureEncapsulation, CaptureTarget, WiresharkManager};
 use crate::pro_tools::{render_pro_tool_windows, ProToolsUiState};
 use crate::qemu_engine::{
-    build_office_vm_provision_script, infer_kind_from_filename, AsyncFilePicker, FilePickResult,
-    FilePickerContext, QemuRuntimeManager,
+    build_office_vm_provision_script, compute_guest_port_mapping, infer_kind_from_filename,
+    node_has_host_port_forwards, AsyncFilePicker, FilePickResult, FilePickerContext,
+    QemuRuntimeManager,
 };
 use crate::sim::{
     compute_routing_summary, evaluate_lab_checks, generate_capture_frames, simulate_ping,
@@ -3002,7 +3003,21 @@ impl LabingApp {
                 let is_desktop_pc = QemuRuntimeManager::is_desktop_node(&node);
                 let is_docker = is_real_vm && node.is_docker_node();
                 let is_vm = is_real_vm && QemuRuntimeManager::is_vm_node(&node);
-                let has_host_ports = is_vm || is_docker;
+                let has_host_ports = is_docker
+                    || (is_vm
+                        && self
+                            .active_lab()
+                            .is_some_and(|l| node_has_host_port_forwards(l, &node)));
+                let vm_port_map = if is_vm {
+                    self.active_lab()
+                        .map(|l| {
+                            let def_nic = node.qemu_nic_model.as_deref().unwrap_or("virtio-net-pci");
+                            compute_guest_port_mapping(l, &node, def_nic)
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
 
                 // Auto-fetch live container logs the first time this modal opens for a running Docker node
                 if is_docker
@@ -3303,6 +3318,68 @@ impl LabingApp {
                                     }
                                 });
                             }
+                        } else if is_vm {
+                            ui.add_space(10.0);
+                            ui.label(
+                                RichText::new("Air-gapped: OOB Mgmt NIC disabled — connect via Serial Console.")
+                                    .size(11.0)
+                                    .color(p.fg_dim),
+                            );
+                        }
+
+                        if is_vm && !vm_port_map.is_empty() {
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("CANVAS <-> GUEST PORT MAPPING")
+                                        .size(10.5)
+                                        .strong()
+                                        .color(p.fg_dim),
+                                );
+                                if let Some(info) = &vm_info {
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.small_button("Copy QEMU Cmdline").clicked() {
+                                            ctx.copy_text(info.cmdline_preview.clone());
+                                            copied_msg = Some("Copied QEMU command line".to_string());
+                                        }
+                                    });
+                                }
+                            });
+                            ui.separator();
+                            egui::ScrollArea::vertical()
+                                .id_salt(("login_pmap", nid))
+                                .max_height(130.0)
+                                .show(ui, |ui| {
+                                    egui::Grid::new("login_pmap_grid")
+                                        .striped(true)
+                                        .spacing([12.0, 3.0])
+                                        .show(ui, |ui| {
+                                            for h in ["PCI", "CANVAS", "GUEST OS", "MAC", "ROLE"] {
+                                                ui.label(RichText::new(h).size(9.5).strong().color(p.fg_dim));
+                                            }
+                                            ui.end_row();
+                                            for row in &vm_port_map {
+                                                ui.label(RichText::new(format!("#{}", row.pci_index)).monospace().size(11.0));
+                                                ui.label(RichText::new(&row.canvas_port).monospace().size(11.0));
+                                                ui.label(
+                                                    RichText::new(&row.guest_name)
+                                                        .monospace()
+                                                        .strong()
+                                                        .size(11.0)
+                                                        .color(if row.is_mgmt {
+                                                            p.readable_accent(p.warn)
+                                                        } else if row.is_wan_slirp {
+                                                            p.readable_accent(p.info)
+                                                        } else {
+                                                            p.readable_accent(p.primary)
+                                                        }),
+                                                );
+                                                ui.label(RichText::new(&row.mac).monospace().size(10.0).color(p.fg_dim));
+                                                ui.label(RichText::new(&row.role).size(11.0).color(p.fg_muted));
+                                                ui.end_row();
+                                            }
+                                        });
+                                });
                         }
 
                         if is_docker {
@@ -4040,6 +4117,14 @@ impl eframe::App for LabingApp {
                                 self.set_toast("Docker CLI not found on this machine.".to_string(), now);
                             }
                         }
+                        FilePickerContext::AddNodeIso => {
+                            self.add_node_modal.qemu_iso_path = path.to_string_lossy().to_string();
+                            self.set_toast("Selected Boot ISO for new VM".to_string(), now);
+                        }
+                        FilePickerContext::EditEngineIso => {
+                            self.edit_engine_modal.qemu_iso_path = path.to_string_lossy().to_string();
+                            self.set_toast("Selected Boot ISO for VM".to_string(), now);
+                        }
                         FilePickerContext::CatalogYamlImport => {
                             match self.external_catalog.import_yaml_file(&path) {
                                 Ok(codes) => {
@@ -4740,6 +4825,7 @@ impl eframe::App for LabingApp {
             if let Some(change) = render_edit_engine_modal(
                 ctx,
                 &p,
+                &self.saved_labs[idx],
                 &self.qemu,
                 &mut self.docker,
                 &mut self.edit_engine_modal,
@@ -4766,6 +4852,8 @@ impl eframe::App for LabingApp {
                 }
 
                 let mut updated_name = String::new();
+                let mut resize_warn: Option<String> = None;
+                let links_snap = self.saved_labs[idx].links.clone();
                 if let Some(n) = self.saved_labs[idx].node_mut(nid) {
                     updated_name = n.name.clone();
                     n.state = NodeState::Stopped;
@@ -4777,9 +4865,18 @@ impl eframe::App for LabingApp {
                     n.os_version = change.os_version;
                     n.ram_mb = change.ram_mb;
                     n.cpus = change.cpus;
+                    if let Err(err) = n.resize_ports(change.ports, &links_snap) {
+                        resize_warn = Some(err);
+                    }
                     n.qemu_nic_model = change.qemu_nic_model;
                     n.qemu_machine = change.qemu_machine;
-                    n.qemu_oob_mgmt = change.qemu_oob_mgmt;
+                    n.qemu_mgmt_mode = Some(change.qemu_mgmt_mode);
+                    n.qemu_oob_mgmt = change.qemu_mgmt_mode != QemuMgmtNicMode::Disabled;
+                    n.qemu_disk_if = change.qemu_disk_if;
+                    n.qemu_cpu_model = change.qemu_cpu_model;
+                    n.qemu_display = change.qemu_display;
+                    n.qemu_iso_path = change.qemu_iso_path;
+                    n.qemu_extra_args = change.qemu_extra_args;
                 }
                 self.qemu.sync_fabric(&self.saved_labs[idx]);
                 let any_rt = self.qemu.running_count() > 0 || self.docker.running_count() > 0;
@@ -4791,9 +4888,10 @@ impl eframe::App for LabingApp {
                     DeviceEngineMode::Docker => "Docker (Light)",
                     DeviceEngineMode::RealQemu => "Real QEMU VM",
                 };
-                page_toast = Some(format!(
-                    "Updated '{updated_name}' to {mode_desc} (cables preserved)"
-                ));
+                page_toast = Some(match resize_warn {
+                    Some(w) => format!("Updated '{updated_name}' ({mode_desc}). Note: {w}"),
+                    None => format!("Updated '{updated_name}' to {mode_desc} (cables preserved)"),
+                });
             }
             if self.saved_labs[idx].nodes.len() > nodes_before {
                 let target_floor = self.canvas_view.active_floor.unwrap_or(0);

@@ -725,6 +725,47 @@ pub struct Node {
     pub qemu_machine: Option<String>,
     #[serde(default = "default_true")]
     pub qemu_oob_mgmt: bool,
+    #[serde(default)]
+    pub qemu_mgmt_mode: Option<QemuMgmtNicMode>,
+    #[serde(default)]
+    pub qemu_disk_if: Option<String>,
+    #[serde(default)]
+    pub qemu_cpu_model: Option<String>,
+    #[serde(default)]
+    pub qemu_display: Option<String>,
+    #[serde(default)]
+    pub qemu_iso_path: Option<String>,
+    #[serde(default)]
+    pub qemu_extra_args: String,
+}
+
+/// Controls where QEMU attaches the OOB management SLIRP NIC relative to Canvas data ports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QemuMgmtNicMode {
+    /// Canvas data NICs 1..N come first (ether1 = guest ether1), OOB Mgmt NIC sits last.
+    Trailing,
+    /// No OOB Mgmt NIC attached (air-gapped topology; Internet only via Canvas Internet cloud).
+    Disabled,
+    /// OOB Mgmt NIC sits first (PCI slot 0 = Management1 / ether1 = 10.0.2.15; data ports follow).
+    Leading,
+}
+
+impl QemuMgmtNicMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Trailing => "Trailing (Zero-Shift: ether1=ether1)",
+            Self::Disabled => "Disabled (Air-gapped)",
+            Self::Leading => "Leading (Mgmt First / vEOS)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Trailing => "Trailing (Zero-Shift)",
+            Self::Disabled => "Disabled (Air-gapped)",
+            Self::Leading => "Leading (Mgmt First)",
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -1073,6 +1114,12 @@ impl Node {
             qemu_nic_model: None,
             qemu_machine: None,
             qemu_oob_mgmt: true,
+            qemu_mgmt_mode: None,
+            qemu_disk_if: None,
+            qemu_cpu_model: None,
+            qemu_display: None,
+            qemu_iso_path: None,
+            qemu_extra_args: String::new(),
         }
     }
 
@@ -1101,6 +1148,58 @@ impl Node {
         if let Some(iface) = self.interface_mut(port_name) {
             iface.ip_cidr = Some(cidr.to_string());
         }
+    }
+
+    /// Resolves the effective OOB management NIC placement, preserving backwards compatibility with `qemu_oob_mgmt`.
+    pub fn effective_qemu_mgmt_mode(&self) -> QemuMgmtNicMode {
+        match self.qemu_mgmt_mode {
+            Some(m) => m,
+            None if self.qemu_oob_mgmt => QemuMgmtNicMode::Trailing,
+            None => QemuMgmtNicMode::Disabled,
+        }
+    }
+
+    /// Resizes this node's interface count (clamped 1..=16), refusing to remove any port with an attached cable.
+    pub fn resize_ports(&mut self, new_count: usize, links: &[Link]) -> Result<usize, String> {
+        let target = new_count.clamp(1, 16);
+        let mut highest_cabled = 0usize;
+        for (idx, iface) in self.interfaces.iter().enumerate() {
+            let cabled = links.iter().any(|l| {
+                (l.a_node == self.id && l.a_port == iface.name)
+                    || (l.b_node == self.id && l.b_port == iface.name)
+            });
+            if cabled {
+                highest_cabled = idx + 1;
+            }
+        }
+        if target < highest_cabled {
+            return Err(format!(
+                "Cannot shrink below port {} while a cable is still attached.",
+                highest_cabled
+            ));
+        }
+        let prefix = self.kind.port_prefix();
+        while self.interfaces.len() < target {
+            let idx = self.interfaces.len() + 1;
+            let mac = format!(
+                "02:4C:AB:{:02X}:{:02X}:{:02X}",
+                (self.id >> 8) & 0xFF,
+                self.id & 0xFF,
+                idx & 0xFF
+            );
+            self.interfaces.push(InterfaceConfig {
+                name: format!("{prefix}{idx}"),
+                ip_cidr: None,
+                enabled: true,
+                vlan_id: None,
+                vlan_tagged: false,
+                mac,
+            });
+        }
+        if target < self.interfaces.len() {
+            self.interfaces.truncate(target);
+        }
+        Ok(target)
     }
 
     pub fn management_port(&self) -> u16 {

@@ -9,7 +9,9 @@ use crate::canvas::{draw_device_symbol, CanvasAction};
 use crate::docker_engine::DockerRuntimeManager;
 use crate::model::*;
 use crate::pcap_capture::CaptureTarget;
-use crate::qemu_engine::QemuRuntimeManager;
+use crate::qemu_engine::{
+    compute_guest_port_mapping, node_has_host_port_forwards, QemuRuntimeManager,
+};
 use crate::theme::{soft_badge, ThemePalette};
 use crate::ui_kit::{
     action_button, caption, copy_chip, kv_grid, kv_row, section_heading, status_dot_pill, BtnKind,
@@ -457,6 +459,18 @@ fn render_interfaces(
         })
     };
 
+    let guest_map: HashMap<String, (String, bool)> =
+        if lab.mode == LabMode::RealQemu && QemuRuntimeManager::is_vm_node(node) {
+            let def_nic = node.qemu_nic_model.as_deref().unwrap_or("virtio-net-pci");
+            compute_guest_port_mapping(lab, node, def_nic)
+                .into_iter()
+                .filter(|r| !r.is_mgmt)
+                .map(|r| (r.canvas_port, (r.guest_name, r.is_wan_slirp)))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+
     for iface in node.interfaces.iter().take(MAX_IFACE_ROWS) {
         egui::Frame::new()
             .fill(p.bg_elev_2)
@@ -476,6 +490,14 @@ fn render_interfaces(
                     let (dr, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
                     ui.painter().circle_filled(dr.center(), 3.3, dot_col);
                     ui.label(RichText::new(&iface.name).monospace().strong().size(12.0).color(p.fg));
+                    if let Some((gname, is_wan)) = guest_map.get(&iface.name) {
+                        if gname != &iface.name {
+                            soft_badge(ui, p, &format!("-> {gname}"), p.fg_dim);
+                        }
+                        if *is_wan {
+                            soft_badge(ui, p, "WAN NAT", p.info);
+                        }
+                    }
                     if !iface.enabled {
                         soft_badge(ui, p, "DOWN", p.danger);
                     } else if iface.vlan_tagged {
@@ -579,26 +601,43 @@ fn render_runtime(
         }
         if engine == NodeEngine::RealQemu {
             let nic_lbl = node.qemu_nic_model.as_deref().unwrap_or("Auto");
+            let disk_lbl = node.qemu_disk_if.as_deref().unwrap_or("Auto");
             let chip_lbl = match node.qemu_machine.as_deref() {
                 Some("q35") => "Q35",
-                Some("pc") => "PC (i440FX)",
-                _ if node.interfaces.len() > 6 => "Auto (Q35)",
-                _ => "Auto (PC)",
+                Some("pc") => "PC",
+                _ if node.interfaces.len() > 6 => "Q35*",
+                _ => "PC*",
             };
+            let cpu_lbl = node.qemu_cpu_model.as_deref().unwrap_or("Auto");
             kv_row(
                 ui,
                 p,
                 "Hardware",
-                RichText::new(format!("{nic_lbl} \u{00b7} {chip_lbl}")).monospace().size(11.5).color(p.fg),
+                RichText::new(format!("{nic_lbl} \u{00b7} {disk_lbl} \u{00b7} {chip_lbl} \u{00b7} {cpu_lbl}"))
+                    .monospace()
+                    .size(11.0)
+                    .color(p.fg),
             );
+            kv_row(
+                ui,
+                p,
+                "NIC Order",
+                RichText::new(node.effective_qemu_mgmt_mode().short_label())
+                    .size(11.5)
+                    .color(p.readable_accent(p.violet)),
+            );
+            if node.qemu_iso_path.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                kv_row(ui, p, "Boot ISO", RichText::new("Attached").size(11.5).color(p.readable_accent(p.info)));
+            }
         }
     });
 
     // Host access ports (only for engines that expose localhost ports)
     if matches!(engine, NodeEngine::RealQemu | NodeEngine::Docker) {
         ui.add_space(SP_S);
-        if engine == NodeEngine::RealQemu && !node.qemu_oob_mgmt {
-            caption(ui, p, "OOB Mgmt NIC disabled (air-gapped topology).");
+        let has_fwd = engine == NodeEngine::Docker || node_has_host_port_forwards(c.lab, node);
+        if !has_fwd {
+            caption(ui, p, "Air-gapped: OOB Mgmt NIC disabled (use Serial Console).");
         } else {
             let (ssh, web) = match node.office_vm_ports() {
                 Some(op) => (op.ssh, op.web),
@@ -617,8 +656,9 @@ fn render_runtime(
                     ui,
                     p,
                     &format!(
-                        "Canvas ports = 1..{} \u{00b7} OOB Mgmt = last NIC",
-                        node.interfaces.len().min(16)
+                        "Canvas ports = 1..{} \u{00b7} {}",
+                        node.interfaces.len().min(16),
+                        node.effective_qemu_mgmt_mode().short_label()
                     ),
                 );
             }
@@ -695,7 +735,7 @@ fn render_node_tools(
         && !matches!(node.kind, NodeKind::Hub | NodeKind::Internet)
         && !node.kind.is_fiber_device()
     {
-        tools.push(("Change Engine".to_string(), CanvasAction::OpenEditEngine(nid)));
+        tools.push(("Hardware / Engine".to_string(), CanvasAction::OpenEditEngine(nid)));
     }
     if is_real && node.kind == NodeKind::Switch && node.vm_image_path.is_none() {
         tools.push(("Configure VLAN / Ports".to_string(), CanvasAction::OpenQuickConfig(nid)));

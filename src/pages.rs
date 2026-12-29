@@ -6,7 +6,10 @@ use crate::docker_engine::{
 };
 use crate::model::*;
 use crate::office_engine::{ActivityTone, OfficeDeviceManager};
-use crate::qemu_engine::{AsyncFilePicker, FilePickerContext, QemuRuntimeManager};
+use crate::qemu_engine::{
+    compute_guest_port_mapping, AsyncFilePicker, FilePickerContext, QemuHardwarePreset,
+    QemuRuntimeManager,
+};
 use crate::sim::{
     bulk_auto_address, bulk_deploy_default_route, bulk_deploy_loopbacks, bulk_deploy_ospf,
     compute_routing_summary, execute_console_command, parse_ipv4, simulate_ping, Ipv4Cidr,
@@ -115,7 +118,12 @@ pub struct AddNodeModalState {
     pub docker_pull_input: String,
     pub qemu_nic_model: Option<String>,
     pub qemu_machine: Option<String>,
-    pub qemu_oob_mgmt: bool,
+    pub qemu_mgmt_mode: QemuMgmtNicMode,
+    pub qemu_disk_if: Option<String>,
+    pub qemu_cpu_model: Option<String>,
+    pub qemu_display: Option<String>,
+    pub qemu_iso_path: String,
+    pub qemu_extra_args: String,
 }
 
 impl Default for AddNodeModalState {
@@ -135,7 +143,12 @@ impl Default for AddNodeModalState {
             docker_pull_input: String::new(),
             qemu_nic_model: None,
             qemu_machine: None,
-            qemu_oob_mgmt: true,
+            qemu_mgmt_mode: QemuMgmtNicMode::Trailing,
+            qemu_disk_if: None,
+            qemu_cpu_model: None,
+            qemu_display: None,
+            qemu_iso_path: String::new(),
+            qemu_extra_args: String::new(),
         }
     }
 }
@@ -150,11 +163,17 @@ pub struct EditEngineModalState {
     pub selected_image_path: Option<String>,
     pub selected_docker_image: String,
     pub docker_pull_input: String,
+    pub ports: usize,
     pub ram_mb: u32,
     pub cpus: u8,
     pub qemu_nic_model: Option<String>,
     pub qemu_machine: Option<String>,
-    pub qemu_oob_mgmt: bool,
+    pub qemu_mgmt_mode: QemuMgmtNicMode,
+    pub qemu_disk_if: Option<String>,
+    pub qemu_cpu_model: Option<String>,
+    pub qemu_display: Option<String>,
+    pub qemu_iso_path: String,
+    pub qemu_extra_args: String,
 }
 
 impl Default for EditEngineModalState {
@@ -169,11 +188,17 @@ impl Default for EditEngineModalState {
             selected_image_path: None,
             selected_docker_image: String::new(),
             docker_pull_input: String::new(),
+            ports: 4,
             ram_mb: 256,
             cpus: 1,
             qemu_nic_model: None,
             qemu_machine: None,
-            qemu_oob_mgmt: true,
+            qemu_mgmt_mode: QemuMgmtNicMode::Trailing,
+            qemu_disk_if: None,
+            qemu_cpu_model: None,
+            qemu_display: None,
+            qemu_iso_path: String::new(),
+            qemu_extra_args: String::new(),
         }
     }
 }
@@ -204,11 +229,17 @@ impl EditEngineModalState {
             selected_image_path: node.vm_image_path.clone(),
             selected_docker_image: default_dk,
             docker_pull_input: String::new(),
+            ports: node.interfaces.len().clamp(1, 16),
             ram_mb: node.ram_mb,
             cpus: node.cpus.max(1),
             qemu_nic_model: node.qemu_nic_model.clone(),
             qemu_machine: node.qemu_machine.clone(),
-            qemu_oob_mgmt: node.qemu_oob_mgmt,
+            qemu_mgmt_mode: node.effective_qemu_mgmt_mode(),
+            qemu_disk_if: node.qemu_disk_if.clone(),
+            qemu_cpu_model: node.qemu_cpu_model.clone(),
+            qemu_display: node.qemu_display.clone(),
+            qemu_iso_path: node.qemu_iso_path.clone().unwrap_or_default(),
+            qemu_extra_args: node.qemu_extra_args.clone(),
         }
     }
 }
@@ -221,11 +252,17 @@ pub struct AppliedEngineChange {
     pub vm_image_label: Option<String>,
     pub docker_image: Option<String>,
     pub os_version: String,
+    pub ports: usize,
     pub ram_mb: u32,
     pub cpus: u8,
     pub qemu_nic_model: Option<String>,
     pub qemu_machine: Option<String>,
-    pub qemu_oob_mgmt: bool,
+    pub qemu_mgmt_mode: QemuMgmtNicMode,
+    pub qemu_disk_if: Option<String>,
+    pub qemu_cpu_model: Option<String>,
+    pub qemu_display: Option<String>,
+    pub qemu_iso_path: Option<String>,
+    pub qemu_extra_args: String,
 }
 
 pub struct NewLabModalState {
@@ -3405,12 +3442,27 @@ pub fn render_add_node_modal(
                 }
 
                 if is_real_vm && !is_pure_fabric && !is_docker_mode {
+                    let mut hw = QemuHwEditFields {
+                        nic_model: &mut modal.qemu_nic_model,
+                        machine: &mut modal.qemu_machine,
+                        mgmt_mode: &mut modal.qemu_mgmt_mode,
+                        disk_if: &mut modal.qemu_disk_if,
+                        cpu_model: &mut modal.qemu_cpu_model,
+                        display: &mut modal.qemu_display,
+                        iso_path: &mut modal.qemu_iso_path,
+                        extra_args: &mut modal.qemu_extra_args,
+                        ram_mb: &mut modal.ram_mb,
+                        cpus: &mut modal.cpus,
+                        ports: &mut modal.ports,
+                    };
                     render_qemu_hw_profile_rows(
                         ui,
+                        p,
                         "add_node",
-                        &mut modal.qemu_nic_model,
-                        &mut modal.qemu_machine,
-                        &mut modal.qemu_oob_mgmt,
+                        &mut hw,
+                        file_picker,
+                        FilePickerContext::AddNodeIso,
+                        toast,
                     );
                 }
             });
@@ -3472,7 +3524,14 @@ pub fn render_add_node_modal(
                                     }
                                     n.qemu_nic_model = modal.qemu_nic_model.clone();
                                     n.qemu_machine = modal.qemu_machine.clone();
-                                    n.qemu_oob_mgmt = modal.qemu_oob_mgmt;
+                                    n.qemu_mgmt_mode = Some(modal.qemu_mgmt_mode);
+                                    n.qemu_oob_mgmt = modal.qemu_mgmt_mode != QemuMgmtNicMode::Disabled;
+                                    n.qemu_disk_if = modal.qemu_disk_if.clone();
+                                    n.qemu_cpu_model = modal.qemu_cpu_model.clone();
+                                    n.qemu_display = modal.qemu_display.clone();
+                                    n.qemu_iso_path = (!modal.qemu_iso_path.trim().is_empty())
+                                        .then(|| modal.qemu_iso_path.trim().to_string());
+                                    n.qemu_extra_args = modal.qemu_extra_args.trim().to_string();
                                 }
                             }
                         }
@@ -3497,6 +3556,7 @@ pub fn render_add_node_modal(
 pub fn render_edit_engine_modal(
     ctx: &egui::Context,
     p: &ThemePalette,
+    lab: &Lab,
     qemu: &QemuRuntimeManager,
     docker: &mut DockerRuntimeManager,
     modal: &mut EditEngineModalState,
@@ -3536,15 +3596,16 @@ pub fn render_edit_engine_modal(
 
     let mut applied: Option<AppliedEngineChange> = None;
     let mut is_open = modal.open;
-    let win_title = format!("Change Engine / Image — {}", modal.node_name);
+    let win_title = format!("Engine & QEMU Hardware Profile — {}", modal.node_name);
     egui::Window::new(win_title)
         .id(egui::Id::new(("edit_engine_modal", modal.node_id)))
         .open(&mut is_open)
         .collapsible(false)
-        .resizable(false)
+        .resizable(true)
+        .default_width(540.0)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
-            ui.set_min_width(470.0);
+            ui.set_min_width(500.0);
             ui.label(
                 RichText::new("Switch runtime engine or disk image while keeping all cables and interfaces intact. Running nodes will be stopped automatically.")
                     .size(11.5)
@@ -3856,16 +3917,100 @@ pub fn render_edit_engine_modal(
                     ui.end_row();
                 }
 
+                if !is_builtin_mode {
+                    ui.label("Ports (1–16):");
+                    ui.add(egui::DragValue::new(&mut modal.ports).range(1..=16));
+                    ui.end_row();
+                }
+
                 if !is_builtin_mode && !is_docker_mode {
+                    let mut hw = QemuHwEditFields {
+                        nic_model: &mut modal.qemu_nic_model,
+                        machine: &mut modal.qemu_machine,
+                        mgmt_mode: &mut modal.qemu_mgmt_mode,
+                        disk_if: &mut modal.qemu_disk_if,
+                        cpu_model: &mut modal.qemu_cpu_model,
+                        display: &mut modal.qemu_display,
+                        iso_path: &mut modal.qemu_iso_path,
+                        extra_args: &mut modal.qemu_extra_args,
+                        ram_mb: &mut modal.ram_mb,
+                        cpus: &mut modal.cpus,
+                        ports: &mut modal.ports,
+                    };
                     render_qemu_hw_profile_rows(
                         ui,
+                        p,
                         "edit_eng",
-                        &mut modal.qemu_nic_model,
-                        &mut modal.qemu_machine,
-                        &mut modal.qemu_oob_mgmt,
+                        &mut hw,
+                        file_picker,
+                        FilePickerContext::EditEngineIso,
+                        toast,
                     );
                 }
             });
+
+            if !is_builtin_mode && !is_docker_mode {
+                if let Some(orig) = lab.node(modal.node_id) {
+                    let mut preview = orig.clone();
+                    preview.qemu_nic_model = modal.qemu_nic_model.clone();
+                    preview.qemu_machine = modal.qemu_machine.clone();
+                    preview.qemu_mgmt_mode = Some(modal.qemu_mgmt_mode);
+                    preview.qemu_oob_mgmt = modal.qemu_mgmt_mode != QemuMgmtNicMode::Disabled;
+                    let _ = preview.resize_ports(modal.ports, &[]);
+                    let def_nic = modal
+                        .selected_image_path
+                        .as_deref()
+                        .and_then(|ps| {
+                            qemu.host
+                                .images
+                                .iter()
+                                .find(|i| i.path.to_string_lossy() == ps)
+                                .map(|i| i.nic_model.as_str())
+                        })
+                        .unwrap_or("virtio-net-pci");
+                    let rows = compute_guest_port_mapping(lab, &preview, def_nic);
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("GUEST PORT MAPPING PREVIEW")
+                            .size(10.0)
+                            .strong()
+                            .color(p.fg_dim),
+                    );
+                    egui::ScrollArea::vertical()
+                        .id_salt("edit_eng_port_preview")
+                        .max_height(130.0)
+                        .show(ui, |ui| {
+                            egui::Grid::new("edit_eng_pmap")
+                                .striped(true)
+                                .spacing([10.0, 2.0])
+                                .show(ui, |ui| {
+                                    for h in ["PCI", "CANVAS", "GUEST OS", "ROLE"] {
+                                        ui.label(RichText::new(h).size(9.5).strong().color(p.fg_dim));
+                                    }
+                                    ui.end_row();
+                                    for row in rows {
+                                        ui.label(RichText::new(format!("#{}", row.pci_index)).monospace().size(10.5));
+                                        ui.label(RichText::new(&row.canvas_port).monospace().size(10.5));
+                                        ui.label(
+                                            RichText::new(&row.guest_name)
+                                                .monospace()
+                                                .strong()
+                                                .size(10.5)
+                                                .color(if row.is_mgmt {
+                                                    p.readable_accent(p.warn)
+                                                } else if row.is_wan_slirp {
+                                                    p.readable_accent(p.info)
+                                                } else {
+                                                    p.readable_accent(p.primary)
+                                                }),
+                                        );
+                                        ui.label(RichText::new(&row.role).size(10.5).color(p.fg_muted));
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                }
+            }
 
             ui.add_space(12.0);
             let can_apply = if is_builtin_mode {
@@ -3893,11 +4038,17 @@ pub fn render_edit_engine_modal(
                             vm_image_label: None,
                             docker_image: None,
                             os_version: modal.kind.label().to_string(),
+                            ports: modal.ports.clamp(1, 16),
                             ram_mb: 0,
                             cpus: 1,
                             qemu_nic_model: None,
                             qemu_machine: None,
-                            qemu_oob_mgmt: true,
+                            qemu_mgmt_mode: QemuMgmtNicMode::Trailing,
+                            qemu_disk_if: None,
+                            qemu_cpu_model: None,
+                            qemu_display: None,
+                            qemu_iso_path: None,
+                            qemu_extra_args: String::new(),
                         });
                     } else if is_docker_mode {
                         if let Ok(dk) = validate_docker_image_ref(&modal.selected_docker_image) {
@@ -3908,11 +4059,17 @@ pub fn render_edit_engine_modal(
                                 vm_image_label: Some(format!("Docker · {dk}")),
                                 docker_image: Some(dk.clone()),
                                 os_version: dk,
+                                ports: modal.ports.clamp(1, 16),
                                 ram_mb: modal.ram_mb.max(64),
                                 cpus: modal.cpus.max(1),
                                 qemu_nic_model: None,
                                 qemu_machine: None,
-                                qemu_oob_mgmt: true,
+                                qemu_mgmt_mode: QemuMgmtNicMode::Trailing,
+                                qemu_disk_if: None,
+                                qemu_cpu_model: None,
+                                qemu_display: None,
+                                qemu_iso_path: None,
+                                qemu_extra_args: String::new(),
                             });
                         }
                     } else if let Some(pstr) = &modal.selected_image_path {
@@ -3930,11 +4087,18 @@ pub fn render_edit_engine_modal(
                             os_version: img
                                 .map(|i| i.version.clone())
                                 .unwrap_or_else(|| "QEMU".to_string()),
+                            ports: modal.ports.clamp(1, 16),
                             ram_mb: modal.ram_mb.max(128),
                             cpus: modal.cpus.max(1),
                             qemu_nic_model: modal.qemu_nic_model.clone(),
                             qemu_machine: modal.qemu_machine.clone(),
-                            qemu_oob_mgmt: modal.qemu_oob_mgmt,
+                            qemu_mgmt_mode: modal.qemu_mgmt_mode,
+                            qemu_disk_if: modal.qemu_disk_if.clone(),
+                            qemu_cpu_model: modal.qemu_cpu_model.clone(),
+                            qemu_display: modal.qemu_display.clone(),
+                            qemu_iso_path: (!modal.qemu_iso_path.trim().is_empty())
+                                .then(|| modal.qemu_iso_path.trim().to_string()),
+                            qemu_extra_args: modal.qemu_extra_args.trim().to_string(),
                         });
                     }
                     modal.open = false;
@@ -3951,16 +4115,68 @@ pub fn render_edit_engine_modal(
     applied
 }
 
-/// Shared QEMU hardware profile rows (NIC Driver, PCI Chipset, OOB Management NIC) for Add/Edit modals.
+struct QemuHwEditFields<'a> {
+    nic_model: &'a mut Option<String>,
+    machine: &'a mut Option<String>,
+    mgmt_mode: &'a mut QemuMgmtNicMode,
+    disk_if: &'a mut Option<String>,
+    cpu_model: &'a mut Option<String>,
+    display: &'a mut Option<String>,
+    iso_path: &'a mut String,
+    extra_args: &'a mut String,
+    ram_mb: &'a mut u32,
+    cpus: &'a mut u8,
+    ports: &'a mut usize,
+}
+
+/// Shared QEMU hardware profile rows (Vendor Presets, NIC Mapping, NIC Driver, Disk Bus,
+/// Chipset, CPU Model, Display/VNC, Boot ISO, Extra CLI Args) for Add/Edit modals.
 fn render_qemu_hw_profile_rows(
     ui: &mut egui::Ui,
+    p: &ThemePalette,
     id_prefix: &str,
-    nic_model: &mut Option<String>,
-    machine: &mut Option<String>,
-    oob_mgmt: &mut bool,
+    hw: &mut QemuHwEditFields<'_>,
+    file_picker: &mut AsyncFilePicker,
+    iso_picker_ctx: FilePickerContext,
+    toast: &mut Option<String>,
 ) {
+    ui.label("HW Preset:");
+    ui.horizontal_wrapped(|ui| {
+        for preset in QemuHardwarePreset::ALL {
+            let spec = preset.spec();
+            if subtle_button(ui, p, spec.short_label, false).clicked() {
+                *hw.nic_model = Some(spec.nic_model.to_string());
+                *hw.disk_if = Some(spec.disk_if.to_string());
+                *hw.machine = spec.machine.map(ToString::to_string);
+                *hw.cpu_model = spec.cpu_model.map(ToString::to_string);
+                *hw.display = spec.display.map(ToString::to_string);
+                *hw.mgmt_mode = spec.mgmt_mode;
+                *hw.ram_mb = spec.ram_mb;
+                *hw.cpus = spec.cpus;
+                *hw.ports = spec.ports.max(*hw.ports);
+                *toast = Some(format!("Applied {} QEMU hardware preset", spec.short_label));
+            }
+        }
+    });
+    ui.end_row();
+
+    ui.label("NIC Mapping:");
+    egui::ComboBox::from_id_salt(format!("{id_prefix}_qemu_mgmt"))
+        .selected_text(hw.mgmt_mode.label())
+        .width(270.0)
+        .show_ui(ui, |ui| {
+            for mode in [
+                QemuMgmtNicMode::Trailing,
+                QemuMgmtNicMode::Disabled,
+                QemuMgmtNicMode::Leading,
+            ] {
+                ui.selectable_value(hw.mgmt_mode, mode, mode.label());
+            }
+        });
+    ui.end_row();
+
     ui.label("NIC Driver:");
-    let nic_lbl = match nic_model.as_deref() {
+    let nic_lbl = match hw.nic_model.as_deref() {
         Some("virtio-net-pci") => "virtio-net-pci (Fast)",
         Some("e1000") => "e1000 (Intel GbE)",
         Some("vmxnet3") => "vmxnet3 (VMware)",
@@ -3969,34 +4185,117 @@ fn render_qemu_hw_profile_rows(
     };
     egui::ComboBox::from_id_salt(format!("{id_prefix}_qemu_nic"))
         .selected_text(nic_lbl)
-        .width(240.0)
+        .width(270.0)
         .show_ui(ui, |ui| {
-            ui.selectable_value(nic_model, None, "Auto (Image Default)");
-            ui.selectable_value(nic_model, Some("virtio-net-pci".to_string()), "virtio-net-pci (Fast)");
-            ui.selectable_value(nic_model, Some("e1000".to_string()), "e1000 (Intel GbE)");
-            ui.selectable_value(nic_model, Some("vmxnet3".to_string()), "vmxnet3 (VMware)");
-            ui.selectable_value(nic_model, Some("rtl8139".to_string()), "rtl8139 (Legacy)");
+            ui.selectable_value(hw.nic_model, None, "Auto (Image Default)");
+            ui.selectable_value(hw.nic_model, Some("virtio-net-pci".to_string()), "virtio-net-pci (Fast)");
+            ui.selectable_value(hw.nic_model, Some("e1000".to_string()), "e1000 (Intel GbE)");
+            ui.selectable_value(hw.nic_model, Some("vmxnet3".to_string()), "vmxnet3 (VMware)");
+            ui.selectable_value(hw.nic_model, Some("rtl8139".to_string()), "rtl8139 (Legacy)");
+        });
+    ui.end_row();
+
+    ui.label("Disk Bus:");
+    let disk_lbl = match hw.disk_if.as_deref() {
+        Some("virtio") => "virtio (Fast Paravirt)",
+        Some("ide") => "ide (Legacy / vEOS)",
+        Some("sata") => "sata (AHCI / FreeBSD)",
+        Some("scsi") => "scsi",
+        _ => "Auto (Image Default)",
+    };
+    egui::ComboBox::from_id_salt(format!("{id_prefix}_qemu_disk"))
+        .selected_text(disk_lbl)
+        .width(270.0)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(hw.disk_if, None, "Auto (Image Default)");
+            ui.selectable_value(hw.disk_if, Some("virtio".to_string()), "virtio (Fast Paravirt)");
+            ui.selectable_value(hw.disk_if, Some("ide".to_string()), "ide (Legacy / vEOS)");
+            ui.selectable_value(hw.disk_if, Some("sata".to_string()), "sata (AHCI / FreeBSD)");
+            ui.selectable_value(hw.disk_if, Some("scsi".to_string()), "scsi");
         });
     ui.end_row();
 
     ui.label("Chipset / PCI:");
-    let mach_lbl = match machine.as_deref() {
+    let mach_lbl = match hw.machine.as_deref() {
         Some("pc") => "pc (i440FX Legacy)",
         Some("q35") => "q35 (PCIe, up to 16 NICs)",
         _ => "Auto (pc <=6p, q35 >6p)",
     };
     egui::ComboBox::from_id_salt(format!("{id_prefix}_qemu_mach"))
         .selected_text(mach_lbl)
-        .width(240.0)
+        .width(270.0)
         .show_ui(ui, |ui| {
-            ui.selectable_value(machine, None, "Auto (pc <=6p, q35 >6p)");
-            ui.selectable_value(machine, Some("pc".to_string()), "pc (i440FX Legacy)");
-            ui.selectable_value(machine, Some("q35".to_string()), "q35 (PCIe, up to 16 NICs)");
+            ui.selectable_value(hw.machine, None, "Auto (pc <=6p, q35 >6p)");
+            ui.selectable_value(hw.machine, Some("pc".to_string()), "pc (i440FX Legacy)");
+            ui.selectable_value(hw.machine, Some("q35".to_string()), "q35 (PCIe, up to 16 NICs)");
         });
     ui.end_row();
 
-    ui.label("OOB Mgmt:");
-    ui.checkbox(oob_mgmt, "Attach OOB Mgmt NIC (last port, SSH/Winbox/Web)");
+    ui.label("CPU Model:");
+    let cpu_lbl = match hw.cpu_model.as_deref() {
+        Some("host") => "host (Passthrough / KVM)",
+        Some("qemu64") => "qemu64 (Compatible)",
+        Some("max") => "max",
+        Some("Westmere") => "Westmere (Cisco IOSv)",
+        Some("SandyBridge") => "SandyBridge",
+        _ => "Auto (host on KVM)",
+    };
+    egui::ComboBox::from_id_salt(format!("{id_prefix}_qemu_cpu"))
+        .selected_text(cpu_lbl)
+        .width(270.0)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(hw.cpu_model, None, "Auto (host on KVM)");
+            ui.selectable_value(hw.cpu_model, Some("host".to_string()), "host (Passthrough / KVM)");
+            ui.selectable_value(hw.cpu_model, Some("qemu64".to_string()), "qemu64 (Compatible)");
+            ui.selectable_value(hw.cpu_model, Some("max".to_string()), "max");
+            ui.selectable_value(hw.cpu_model, Some("Westmere".to_string()), "Westmere (Cisco IOSv)");
+            ui.selectable_value(hw.cpu_model, Some("SandyBridge".to_string()), "SandyBridge");
+        });
+    ui.end_row();
+
+    ui.label("Display / Console:");
+    let disp_lbl = match hw.display.as_deref() {
+        Some("serial") => "Serial Only (Headless)",
+        Some("vnc-virtio") => "VNC VirtIO VGA (GUI)",
+        Some("vnc-std") => "VNC Std VGA (BIOS / ISO)",
+        _ => "Auto (Image Default)",
+    };
+    egui::ComboBox::from_id_salt(format!("{id_prefix}_qemu_disp"))
+        .selected_text(disp_lbl)
+        .width(270.0)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(hw.display, None, "Auto (Image Default)");
+            ui.selectable_value(hw.display, Some("serial".to_string()), "Serial Only (Headless)");
+            ui.selectable_value(hw.display, Some("vnc-virtio".to_string()), "VNC VirtIO VGA (GUI)");
+            ui.selectable_value(hw.display, Some("vnc-std".to_string()), "VNC Std VGA (BIOS / ISO)");
+        });
+    ui.end_row();
+
+    ui.label("Boot ISO:");
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(hw.iso_path)
+                .hint_text("Optional installer .iso…")
+                .desired_width(160.0),
+        );
+        if subtle_button(ui, p, "Browse…", file_picker.active).clicked() {
+            if let Err(e) = file_picker.open(iso_picker_ctx) {
+                *toast = Some(e);
+            }
+        }
+        if !hw.iso_path.is_empty() && ui.small_button("Clear").clicked() {
+            hw.iso_path.clear();
+        }
+    });
+    ui.end_row();
+
+    ui.label("Extra QEMU Args:");
+    ui.add(
+        egui::TextEdit::singleline(hw.extra_args)
+            .font(egui::TextStyle::Monospace)
+            .hint_text("e.g. -rtc base=utc")
+            .desired_width(270.0),
+    );
     ui.end_row();
 }
 

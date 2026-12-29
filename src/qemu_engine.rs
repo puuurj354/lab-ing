@@ -1,4 +1,4 @@
-use crate::model::{Lab, Node, NodeKind, PacketFrame};
+use crate::model::{Lab, Node, NodeKind, PacketFrame, QemuMgmtNicMode};
 use crate::pcap_capture::{
     wrap_ethernet_as_wifi_radiotap, CaptureEncapsulation, CaptureTarget, FabricCaptureSink,
     RawCapturedPacket,
@@ -504,6 +504,8 @@ pub enum FilePickerContext {
     EditEngineQemu,
     EditEngineDockerTar,
     CatalogYamlImport,
+    AddNodeIso,
+    EditEngineIso,
 }
 
 impl Default for AsyncFilePicker {
@@ -543,6 +545,10 @@ impl AsyncFilePicker {
                 | FilePickerContext::EditEngineDockerTar
         );
         let is_catalog_yaml = matches!(context, FilePickerContext::CatalogYamlImport);
+        let is_iso_pick = matches!(
+            context,
+            FilePickerContext::AddNodeIso | FilePickerContext::EditEngineIso
+        );
         thread::spawn(move || {
             let output = if picker_cmd.0 {
                 if is_catalog_yaml {
@@ -551,6 +557,15 @@ impl AsyncFilePicker {
                             "--file-selection",
                             "--title=Lab-ing — Import YAML Catalog / Ticket Pack",
                             "--file-filter=YAML Catalog Packs (*.yaml *.yml) | *.yaml *.yml",
+                            "--file-filter=All files | *",
+                        ])
+                        .output()
+                } else if is_iso_pick {
+                    Command::new(&picker_cmd.1)
+                        .args([
+                            "--file-selection",
+                            "--title=Lab-ing — Select Boot / Installer ISO",
+                            "--file-filter=ISO Images (*.iso) | *.iso",
                             "--file-filter=All files | *",
                         ])
                         .output()
@@ -579,6 +594,14 @@ impl AsyncFilePicker {
                         "--getopenfilename",
                         ".",
                         "*.yaml *.yml | YAML Catalog Packs",
+                    ])
+                    .output()
+            } else if is_iso_pick {
+                Command::new(&picker_cmd.1)
+                    .args([
+                        "--getopenfilename",
+                        ".",
+                        "*.iso | ISO Images",
                     ])
                     .output()
             } else if is_docker_tar {
@@ -1224,6 +1247,11 @@ impl QemuRuntimeManager {
         if node.is_docker_node() {
             return false;
         }
+        match node.qemu_display.as_deref() {
+            Some("serial") => return false,
+            Some("vnc-virtio") | Some("vnc-std") => return true,
+            _ => {}
+        }
         if node.kind == NodeKind::Pc {
             return true;
         }
@@ -1416,39 +1444,44 @@ impl QemuRuntimeManager {
             node.ram_mb.max(128)
         };
         let cpus = node.cpus.max(1);
+        if let Some(iso) = node
+            .qemu_iso_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !Path::new(iso).is_file() {
+                return Err(format!("Configured Boot ISO not found: {iso}"));
+            }
+        }
+
         let accel = if self.host.kvm_available { "kvm" } else { "tcg" };
         let (machine_arg, net_args, needs_udp_relay) =
             build_qemu_network_and_machine_args(lab, node, &nic_model, self.host.kvm_available);
+        let chipset = machine_arg.split(',').next().unwrap_or("pc");
 
         let mut args: Vec<String> = vec![
             "-name".into(),
             format!("labing-{}", node.name),
             "-machine".into(),
-            machine_arg,
+            machine_arg.clone(),
             "-m".into(),
             ram.to_string(),
             "-smp".into(),
             cpus.to_string(),
         ];
 
-        if has_desktop {
-            // Virtual GPU + seamless USB tablet mouse + localhost VNC server for pop-up Desktop GUI!
-            args.extend([
-                "-vga".into(),
-                "virtio".into(),
-                "-usb".into(),
-                "-device".into(),
-                "usb-tablet".into(),
-                "-vnc".into(),
-                format!("127.0.0.1:{vnc_disp}"),
-            ]);
-        } else {
-            args.extend(["-display".into(), "none".into()]);
-        }
+        let hw_args = build_qemu_storage_cpu_display_args(
+            node,
+            &overlay_path,
+            &disk_if,
+            chipset,
+            self.host.kvm_available,
+            has_desktop.then_some(vnc_disp),
+        );
+        args.extend(hw_args);
 
         args.extend([
-            "-drive".into(),
-            format!("file={},format=qcow2,if={}", overlay_path.display(), disk_if),
             "-chardev".into(),
             format!("socket,id=con0,host=127.0.0.1,port={con_port},server=on,wait=off"),
             "-serial".into(),
@@ -1499,12 +1532,7 @@ impl QemuRuntimeManager {
             }
         }
 
-        if self.host.kvm_available {
-            args.push("-cpu".into());
-            args.push("host".into());
-        }
-
-        // Attach Canvas data NICs FIRST (1:1 mapping: ether1/eth0 = Canvas port 1), then optional OOB mgmt NIC LAST.
+        // Attach Canvas data NICs & optional OOB Mgmt NIC honoring `node.effective_qemu_mgmt_mode()`.
         args.extend(net_args);
 
         let cmdline_preview = format!("{} {}", qemu_bin.display(), args.join(" "));
@@ -1694,9 +1722,381 @@ fn is_direct_internet_port(lab: &Lab, node: &Node, port_idx: usize) -> bool {
     })
 }
 
+/// One-click QEMU vendor hardware preset profiles for realistic virtual appliances.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QemuHardwarePreset {
+    MikrotikChr,
+    CiscoIosv,
+    OpnsenseFreebsd,
+    AristaVeos,
+    LinuxVyosFrr,
+    DesktopGui,
+}
+
+pub struct QemuHardwarePresetSpec {
+    pub short_label: &'static str,
+    pub nic_model: &'static str,
+    pub disk_if: &'static str,
+    pub machine: Option<&'static str>,
+    pub cpu_model: Option<&'static str>,
+    pub display: Option<&'static str>,
+    pub mgmt_mode: QemuMgmtNicMode,
+    pub ram_mb: u32,
+    pub cpus: u8,
+    pub ports: usize,
+}
+
+impl QemuHardwarePreset {
+    pub const ALL: &'static [Self] = &[
+        Self::MikrotikChr,
+        Self::CiscoIosv,
+        Self::OpnsenseFreebsd,
+        Self::AristaVeos,
+        Self::LinuxVyosFrr,
+        Self::DesktopGui,
+    ];
+
+    pub fn spec(self) -> QemuHardwarePresetSpec {
+        match self {
+            Self::MikrotikChr => QemuHardwarePresetSpec {
+                short_label: "CHR",
+                nic_model: "virtio-net-pci",
+                disk_if: "virtio",
+                machine: None,
+                cpu_model: Some("host"),
+                display: Some("serial"),
+                mgmt_mode: QemuMgmtNicMode::Trailing,
+                ram_mb: 256,
+                cpus: 1,
+                ports: 4,
+            },
+            Self::CiscoIosv => QemuHardwarePresetSpec {
+                short_label: "IOSv",
+                nic_model: "e1000",
+                disk_if: "virtio",
+                machine: Some("pc"),
+                cpu_model: Some("Westmere"),
+                display: Some("serial"),
+                mgmt_mode: QemuMgmtNicMode::Trailing,
+                ram_mb: 512,
+                cpus: 1,
+                ports: 4,
+            },
+            Self::OpnsenseFreebsd => QemuHardwarePresetSpec {
+                short_label: "OPNsense",
+                nic_model: "e1000",
+                disk_if: "sata",
+                machine: Some("q35"),
+                cpu_model: Some("host"),
+                display: Some("vnc-std"),
+                mgmt_mode: QemuMgmtNicMode::Trailing,
+                ram_mb: 1024,
+                cpus: 2,
+                ports: 4,
+            },
+            Self::AristaVeos => QemuHardwarePresetSpec {
+                short_label: "vEOS",
+                nic_model: "e1000",
+                disk_if: "ide",
+                machine: Some("pc"),
+                cpu_model: Some("qemu64"),
+                display: Some("serial"),
+                mgmt_mode: QemuMgmtNicMode::Leading,
+                ram_mb: 2048,
+                cpus: 2,
+                ports: 8,
+            },
+            Self::LinuxVyosFrr => QemuHardwarePresetSpec {
+                short_label: "Linux/VyOS",
+                nic_model: "virtio-net-pci",
+                disk_if: "virtio",
+                machine: Some("q35"),
+                cpu_model: Some("host"),
+                display: Some("serial"),
+                mgmt_mode: QemuMgmtNicMode::Trailing,
+                ram_mb: 512,
+                cpus: 1,
+                ports: 4,
+            },
+            Self::DesktopGui => QemuHardwarePresetSpec {
+                short_label: "Desktop",
+                nic_model: "virtio-net-pci",
+                disk_if: "virtio",
+                machine: Some("q35"),
+                cpu_model: Some("host"),
+                display: Some("vnc-virtio"),
+                mgmt_mode: QemuMgmtNicMode::Trailing,
+                ram_mb: 2048,
+                cpus: 2,
+                ports: 1,
+            },
+        }
+    }
+}
+
+/// Exact mapping row between a QEMU PCI NIC slot, Canvas interface, and guest OS interface name.
+#[derive(Debug, Clone)]
+pub struct GuestPortMappingRow {
+    pub pci_index: usize,
+    pub canvas_port: String,
+    pub guest_name: String,
+    pub role: String,
+    pub mac: String,
+    pub is_mgmt: bool,
+    pub is_wan_slirp: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuestOsFamily {
+    MikroTik,
+    Cisco,
+    Arista,
+    FreeBsd,
+    Linux,
+}
+
+fn detect_guest_os_family(node: &Node) -> GuestOsFamily {
+    let hay = format!(
+        "{} {} {}",
+        node.vm_image_label.as_deref().unwrap_or(""),
+        node.vm_image_path.as_deref().unwrap_or(""),
+        node.os_version
+    )
+    .to_ascii_lowercase();
+    if hay.contains("opnsense") || hay.contains("pfsense") || hay.contains("freebsd") {
+        GuestOsFamily::FreeBsd
+    } else if hay.contains("veos") || hay.contains("arista") {
+        GuestOsFamily::Arista
+    } else if hay.contains("cisco") || hay.contains("ios") {
+        GuestOsFamily::Cisco
+    } else if hay.contains("mikrotik") || hay.contains("routeros") || hay.contains("chr") {
+        GuestOsFamily::MikroTik
+    } else if hay.contains("vyos")
+        || hay.contains("frr")
+        || hay.contains("ubuntu")
+        || hay.contains("debian")
+        || hay.contains("alpine")
+        || hay.contains("kali")
+        || hay.contains("openwrt")
+        || hay.contains("linux")
+    {
+        GuestOsFamily::Linux
+    } else if node.kind == NodeKind::Router {
+        GuestOsFamily::MikroTik
+    } else if node.kind == NodeKind::Firewall {
+        GuestOsFamily::FreeBsd
+    } else {
+        GuestOsFamily::Linux
+    }
+}
+
+fn format_guest_iface_name(
+    family: GuestOsFamily,
+    nic_model: &str,
+    pci_index: usize,
+    is_mgmt: bool,
+    data_port_idx: usize,
+) -> String {
+    match family {
+        GuestOsFamily::MikroTik => format!("ether{}", pci_index + 1),
+        GuestOsFamily::Cisco => format!("Gi0/{pci_index}"),
+        GuestOsFamily::Arista => {
+            if is_mgmt {
+                "Management1".to_string()
+            } else {
+                format!("Ethernet{}", data_port_idx + 1)
+            }
+        }
+        GuestOsFamily::FreeBsd => {
+            let prefix = if nic_model.contains("virtio") {
+                "vtnet"
+            } else if nic_model.contains("vmxnet3") {
+                "vmx"
+            } else if nic_model.contains("rtl8139") {
+                "re"
+            } else {
+                "em"
+            };
+            format!("{prefix}{pci_index}")
+        }
+        GuestOsFamily::Linux => format!("eth{pci_index}"),
+    }
+}
+
+/// Returns whether `node` exposes localhost host-forwarded ports (either via OOB Mgmt NIC or a direct `Internet` WAN SLIRP port).
+pub fn node_has_host_port_forwards(lab: &Lab, node: &Node) -> bool {
+    if node.effective_qemu_mgmt_mode() != QemuMgmtNicMode::Disabled {
+        return true;
+    }
+    let data_ports = node.interfaces.len().min(16);
+    (0..data_ports).any(|idx| is_direct_internet_port(lab, node, idx))
+}
+
+/// Computes the exact ordered PCI -> Canvas -> Guest OS interface table matching QEMU's launch arguments.
+pub fn compute_guest_port_mapping(
+    lab: &Lab,
+    node: &Node,
+    default_nic_model: &str,
+) -> Vec<GuestPortMappingRow> {
+    let eff_nic = node
+        .qemu_nic_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_nic_model);
+    let family = detect_guest_os_family(node);
+    let mgmt_mode = node.effective_qemu_mgmt_mode();
+    let data_ports = node.interfaces.len().min(16);
+    let mgmt_mac = format!("02:4c:ab:{:02x}:{:02x}:00", (node.id >> 8) & 0xFF, node.id & 0xFF);
+    let mut rows = Vec::with_capacity(data_ports + 1);
+
+    let push_mgmt = |rows: &mut Vec<GuestPortMappingRow>, pci_idx: usize| {
+        rows.push(GuestPortMappingRow {
+            pci_index: pci_idx,
+            canvas_port: "OOB Mgmt".to_string(),
+            guest_name: format_guest_iface_name(family, eff_nic, pci_idx, true, 0),
+            role: "OOB Mgmt (10.0.2.15)".to_string(),
+            mac: mgmt_mac.clone(),
+            is_mgmt: true,
+            is_wan_slirp: false,
+        });
+    };
+
+    let push_data = |rows: &mut Vec<GuestPortMappingRow>, pci_idx: usize, port_idx: usize| {
+        let iface = &node.interfaces[port_idx];
+        let is_wan = is_direct_internet_port(lab, node, port_idx);
+        rows.push(GuestPortMappingRow {
+            pci_index: pci_idx,
+            canvas_port: iface.name.clone(),
+            guest_name: format_guest_iface_name(family, eff_nic, pci_idx, false, port_idx),
+            role: if is_wan {
+                "WAN NAT (SLIRP)".to_string()
+            } else {
+                "L2Fabric".to_string()
+            },
+            mac: iface.mac.clone(),
+            is_mgmt: false,
+            is_wan_slirp: is_wan,
+        });
+    };
+
+    let mut pci = 0usize;
+    if mgmt_mode == QemuMgmtNicMode::Leading {
+        push_mgmt(&mut rows, pci);
+        pci += 1;
+    }
+    for port_idx in 0..data_ports {
+        push_data(&mut rows, pci, port_idx);
+        pci += 1;
+    }
+    if mgmt_mode == QemuMgmtNicMode::Trailing {
+        push_mgmt(&mut rows, pci);
+    }
+    rows
+}
+
+/// Builds QEMU storage (disk bus + optional ISO), display/VNC, CPU model, and extra CLI arguments.
+pub fn build_qemu_storage_cpu_display_args(
+    node: &Node,
+    overlay_path: &Path,
+    default_disk_if: &str,
+    chipset: &str,
+    kvm_available: bool,
+    vnc_disp: Option<u16>,
+) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+
+    if let Some(disp) = vnc_disp {
+        let vga = if node.qemu_display.as_deref() == Some("vnc-std") {
+            "std"
+        } else {
+            "virtio"
+        };
+        args.extend([
+            "-vga".into(),
+            vga.into(),
+            "-usb".into(),
+            "-device".into(),
+            "usb-tablet".into(),
+            "-vnc".into(),
+            format!("127.0.0.1:{disp}"),
+        ]);
+    } else {
+        args.extend(["-display".into(), "none".into()]);
+    }
+
+    let eff_disk = node
+        .qemu_disk_if
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_disk_if);
+    if eff_disk == "sata" {
+        if chipset == "q35" {
+            args.extend([
+                "-drive".into(),
+                format!("file={},format=qcow2,if=none,id=disk0", overlay_path.display()),
+                "-device".into(),
+                "ide-hd,drive=disk0,bus=ide.0".into(),
+            ]);
+        } else {
+            args.extend([
+                "-device".into(),
+                "ich9-ahci,id=ahci0".into(),
+                "-drive".into(),
+                format!("file={},format=qcow2,if=none,id=disk0", overlay_path.display()),
+                "-device".into(),
+                "ide-hd,drive=disk0,bus=ahci0.0".into(),
+            ]);
+        }
+    } else {
+        args.extend([
+            "-drive".into(),
+            format!("file={},format=qcow2,if={eff_disk}", overlay_path.display()),
+        ]);
+    }
+
+    if let Some(iso) = node
+        .qemu_iso_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.extend([
+            "-drive".into(),
+            format!("file={iso},media=cdrom,readonly=on"),
+            "-boot".into(),
+            "order=dc".into(),
+        ]);
+    }
+
+    let eff_cpu = node
+        .qemu_cpu_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(cpu) = eff_cpu {
+        let safe_cpu = if cpu == "host" && !kvm_available {
+            "qemu64"
+        } else {
+            cpu
+        };
+        args.push("-cpu".into());
+        args.push(safe_cpu.into());
+    } else if kvm_available {
+        args.push("-cpu".into());
+        args.push("host".into());
+    }
+
+    for tok in node.qemu_extra_args.split_whitespace() {
+        args.push(tok.to_string());
+    }
+
+    args
+}
+
 /// Builds the `-machine` string and ordered `-netdev`/`-device` arguments for a QEMU VM.
-/// Canvas data ports (`p0..pN`) are always placed BEFORE the optional OOB management NIC (`mgmt`)
-/// so `ether1`/`eth0` inside the guest matches Canvas port 1 directly.
+/// Honors `node.effective_qemu_mgmt_mode()` (`Trailing` zero-shift, `Leading` mgmt-first, or `Disabled` air-gapped).
 /// Returns `(machine_arg, net_args, needs_udp_relay_per_port)`.
 pub fn build_qemu_network_and_machine_args(
     lab: &Lab,
@@ -1723,9 +2123,25 @@ pub fn build_qemu_network_and_machine_args(
         format!("{chipset},accel=tcg")
     };
 
+    let mgmt_mode = node.effective_qemu_mgmt_mode();
     let mut net_args = Vec::with_capacity((data_ports + 1) * 4);
     let mut needs_udp_relay = Vec::with_capacity(data_ports);
-    let mut hostfwd_assigned = node.qemu_oob_mgmt;
+    let mut hostfwd_assigned = mgmt_mode != QemuMgmtNicMode::Disabled;
+
+    let push_mgmt = |args: &mut Vec<String>| {
+        args.push("-netdev".into());
+        args.push(build_mgmt_netdev_arg(node));
+        args.push("-device".into());
+        args.push(format!(
+            "{effective_nic},id=nic_mgmt,netdev=mgmt,mac=02:4c:ab:{:02x}:{:02x}:00",
+            (node.id >> 8) & 0xFF,
+            node.id & 0xFF
+        ));
+    };
+
+    if mgmt_mode == QemuMgmtNicMode::Leading {
+        push_mgmt(&mut net_args);
+    }
 
     for port_idx in 0..data_ports {
         let mac = &node.interfaces[port_idx].mac;
@@ -1751,15 +2167,8 @@ pub fn build_qemu_network_and_machine_args(
         }
     }
 
-    if node.qemu_oob_mgmt {
-        net_args.push("-netdev".into());
-        net_args.push(build_mgmt_netdev_arg(node));
-        net_args.push("-device".into());
-        net_args.push(format!(
-            "{effective_nic},id=nic_mgmt,netdev=mgmt,mac=02:4c:ab:{:02x}:{:02x}:00",
-            (node.id >> 8) & 0xFF,
-            node.id & 0xFF
-        ));
+    if mgmt_mode == QemuMgmtNicMode::Trailing {
+        push_mgmt(&mut net_args);
     }
 
     (machine_arg, net_args, needs_udp_relay)
@@ -3741,5 +4150,94 @@ mod tests {
         assert_eq!(infer_kind_from_filename(Path::new("frr-router.qcow2")), NodeKind::Router);
         assert_eq!(infer_kind_from_filename(Path::new("vEOS-lab-4.31.qcow2")), NodeKind::Switch);
         assert_eq!(infer_kind_from_filename(Path::new("alpine-3.20.qcow2")), NodeKind::Server);
+    }
+
+    #[test]
+    fn qemu_mgmt_nic_modes_and_guest_port_mapping() {
+        let mut lab = Lab::empty("pmap".into(), "PortMap".into(), String::new());
+        let chr = lab.add_node("R1".into(), NodeKind::Router, 0.0, 0.0, 4, 256, 1);
+        lab.node_mut(chr).unwrap().vm_image_label = Some("RouterOS CHR 7.16".into());
+        lab.node_mut(chr).unwrap().qemu_mgmt_mode = Some(QemuMgmtNicMode::Trailing);
+
+        // Trailing: Canvas ether1 -> guest ether1 (PCI 0), OOB Mgmt -> guest ether5 (PCI 4)
+        let rows_t = compute_guest_port_mapping(&lab, lab.node(chr).unwrap(), "virtio-net-pci");
+        assert_eq!(rows_t.len(), 5);
+        assert_eq!(rows_t[0].canvas_port, "ether1");
+        assert_eq!(rows_t[0].guest_name, "ether1");
+        assert!(rows_t[4].is_mgmt);
+        assert_eq!(rows_t[4].guest_name, "ether5");
+        assert!(node_has_host_port_forwards(&lab, lab.node(chr).unwrap()));
+
+        // Leading (Arista vEOS style): Management1 at PCI 0, Canvas ether1 -> Ethernet1 at PCI 1
+        let veos = lab.add_node("Leaf1".into(), NodeKind::Switch, 100.0, 0.0, 4, 2048, 2);
+        lab.node_mut(veos).unwrap().vm_image_label = Some("Arista vEOS Switch".into());
+        lab.node_mut(veos).unwrap().qemu_mgmt_mode = Some(QemuMgmtNicMode::Leading);
+        let (_, veos_args, _) = build_qemu_network_and_machine_args(&lab, lab.node(veos).unwrap(), "e1000", true);
+        let first_dev = veos_args.windows(2).find_map(|w| (w[0] == "-device").then_some(&w[1])).unwrap();
+        assert!(first_dev.contains("id=nic_mgmt"), "Leading mode must attach nic_mgmt first");
+        let rows_v = compute_guest_port_mapping(&lab, lab.node(veos).unwrap(), "e1000");
+        assert_eq!(rows_v[0].guest_name, "Management1");
+        assert!(rows_v[0].is_mgmt);
+        assert_eq!(rows_v[1].guest_name, "Ethernet1");
+
+        // Disabled (Air-gapped): zero nic_mgmt, host forwards false unless wired to Internet
+        lab.node_mut(chr).unwrap().qemu_mgmt_mode = Some(QemuMgmtNicMode::Disabled);
+        assert!(!node_has_host_port_forwards(&lab, lab.node(chr).unwrap()));
+        let rows_d = compute_guest_port_mapping(&lab, lab.node(chr).unwrap(), "virtio-net-pci");
+        assert_eq!(rows_d.len(), 4);
+
+        // Vendor guest names: Cisco IOSv -> Gi0/0, OPNsense e1000 -> em0, OPNsense virtio -> vtnet0
+        let ios = lab.add_node("IOS1".into(), NodeKind::Router, 200.0, 0.0, 2, 512, 1);
+        lab.node_mut(ios).unwrap().vm_image_label = Some("Cisco IOSv 15.9".into());
+        let rows_ios = compute_guest_port_mapping(&lab, lab.node(ios).unwrap(), "e1000");
+        assert_eq!(rows_ios[0].guest_name, "Gi0/0");
+
+        let fw = lab.add_node("FW1".into(), NodeKind::Firewall, 300.0, 0.0, 2, 1024, 2);
+        lab.node_mut(fw).unwrap().vm_image_label = Some("OPNsense 24.7".into());
+        lab.node_mut(fw).unwrap().qemu_nic_model = Some("e1000".into());
+        assert_eq!(compute_guest_port_mapping(&lab, lab.node(fw).unwrap(), "e1000")[0].guest_name, "em0");
+        lab.node_mut(fw).unwrap().qemu_nic_model = Some("virtio-net-pci".into());
+        assert_eq!(compute_guest_port_mapping(&lab, lab.node(fw).unwrap(), "e1000")[0].guest_name, "vtnet0");
+    }
+
+    #[test]
+    fn qemu_custom_hardware_disk_cpu_display_iso_and_port_resize() {
+        let mut lab = Lab::empty("hw".into(), "HW".into(), String::new());
+        let fw = lab.add_node("FW1".into(), NodeKind::Firewall, 0.0, 0.0, 4, 1024, 2);
+        let sw = lab.add_node("SW1".into(), NodeKind::Switch, 100.0, 0.0, 4, 0, 1);
+        lab.add_link(fw, "ether3".into(), sw, "ether1".into()).unwrap();
+
+        {
+            let n = lab.node_mut(fw).unwrap();
+            n.qemu_disk_if = Some("sata".into());
+            n.qemu_cpu_model = Some("Westmere".into());
+            n.qemu_display = Some("vnc-std".into());
+            n.qemu_iso_path = Some("/tmp/installer.iso".into());
+            n.qemu_extra_args = "-rtc base=utc -no-reboot".into();
+        }
+        let n = lab.node(fw).unwrap();
+        assert!(QemuRuntimeManager::is_desktop_node(n), "vnc-std must enable desktop VNC display");
+
+        let args_pc = build_qemu_storage_cpu_display_args(n, Path::new("/tmp/d.qcow2"), "virtio", "pc", true, Some(12));
+        assert!(args_pc.iter().any(|a| a == "std"), "vnc-std must pass -vga std");
+        assert!(args_pc.iter().any(|a| a.contains("ich9-ahci")), "SATA on pc chipset must add ich9-ahci");
+        assert!(args_pc.iter().any(|a| a == "Westmere"));
+        assert!(args_pc.iter().any(|a| a.contains("/tmp/installer.iso")));
+        assert!(args_pc.iter().any(|a| a == "-no-reboot"));
+
+        let args_q35 = build_qemu_storage_cpu_display_args(n, Path::new("/tmp/d.qcow2"), "virtio", "q35", false, None);
+        assert!(args_q35.iter().any(|a| a.contains("bus=ide.0")), "SATA on q35 must bind to ide.0");
+
+        // CPU host falls back safely to qemu64 when KVM is unavailable
+        lab.node_mut(fw).unwrap().qemu_cpu_model = Some("host".into());
+        let args_tcg = build_qemu_storage_cpu_display_args(lab.node(fw).unwrap(), Path::new("/tmp/d.qcow2"), "virtio", "q35", false, None);
+        assert!(args_tcg.iter().any(|a| a == "qemu64"));
+
+        // Port resizing: refuse shrinking below cabled ether3, allow growing to 10 with unique MACs
+        let links = lab.links.clone();
+        assert!(lab.node_mut(fw).unwrap().resize_ports(2, &links).is_err());
+        assert_eq!(lab.node_mut(fw).unwrap().resize_ports(10, &links).unwrap(), 10);
+        let macs: HashSet<_> = lab.node(fw).unwrap().interfaces.iter().map(|i| i.mac.clone()).collect();
+        assert_eq!(macs.len(), 10, "All resized ports must have unique MAC addresses");
     }
 }
