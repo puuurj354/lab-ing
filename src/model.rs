@@ -931,10 +931,65 @@ pub enum CheckKind {
     AllLinksUp,
     LinkUp { a: String, b: String },
     PingReachable { from: String, to: String },
+    PingBlocked { from: String, to: String },
+    MinThroughputMbps { from: String, to: String, min_mbps: f32 },
+    PonOnuOnline { onu: String },
+    NatEnabled(String),
     OspfNeighbors { node: String, min_neighbors: usize },
     HasDefaultRoute(String),
     HasIpOnPort { node: String, port: String },
     NoAddressErrors,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TicketPriority {
+    P1Critical,
+    P2High,
+    P3Normal,
+}
+
+impl TicketPriority {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::P1Critical => "P1",
+            Self::P2High => "P2",
+            Self::P3Normal => "P3",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::P1Critical => "P1 · Critical",
+            Self::P2High => "P2 · High",
+            Self::P3Normal => "P3 · Normal",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TicketMetadata {
+    pub ticket_id: String,
+    pub catalog_id: String,
+    pub priority: TicketPriority,
+    pub department: String,
+    pub requester_name: String,
+    pub requester_role: String,
+    pub symptom_tag: String,
+    pub user_complaint: String,
+    #[serde(default)]
+    pub constraints: Vec<String>,
+    pub sla_minutes: u16,
+    #[serde(default)]
+    pub recommended_tools: Vec<String>,
+    #[serde(default)]
+    pub root_cause_options: Vec<String>,
+    pub correct_root_cause_idx: usize,
+    #[serde(default)]
+    pub resolved: bool,
+    #[serde(default)]
+    pub selected_root_cause_idx: Option<usize>,
+    #[serde(default)]
+    pub revealed_hints: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -965,6 +1020,8 @@ pub struct Lab {
     pub next_link_id: u32,
     pub course: Option<CourseMetadata>,
     #[serde(default)]
+    pub ticket: Option<TicketMetadata>,
+    #[serde(default)]
     pub zones: Vec<CanvasZone>,
     #[serde(default = "default_next_zone_id")]
     pub next_zone_id: u32,
@@ -988,6 +1045,7 @@ impl Lab {
             next_node_id: 1,
             next_link_id: 1,
             course: None,
+            ticket: None,
             zones: Vec::new(),
             next_zone_id: 1,
             rf_cfg: RfLabConfig::default(),

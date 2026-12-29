@@ -853,16 +853,20 @@ fn draw_3d_node(
         NodeKind::Hub => "HUB",
         NodeKind::Internet => "WAN",
     };
+    let ls = view.label_scale.clamp(0.80, 1.80);
     painter.text(
         top_ctr,
         Align2::CENTER_CENTER,
         mono,
-        FontId::monospace((9.5 * proj.zoom).clamp(7.5, 11.5)),
+        FontId::monospace((9.5 * proj.zoom * ls).clamp(8.0, 16.0)),
         p.readable_accent(accent),
     );
 
     // Floating Name (+ optional IP) label directly above the 3D device
-    let label_anchor = Pos2::new(top_ctr.x, top.iter().map(|pt| pt.y).fold(f32::MAX, f32::min) - 10.0);
+    let label_anchor = Pos2::new(
+        top_ctr.x,
+        top.iter().map(|pt| pt.y).fold(f32::MAX, f32::min) - (10.0 * ls).clamp(9.0, 18.0),
+    );
     let lbl = if view.show.ipv4 {
         if let Some(ip) = node.first_ip() {
             format!("{} · {ip}", node.name)
@@ -872,7 +876,11 @@ fn draw_3d_node(
     } else {
         node.name.clone()
     };
-    let lgalley = painter.layout_no_wrap(lbl, FontId::proportional((10.5 * proj.zoom).clamp(8.5, 12.0)), p.fg);
+    let lgalley = painter.layout_no_wrap(
+        lbl,
+        FontId::proportional((10.8 * proj.zoom * ls).clamp(9.0, 19.0)),
+        p.fg,
+    );
     let lrect = Rect::from_center_size(label_anchor, lgalley.size() + Vec2::new(10.0, 4.0));
     painter.rect(
         lrect,

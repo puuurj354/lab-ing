@@ -311,7 +311,7 @@ impl Default for LinkImpairModalState {
 pub struct QuickConfigModalState {
     pub open: bool,
     pub node_id: u32,
-    pub port_ips: Vec<(String, String, bool)>, // (port_name, ip_cidr, enabled)
+    pub port_ips: Vec<(String, String, String, bool)>, // (port_name, ip_cidr, vlan_id, enabled)
     pub loopback: String,
     pub default_gw: String,
     pub ospf_enabled: bool,
@@ -2393,6 +2393,8 @@ pub fn render_settings_page(
     ui: &mut egui::Ui,
     p: &ThemePalette,
     theme_mode: &mut ThemeMode,
+    ui_scale: &mut f32,
+    canvas_label_scale: &mut f32,
     grid_snap: &mut bool,
     show_flags: &mut CanvasShowFlags,
     qemu: &QemuRuntimeManager,
@@ -2487,6 +2489,73 @@ pub fn render_settings_page(
                     });
                 },
             );
+
+            cols[0].add_space(SP_M);
+
+            let mut reset_fonts = false;
+            page_section_card(
+                &mut cols[0],
+                p,
+                "Typography & Font Size",
+                Some("Enlarge UI / Inspector text and topology cable, port & IP labels for better clarity."),
+                |ui| {
+                    if action_button(ui, p, "Reset", BtnKind::Ghost, false).clicked() {
+                        reset_fonts = true;
+                    }
+                },
+                |ui| {
+                    ui.label(RichText::new("QUICK PRESETS").size(10.0).strong().color(p.fg_dim));
+                    ui.add_space(SP_XS);
+                    ui.horizontal_wrapped(|ui| {
+                        for (lbl, u_sc, c_sc) in [
+                            ("Compact (95%)", 0.95_f32, 0.95_f32),
+                            ("Standard (100%)", 1.00_f32, 1.15_f32),
+                            ("Comfortable (110%)", 1.10_f32, 1.30_f32),
+                            ("Large (120%)", 1.20_f32, 1.45_f32),
+                            ("XL (130%)", 1.30_f32, 1.60_f32),
+                        ] {
+                            let active = (*ui_scale - u_sc).abs() < 0.025 && (*canvas_label_scale - c_sc).abs() < 0.05;
+                            if subtle_button(ui, p, lbl, active).clicked() {
+                                *ui_scale = u_sc;
+                                *canvas_label_scale = c_sc;
+                            }
+                        }
+                    });
+                    ui.add_space(SP_M);
+
+                    egui::Grid::new("settings_font_grid")
+                        .num_columns(2)
+                        .spacing([14.0, 8.0])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("UI & Inspector Scale:").size(12.0).color(p.fg));
+                            ui.add(
+                                egui::Slider::new(ui_scale, 0.85..=1.40)
+                                    .step_by(0.05)
+                                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                            );
+                            ui.end_row();
+
+                            ui.label(RichText::new("Cable & Canvas Labels:").size(12.0).color(p.fg));
+                            ui.add(
+                                egui::Slider::new(canvas_label_scale, 0.80..=1.80)
+                                    .step_by(0.05)
+                                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                            );
+                            ui.end_row();
+                        });
+                    ui.add_space(SP_XS);
+                    ui.label(
+                        RichText::new("Tip: You can also use A- / A+ in the topbar, Ctrl +/- shortcuts, or Aa in the Canvas toolbar.")
+                            .size(11.0)
+                            .color(p.fg_dim),
+                    );
+                },
+            );
+            if reset_fonts {
+                *ui_scale = 1.0;
+                *canvas_label_scale = 1.15;
+                *toast = Some("Font & label sizes reset to defaults".to_string());
+            }
 
             cols[0].add_space(SP_M);
 
@@ -3906,17 +3975,28 @@ pub fn render_quick_config_modal(
         .resizable(true)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
-            ui.set_min_width(400.0);
+            ui.set_min_width(470.0);
             ui.label(RichText::new("INTERFACES").size(11.0).strong().color(p.fg_dim));
             ui.separator();
-            egui::Grid::new("qcfg_ifs").num_columns(3).spacing([10.0, 6.0]).show(ui, |ui| {
-                for (port, ip, en) in &mut modal.port_ips {
+            egui::Grid::new("qcfg_ifs").num_columns(4).spacing([10.0, 6.0]).show(ui, |ui| {
+                ui.label(RichText::new("PORT").size(10.0).strong().color(p.fg_dim));
+                ui.label(RichText::new("IP / CIDR").size(10.0).strong().color(p.fg_dim));
+                ui.label(RichText::new("VLAN").size(10.0).strong().color(p.fg_dim));
+                ui.label(RichText::new("LINK").size(10.0).strong().color(p.fg_dim));
+                ui.end_row();
+                for (port, ip, vlan, en) in &mut modal.port_ips {
                     ui.label(RichText::new(port.as_str()).monospace().strong());
                     ui.add(
                         egui::TextEdit::singleline(ip)
                             .font(egui::TextStyle::Monospace)
                             .hint_text("e.g. 10.10.0.1/30")
-                            .desired_width(190.0),
+                            .desired_width(175.0),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(vlan)
+                            .font(egui::TextStyle::Monospace)
+                            .hint_text("none")
+                            .desired_width(58.0),
                     );
                     ui.checkbox(en, "UP");
                     ui.end_row();
@@ -3966,10 +4046,23 @@ pub fn render_quick_config_modal(
             ui.horizontal(|ui| {
                 if primary_button(ui, p, "Save Changes").clicked() {
                     let mut bad = None;
-                    for (port, ip, _) in &modal.port_ips {
+                    let mut parsed_vlans: Vec<Option<u16>> = Vec::with_capacity(modal.port_ips.len());
+                    for (port, ip, vlan, _) in &modal.port_ips {
                         if !ip.trim().is_empty() && Ipv4Cidr::parse(ip).is_none() {
                             bad = Some(format!("Invalid IPv4/CIDR on {port}: '{ip}'"));
                             break;
+                        }
+                        let v_trim = vlan.trim();
+                        if v_trim.is_empty() {
+                            parsed_vlans.push(None);
+                        } else {
+                            match v_trim.parse::<u16>() {
+                                Ok(v) if (1..=4094).contains(&v) => parsed_vlans.push(Some(v)),
+                                _ => {
+                                    bad = Some(format!("Invalid VLAN ID on {port}: '{v_trim}' (use 1-4094)"));
+                                    break;
+                                }
+                            }
                         }
                     }
                     if bad.is_none() && !modal.default_gw.trim().is_empty() && parse_ipv4(&modal.default_gw).is_none() {
@@ -3981,9 +4074,10 @@ pub fn render_quick_config_modal(
                     if let Some(msg) = bad {
                         modal.error = Some(msg);
                     } else if let Some(n) = lab.node_mut(modal.node_id) {
-                        for (port, ip, en) in &modal.port_ips {
+                        for ((port, ip, _, en), vid) in modal.port_ips.iter().zip(parsed_vlans) {
                             if let Some(iface) = n.interface_mut(port) {
                                 iface.ip_cidr = if ip.trim().is_empty() { None } else { Some(ip.trim().to_string()) };
+                                iface.vlan_id = vid;
                                 iface.enabled = *en;
                             }
                         }

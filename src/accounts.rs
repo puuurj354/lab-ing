@@ -26,6 +26,18 @@ pub struct AccountsRegistry {
     pub last_signed_in: Option<String>,
 }
 
+fn default_ui_scale() -> f32 {
+    1.0
+}
+
+fn default_canvas_label_scale() -> f32 {
+    1.15
+}
+
+fn default_ticket_font_scale() -> f32 {
+    1.15
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountWorkspace {
     pub labs: Vec<Lab>,
@@ -35,6 +47,18 @@ pub struct AccountWorkspace {
     pub theme: ThemeMode,
     pub prefer_native_terminal: bool,
     pub preferred_mode: LabMode,
+    #[serde(default)]
+    pub completed_tickets: Vec<String>,
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: f32,
+    #[serde(default = "default_canvas_label_scale")]
+    pub canvas_label_scale: f32,
+    #[serde(default = "default_ticket_font_scale")]
+    pub ticket_font_scale: f32,
+    #[serde(default)]
+    pub last_sim_lab_id: Option<String>,
+    #[serde(default)]
+    pub last_qemu_lab_id: Option<String>,
 }
 
 impl Default for AccountWorkspace {
@@ -47,6 +71,12 @@ impl Default for AccountWorkspace {
             theme: ThemeMode::Day,
             prefer_native_terminal: true,
             preferred_mode: LabMode::Simulation,
+            completed_tickets: Vec::new(),
+            ui_scale: default_ui_scale(),
+            canvas_label_scale: default_canvas_label_scale(),
+            ticket_font_scale: default_ticket_font_scale(),
+            last_sim_lab_id: None,
+            last_qemu_lab_id: None,
         }
     }
 }

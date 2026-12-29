@@ -211,29 +211,28 @@ pub fn badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
     } else {
         mix_color(fg, Color32::BLACK, 0.12)
     };
-    egui::Frame::new()
+    let pill = egui::Button::new(egui::RichText::new(text).size(11.0).strong().color(readable))
         .fill(bg)
         .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 90)))
         .corner_radius(CornerRadius::same(99))
-        .inner_margin(Margin::symmetric(9, 3))
-        .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).size(11.0).strong().color(readable));
-        });
+        .wrap_mode(egui::TextWrapMode::Extend)
+        .sense(egui::Sense::hover());
+    ui.add(pill);
 }
 
 /// High-contrast semantic pill badge that automatically adapts foreground luminance for Day & Night themes.
+/// Uses an atomic non-wrapping widget so `horizontal_wrapped` wraps the entire badge cleanly.
 pub fn soft_badge(ui: &mut egui::Ui, p: &ThemePalette, text: &str, color: Color32) {
     let fg = p.readable_accent(color);
     let bg = p.tint(color, if p.is_dark() { 38 } else { 26 });
     let border = p.tint(color, if p.is_dark() { 110 } else { 85 });
-    egui::Frame::new()
+    let pill = egui::Button::new(egui::RichText::new(text).size(11.0).strong().color(fg))
         .fill(bg)
         .stroke(Stroke::new(1.0_f32, border))
         .corner_radius(CornerRadius::same(99))
-        .inner_margin(Margin::symmetric(9, 3))
-        .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).size(11.0).strong().color(fg));
-        });
+        .wrap_mode(egui::TextWrapMode::Extend)
+        .sense(egui::Sense::hover());
+    ui.add(pill);
 }
 
 pub fn primary_button(ui: &mut egui::Ui, p: &ThemePalette, label: &str) -> egui::Response {

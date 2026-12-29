@@ -257,7 +257,10 @@ pub fn status_dot_pill(ui: &mut egui::Ui, p: &ThemePalette, label: &str, color: 
                 let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
                 ui.painter()
                     .circle_filled(dot_rect.center(), 3.2, if lit { color } else { p.fg_dim });
-                ui.label(RichText::new(label).size(11.0).strong().color(fg));
+                ui.add(
+                    egui::Label::new(RichText::new(label).size(11.0).strong().color(fg))
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                );
             });
         });
 }

@@ -3,6 +3,8 @@ use crate::canvas::{
     render_topology_canvas, render_topology_toolbar, zone_accent_color, CanvasAction,
     CanvasViewState,
 };
+use crate::catalog_data::try_build_catalog_lab;
+use crate::catalog_page::{render_catalog_page, CatalogPageAction, CatalogPageState};
 use crate::docker_engine::{default_docker_profile_for, DockerLogSlot, DockerRuntimeManager};
 use crate::inspector::{render_inspector_panel, InspectorCtx};
 use crate::model::*;
@@ -19,8 +21,12 @@ use crate::qemu_engine::{
     build_office_vm_provision_script, infer_kind_from_filename, AsyncFilePicker, FilePickResult,
     FilePickerContext, QemuRuntimeManager,
 };
-use crate::sim::{compute_routing_summary, generate_capture_frames, simulate_ping, simulate_traceroute};
+use crate::sim::{
+    compute_routing_summary, evaluate_lab_checks, generate_capture_frames, simulate_ping,
+    simulate_traceroute,
+};
 use crate::theme::{apply_theme, badge, primary_button, subtle_button, ThemeMode, ThemePalette};
+use crate::ticket_window::{render_ticket_window, TicketWindowState, TicketWindowTab};
 use crate::traffic_gen::{render_traffic_gen_window, TrafficGenState, TrafficTab};
 use crate::ui_kit::{notice_banner, segmented_tabs, status_dot_pill};
 use crate::view_3d::{render_topology_3d_canvas, CanvasViewMode};
@@ -33,6 +39,7 @@ pub enum Page {
     Topology,
     BulkActions,
     Labs,
+    Catalog,
     Images,
     Snapshots,
     Profile,
@@ -45,6 +52,7 @@ impl Page {
             Self::Topology => "Topology",
             Self::BulkActions => "Bulk Actions",
             Self::Labs => "My Labs",
+            Self::Catalog => "Catalog & Tickets",
             Self::Images => "Device Images",
             Self::Snapshots => "Snapshots",
             Self::Profile => "Profile",
@@ -116,6 +124,7 @@ impl Default for ZoneModalState {
 
 pub struct LabingApp {
     pub theme: ThemeMode,
+    pub ui_scale: f32,
     pub page: Page,
     pub sidebar_collapsed: bool,
     pub inspector_open: bool,
@@ -131,8 +140,13 @@ pub struct LabingApp {
     pub saved_labs: Vec<Lab>,
     pub active_lab_idx: Option<usize>,
     pub preferred_mode: LabMode,
+    pub last_sim_lab_id: Option<String>,
+    pub last_qemu_lab_id: Option<String>,
     pub snapshots: Vec<LabSnapshot>,
     pub next_snap_id: u32,
+    pub completed_tickets: Vec<String>,
+    pub ticket_checks: Vec<CheckResult>,
+    pub ticket_window: TicketWindowState,
     pub workspace_dirty: bool,
     pub last_saved_label: String,
 
@@ -150,6 +164,7 @@ pub struct LabingApp {
     pub canvas_view: CanvasViewState,
     pub bulk_state: BulkPageState,
     pub labs_state: LabsPageState,
+    pub catalog_state: CatalogPageState,
 
     // Floating windows & modals
     pub consoles: Vec<ConsoleWindowState>,
@@ -200,6 +215,7 @@ impl LabingApp {
 
         let mut app = Self {
             theme: ThemeMode::Day,
+            ui_scale: 1.0,
             page: Page::Topology,
             sidebar_collapsed: false,
             inspector_open: true,
@@ -215,8 +231,13 @@ impl LabingApp {
             } else {
                 LabMode::Simulation
             },
+            last_sim_lab_id: None,
+            last_qemu_lab_id: None,
             snapshots: Vec::new(),
             next_snap_id: 1,
+            completed_tickets: Vec::new(),
+            ticket_checks: Vec::new(),
+            ticket_window: TicketWindowState::default(),
             workspace_dirty: false,
             last_saved_label: "Synced".to_string(),
             qemu,
@@ -232,6 +253,7 @@ impl LabingApp {
             canvas_view: CanvasViewState::default(),
             bulk_state: BulkPageState::default(),
             labs_state: LabsPageState::default(),
+            catalog_state: CatalogPageState::default(),
             consoles: Vec::new(),
             office_panels: HashMap::new(),
             sim_desktop: None,
@@ -302,19 +324,30 @@ impl LabingApp {
             .or(if self.saved_labs.is_empty() { None } else { Some(0) });
         self.snapshots = ws.snapshots;
         self.next_snap_id = ws.next_snap_id.max(1);
+        self.completed_tickets = ws.completed_tickets;
+        self.ticket_checks.clear();
         self.theme = ws.theme;
+        self.ui_scale = ws.ui_scale.clamp(0.85, 1.40);
+        self.canvas_view.label_scale = ws.canvas_label_scale.clamp(0.80, 1.80);
+        self.ticket_window.font_scale = ws.ticket_font_scale;
+        self.ticket_window.clamp_font();
+        self.last_sim_lab_id = ws.last_sim_lab_id;
+        self.last_qemu_lab_id = ws.last_qemu_lab_id;
         self.preferred_mode = ws.preferred_mode;
         if let Some(lab) = self.active_lab() {
             self.preferred_mode = lab.mode;
         }
+        self.record_active_lab_for_mode();
         self.signed_in_user = Some(rec);
         self.auth_theme_applied = false;
         self.page = Page::Topology;
         self.reset_lab_runtime_state(true);
+        self.refresh_active_ticket_checks();
         self.profile_state.feedback = None;
         self.workspace_dirty = false;
         self.last_saved_label = "Synced".to_string();
         apply_theme(ctx, self.theme);
+        ctx.set_zoom_factor(self.ui_scale);
     }
 
     /// Stops active runtime engines and clears all lab-scoped floating windows/selections cleanly.
@@ -363,6 +396,9 @@ impl LabingApp {
         self.canvas_view.highlighted_links.clear();
         self.canvas_view.highlight_label = None;
         self.canvas_view.needs_fit = true;
+        self.ticket_checks.clear();
+        self.ticket_window.open = false;
+        self.ticket_window.maximized = false;
     }
 
     fn persist_active_workspace(&mut self) {
@@ -381,6 +417,12 @@ impl LabingApp {
             theme: self.theme,
             prefer_native_terminal: true,
             preferred_mode: self.preferred_mode,
+            completed_tickets: self.completed_tickets.clone(),
+            ui_scale: self.ui_scale.clamp(0.85, 1.40),
+            canvas_label_scale: self.canvas_view.label_scale.clamp(0.80, 1.80),
+            ticket_font_scale: self.ticket_window.font_scale,
+            last_sim_lab_id: self.last_sim_lab_id.clone(),
+            last_qemu_lab_id: self.last_qemu_lab_id.clone(),
         };
         self.workspace_dirty = false;
         match self.account_store.save_workspace(&username, &ws) {
@@ -411,7 +453,11 @@ impl LabingApp {
         self.signed_in_user = None;
         self.saved_labs.clear();
         self.active_lab_idx = None;
+        self.last_sim_lab_id = None;
+        self.last_qemu_lab_id = None;
         self.snapshots.clear();
+        self.completed_tickets.clear();
+        self.ticket_checks.clear();
     }
 
     fn active_lab(&self) -> Option<&Lab> {
@@ -460,21 +506,56 @@ impl LabingApp {
         }
     }
 
+    /// Remembers the currently open lab as the last active lab for its mode (Simulation vs Real VM).
+    fn record_active_lab_for_mode(&mut self) {
+        if let Some(lab) = self.active_lab() {
+            let id = lab.id.clone();
+            match lab.mode {
+                LabMode::Simulation => self.last_sim_lab_id = Some(id),
+                LabMode::RealQemu => self.last_qemu_lab_id = Some(id),
+            }
+        }
+    }
+
+    /// Evaluates automated checks immediately whenever the active lab carries a Ticket.
+    fn refresh_active_ticket_checks(&mut self) {
+        if let Some(lab) = self.active_lab() {
+            if lab.ticket.is_some() {
+                self.ticket_checks = evaluate_lab_checks(lab);
+            } else {
+                self.ticket_checks.clear();
+            }
+        } else {
+            self.ticket_checks.clear();
+        }
+    }
+
     fn switch_canvas_mode(&mut self, target_mode: LabMode, now: f64) {
+        // Save the lab currently open in the previous mode before switching away
+        self.record_active_lab_for_mode();
         self.reset_lab_runtime_state(true);
         self.preferred_mode = target_mode;
-        if let Some(pos) = self.saved_labs.iter().position(|l| l.mode == target_mode) {
-            self.active_lab_idx = Some(pos);
-        } else {
-            self.active_lab_idx = None;
-        }
+
+        let preferred_id = match target_mode {
+            LabMode::Simulation => self.last_sim_lab_id.as_deref(),
+            LabMode::RealQemu => self.last_qemu_lab_id.as_deref(),
+        };
+        self.active_lab_idx = resolve_mode_switch_target(&self.saved_labs, target_mode, preferred_id);
+        self.record_active_lab_for_mode();
+        self.refresh_active_ticket_checks();
         self.workspace_dirty = true;
+
         let mode_name = if target_mode == LabMode::RealQemu {
-            "Real VM Canvas (QEMU)"
+            "Real VM Canvas"
         } else {
             "Simulation Canvas"
         };
-        self.set_toast(format!("Switched to {mode_name}"), now);
+        if let Some(lab) = self.active_lab() {
+            let nm = lab.name.clone();
+            self.set_toast(format!("Switched to {mode_name} — resumed '{nm}'"), now);
+        } else {
+            self.set_toast(format!("Switched to {mode_name}"), now);
+        }
     }
 
     fn handle_canvas_actions(&mut self, actions: Vec<CanvasAction>, now: f64) {
@@ -730,7 +811,14 @@ impl LabingApp {
                             port_ips: n
                                 .interfaces
                                 .iter()
-                                .map(|i| (i.name.clone(), i.ip_cidr.clone().unwrap_or_default(), i.enabled))
+                                .map(|i| {
+                                    (
+                                        i.name.clone(),
+                                        i.ip_cidr.clone().unwrap_or_default(),
+                                        i.vlan_id.map(|v| v.to_string()).unwrap_or_default(),
+                                        i.enabled,
+                                    )
+                                })
                                 .collect(),
                             loopback: n.loopback_ip.clone().unwrap_or_default(),
                             default_gw: n.default_gateway.clone().unwrap_or_default(),
@@ -1232,6 +1320,131 @@ impl LabingApp {
                     self.canvas_view.selected_link = Some(lid);
                     self.canvas_view.selected_node = None;
                     self.inspector_open = true;
+                }
+                CanvasAction::OpenTicketWindow => {
+                    self.ticket_window.open = true;
+                }
+                CanvasAction::ToggleTicketWindow => {
+                    self.ticket_window.open = !self.ticket_window.open;
+                    if !self.ticket_window.open {
+                        self.ticket_window.maximized = false;
+                    }
+                }
+                CanvasAction::VerifyActiveTicket => {
+                    if let Some(lab) = self.active_lab() {
+                        let results = evaluate_lab_checks(lab);
+                        let passed = results.iter().filter(|r| r.passed).count();
+                        let total = results.len();
+                        self.ticket_checks = results;
+                        self.ticket_window.tab = TicketWindowTab::Verify;
+                        if total == 0 {
+                            self.set_toast("No automated checks configured on this lab.".to_string(), now);
+                        } else if passed == total {
+                            self.set_toast(
+                                format!("All {passed}/{total} checks PASSED! Select the root cause to close the ticket."),
+                                now,
+                            );
+                        } else {
+                            self.set_toast(
+                                format!("Verification: {passed}/{total} passed — check failing items in Ticket Window."),
+                                now,
+                            );
+                        }
+                    }
+                }
+                CanvasAction::RevealTicketHint => {
+                    let mut revealed_msg: Option<String> = None;
+                    if let Some(lab) = self.active_lab_mut() {
+                        let total_hints = lab.course.as_ref().map(|c| c.hints.len()).unwrap_or(0);
+                        if let Some(tkt) = &mut lab.ticket {
+                            if tkt.revealed_hints < total_hints {
+                                tkt.revealed_hints += 1;
+                                revealed_msg = Some(format!(
+                                    "Revealed Hint {}/{total_hints} for {}",
+                                    tkt.revealed_hints, tkt.ticket_id
+                                ));
+                                self.workspace_dirty = true;
+                            }
+                        }
+                    }
+                    if let Some(msg) = revealed_msg {
+                        self.set_toast(msg, now);
+                    }
+                }
+                CanvasAction::SelectTicketRootCause(choice_idx) => {
+                    if let Some(lab) = self.active_lab_mut() {
+                        if let Some(tkt) = &mut lab.ticket {
+                            if choice_idx < tkt.root_cause_options.len() {
+                                tkt.selected_root_cause_idx = Some(choice_idx);
+                                self.workspace_dirty = true;
+                            }
+                        }
+                    }
+                }
+                CanvasAction::CloseActiveTicket => {
+                    // Defensively re-verify all automated checks before permitting closure
+                    let checks = self
+                        .active_lab()
+                        .map(evaluate_lab_checks)
+                        .unwrap_or_default();
+                    let all_passed = !checks.is_empty() && checks.iter().all(|r| r.passed);
+                    self.ticket_checks = checks;
+
+                    if !all_passed {
+                        self.set_toast(
+                            "Some verification checks are still failing — fix them before closing the ticket."
+                                .to_string(),
+                            now,
+                        );
+                    } else if let Some(lab) = self.active_lab_mut() {
+                        if let Some(tkt) = &mut lab.ticket {
+                            if tkt.selected_root_cause_idx == Some(tkt.correct_root_cause_idx) {
+                                tkt.resolved = true;
+                                let cid = tkt.catalog_id.clone();
+                                let tid = tkt.ticket_id.clone();
+                                if !self.completed_tickets.iter().any(|c| c == &cid) {
+                                    self.completed_tickets.push(cid);
+                                }
+                                self.workspace_dirty = true;
+                                self.set_toast(
+                                    format!("Ticket {tid} CLOSED & RESOLVED! Great troubleshooting!"),
+                                    now,
+                                );
+                            } else {
+                                self.set_toast(
+                                    "Root cause kurang tepat — tinjau kembali hasil verifikasi sebelum menutup tiket."
+                                        .to_string(),
+                                    now,
+                                );
+                            }
+                        }
+                    }
+                }
+                CanvasAction::ResetActiveTicket => {
+                    let reset_meta = self.active_lab().and_then(|l| {
+                        l.ticket
+                            .as_ref()
+                            .map(|t| (l.id.clone(), t.catalog_id.clone(), t.ticket_id.clone()))
+                            .or_else(|| {
+                                l.course
+                                    .as_ref()
+                                    .map(|c| (l.id.clone(), c.catalog_id.clone(), c.code.clone()))
+                            })
+                    });
+                    if let Some((orig_id, catalog_id, code)) = reset_meta {
+                        if let Some(mut fresh) = try_build_catalog_lab(&catalog_id, false) {
+                            fresh.id = orig_id;
+                            if let Some(idx) = self.active_lab_idx {
+                                self.saved_labs[idx] = fresh;
+                            }
+                            self.reset_lab_runtime_state(true);
+                            if let Some(lab) = self.active_lab() {
+                                self.ticket_checks = evaluate_lab_checks(lab);
+                            }
+                            self.workspace_dirty = true;
+                            self.set_toast(format!("Reset {code} back to initial state"), now);
+                        }
+                    }
                 }
                 CanvasAction::RunPing(src, dst) => {
                     if let Some(lab) = self.active_lab() {
@@ -1759,13 +1972,14 @@ impl LabingApp {
                 ui.separator();
                 ui.add_space(8.0);
 
-                // Section: LAB (Catalog removed as requested)
+                // Section: LAB
                 if !self.sidebar_collapsed {
                     ui.label(RichText::new("LAB").size(10.0).strong().color(p.fg_dim));
                     ui.add_space(4.0);
                 }
                 for (pg, label) in [
                     (Page::Topology, "Topology"),
+                    (Page::Catalog, "Catalog & Tickets"),
                     (Page::BulkActions, "Bulk Actions"),
                     (Page::Labs, "My Labs"),
                 ] {
@@ -1976,6 +2190,62 @@ impl LabingApp {
                             self.workspace_dirty = true;
                             apply_theme(ctx, self.theme);
                         }
+
+                        // Quick UI / Inspector Font Scale controls (A- / 100% / A+)
+                        egui::Frame::new()
+                            .fill(p.bg_elev_2)
+                            .stroke(Stroke::new(1.0_f32, p.border_strong))
+                            .corner_radius(CornerRadius::same(7))
+                            .inner_margin(Margin::symmetric(3, 2))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    if ui
+                                        .add(
+                                            egui::Button::new(RichText::new("A+").size(11.0).strong().color(p.fg))
+                                                .fill(Color32::TRANSPARENT)
+                                                .stroke(Stroke::NONE)
+                                                .min_size(Vec2::new(22.0, 22.0)),
+                                        )
+                                        .on_hover_text("Enlarge UI & Inspector font size (Ctrl +)")
+                                        .clicked()
+                                    {
+                                        self.ui_scale = ((self.ui_scale + 0.05).min(1.40) * 20.0).round() / 20.0;
+                                        self.workspace_dirty = true;
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(format!("{:.0}%", self.ui_scale * 100.0))
+                                                    .monospace()
+                                                    .size(10.5)
+                                                    .color(p.fg_muted),
+                                            )
+                                            .fill(Color32::TRANSPARENT)
+                                            .stroke(Stroke::NONE)
+                                            .min_size(Vec2::new(34.0, 22.0)),
+                                        )
+                                        .on_hover_text("Reset UI & Inspector zoom to 100% (Ctrl 0)")
+                                        .clicked()
+                                    {
+                                        self.ui_scale = 1.0;
+                                        self.workspace_dirty = true;
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(RichText::new("A-").size(11.0).strong().color(p.fg))
+                                                .fill(Color32::TRANSPARENT)
+                                                .stroke(Stroke::NONE)
+                                                .min_size(Vec2::new(22.0, 22.0)),
+                                        )
+                                        .on_hover_text("Shrink UI & Inspector font size (Ctrl -)")
+                                        .clicked()
+                                    {
+                                        self.ui_scale = ((self.ui_scale - 0.05).max(0.85) * 20.0).round() / 20.0;
+                                        self.workspace_dirty = true;
+                                    }
+                                });
+                            });
 
                         if let Some(lab) = self.active_lab() {
                             badge(ui, &format!("RAM {} MB", lab.total_ram_mb()), p.info, p.tint(p.info, 24));
@@ -2912,6 +3182,8 @@ impl LabingApp {
                     self.saved_labs.push(new_lab);
                     self.active_lab_idx = Some(self.saved_labs.len() - 1);
                     self.preferred_mode = self.new_lab_modal.mode;
+                    self.record_active_lab_for_mode();
+                    self.refresh_active_ticket_checks();
                     self.page = Page::Topology;
                     self.canvas_view.needs_fit = true;
                     self.new_lab_modal.open = false;
@@ -2971,6 +3243,8 @@ impl LabingApp {
                                         self.saved_labs.push(imported);
                                         self.active_lab_idx = Some(self.saved_labs.len() - 1);
                                         self.preferred_mode = m;
+                                        self.record_active_lab_for_mode();
+                                        self.refresh_active_ticket_checks();
                                         self.page = Page::Topology;
                                         self.canvas_view.needs_fit = true;
                                         self.yaml_modal.open = false;
@@ -3204,6 +3478,32 @@ impl eframe::App for LabingApp {
             self.render_auth_screen(ctx);
             self.handle_screenshot_lifecycle(ctx);
             return;
+        }
+
+        // Global UI & Inspector font zoom shortcuts (Ctrl +/- / Ctrl 0) and smooth zoom_factor sync
+        if !ctx.wants_keyboard_input() {
+            let (z_in, z_out, z_reset) = ctx.input(|i| {
+                let ctrl = i.modifiers.ctrl || i.modifiers.command;
+                (
+                    ctrl && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)),
+                    ctrl && i.key_pressed(egui::Key::Minus),
+                    ctrl && i.key_pressed(egui::Key::Num0),
+                )
+            });
+            if z_in {
+                self.ui_scale = ((self.ui_scale + 0.05).min(1.40) * 20.0).round() / 20.0;
+                self.workspace_dirty = true;
+            } else if z_out {
+                self.ui_scale = ((self.ui_scale - 0.05).max(0.85) * 20.0).round() / 20.0;
+                self.workspace_dirty = true;
+            } else if z_reset {
+                self.ui_scale = 1.0;
+                self.workspace_dirty = true;
+            }
+        }
+        let target_zoom = self.ui_scale.clamp(0.85, 1.40);
+        if (ctx.zoom_factor() - target_zoom).abs() > 1e-3 {
+            ctx.set_zoom_factor(target_zoom);
         }
 
         // Poll native OS file picker dialog
@@ -3456,6 +3756,7 @@ impl eframe::App for LabingApp {
                     docker: &self.docker,
                     active_captures: &active_captures,
                     chaos_badges: &chaos_badges,
+                    ticket_checks: &self.ticket_checks,
                     selected_node: self.canvas_view.selected_node,
                     selected_link: self.canvas_view.selected_link,
                 };
@@ -3489,6 +3790,7 @@ impl eframe::App for LabingApp {
                             &active_captures,
                             wireshark_available,
                             &mut self.inspector_open,
+                            self.ticket_window.open,
                             &mut canvas_actions,
                         );
                         if self.canvas_view.view_mode == CanvasViewMode::Mode3D {
@@ -3581,6 +3883,57 @@ impl eframe::App for LabingApp {
                         if let Some(lab) = self.active_lab() {
                             self.preferred_mode = lab.mode;
                         }
+                        self.record_active_lab_for_mode();
+                        self.refresh_active_ticket_checks();
+                    }
+                }
+                Page::Catalog => {
+                    if let Some(CatalogPageAction::LaunchItem {
+                        catalog_id,
+                        prefers_3d,
+                        is_ticket,
+                    }) = render_catalog_page(
+                        ui,
+                        &p,
+                        &mut self.catalog_state,
+                        &self.completed_tickets,
+                    ) {
+                        if let Some(mut lab) = try_build_catalog_lab(&catalog_id, false) {
+                            lab.id = unique_lab_id(&self.saved_labs, &catalog_id);
+                            let lab_title = lab.name.clone();
+                            let initial_checks = if is_ticket {
+                                evaluate_lab_checks(&lab)
+                            } else {
+                                Vec::new()
+                            };
+                            self.record_active_lab_for_mode();
+                            self.reset_lab_runtime_state(true);
+                            self.saved_labs.push(lab);
+                            self.active_lab_idx = Some(self.saved_labs.len() - 1);
+                            self.preferred_mode = LabMode::Simulation;
+                            self.record_active_lab_for_mode();
+                            self.ticket_checks = initial_checks;
+                            self.ticket_window.open = true;
+                            self.ticket_window.maximized = false;
+                            self.ticket_window.tab = TicketWindowTab::Brief;
+                            self.canvas_view.view_mode = if prefers_3d {
+                                CanvasViewMode::Mode3D
+                            } else {
+                                CanvasViewMode::Mode2D
+                            };
+                            self.canvas_view.active_floor = None;
+                            self.canvas_view.needs_fit = true;
+                            self.inspector_open = true;
+                            self.page = Page::Topology;
+                            self.workspace_dirty = true;
+                            page_toast = Some(if is_ticket {
+                                format!("Accepted ticket: {lab_title}")
+                            } else {
+                                format!("Launched blueprint: {lab_title}")
+                            });
+                        } else {
+                            page_toast = Some(format!("Catalog template '{catalog_id}' not found."));
+                        }
                     }
                 }
                 Page::Images => {
@@ -3636,10 +3989,14 @@ impl eframe::App for LabingApp {
                 }
                 Page::Settings => {
                     let prev_theme = self.theme;
+                    let prev_ui_scale = self.ui_scale;
+                    let prev_lbl_scale = self.canvas_view.label_scale;
                     render_settings_page(
                         ui,
                         &p,
                         &mut self.theme,
+                        &mut self.ui_scale,
+                        &mut self.canvas_view.label_scale,
                         &mut self.canvas_view.grid_snap,
                         &mut self.canvas_view.show,
                         &self.qemu,
@@ -3648,6 +4005,11 @@ impl eframe::App for LabingApp {
                     );
                     if self.theme != prev_theme {
                         apply_theme(ctx, self.theme);
+                        self.workspace_dirty = true;
+                    }
+                    if (self.ui_scale - prev_ui_scale).abs() > 1e-4
+                        || (self.canvas_view.label_scale - prev_lbl_scale).abs() > 1e-4
+                    {
                         self.workspace_dirty = true;
                     }
                 }
@@ -3747,6 +4109,20 @@ impl eframe::App for LabingApp {
                 now,
                 &mut page_toast,
             );
+            let mut ticket_actions = Vec::new();
+            if render_ticket_window(
+                ctx,
+                &p,
+                &self.saved_labs[idx],
+                &self.ticket_checks,
+                &mut self.ticket_window,
+                &mut ticket_actions,
+            ) {
+                self.workspace_dirty = true;
+            }
+            if !ticket_actions.is_empty() {
+                self.handle_canvas_actions(ticket_actions, now);
+            }
             render_add_node_modal(
                 ctx,
                 &p,
@@ -3942,6 +4318,15 @@ fn draw_nav_icon(painter: &egui::Painter, page: Page, c: Pos2, col: Color32) {
                 painter.line_segment([c + Vec2::new(-5.5, dy), c + Vec2::new(5.5, dy)], s);
             }
         }
+        Page::Catalog => {
+            // Ticket / Blueprint clipboard icon
+            let r = Rect::from_center_size(c + Vec2::new(0.0, 0.8), Vec2::new(10.0, 11.5));
+            painter.rect_stroke(r, CornerRadius::same(2), s, egui::StrokeKind::Middle);
+            let clip = Rect::from_center_size(c + Vec2::new(0.0, -5.0), Vec2::new(5.0, 2.2));
+            painter.rect_filled(clip, CornerRadius::same(1), col);
+            painter.line_segment([c + Vec2::new(-2.8, -0.8), c + Vec2::new(2.8, -0.8)], s);
+            painter.line_segment([c + Vec2::new(-2.8, 2.4), c + Vec2::new(1.8, 2.4)], s);
+        }
         Page::Images => {
             let r = Rect::from_center_size(c, Vec2::new(11.0, 10.0));
             painter.rect_stroke(r, CornerRadius::same(2), s, egui::StrokeKind::Middle);
@@ -3966,5 +4351,61 @@ fn draw_nav_icon(painter: &egui::Painter, page: Page, c: Pos2, col: Color32) {
             painter.circle_stroke(c, 5.0, s);
             painter.circle_filled(c, 2.0, col);
         }
+    }
+}
+
+
+/// Resolves which lab index should become active when switching between Simulation and Real VM mode.
+/// Prefers the last active lab remembered for `target_mode`; if absent or deleted, falls back to the
+/// most recently created lab matching `target_mode` (never jumping back to the oldest index 0 lab).
+fn resolve_mode_switch_target(
+    labs: &[Lab],
+    target_mode: LabMode,
+    preferred_id: Option<&str>,
+) -> Option<usize> {
+    if let Some(pid) = preferred_id {
+        if let Some(pos) = labs.iter().position(|l| l.id == pid && l.mode == target_mode) {
+            return Some(pos);
+        }
+    }
+    labs.iter().rposition(|l| l.mode == target_mode)
+}
+
+#[cfg(test)]
+mod mode_switch_tests {
+    use super::*;
+
+    #[test]
+    fn mode_switch_remembers_last_active_lab_per_mode_and_falls_back_to_newest() {
+        let mut sim1 = Lab::empty("inc-101".into(), "INC-101".into(), "".into());
+        sim1.mode = LabMode::Simulation;
+        let mut vm1 = Lab::empty("vm-lab-1".into(), "VM Lab 1".into(), "".into());
+        vm1.mode = LabMode::RealQemu;
+        let mut sim2 = Lab::empty("inc-201".into(), "INC-201".into(), "".into());
+        sim2.mode = LabMode::Simulation;
+        let mut vm2 = Lab::empty("vm-lab-2".into(), "VM Lab 2".into(), "".into());
+        vm2.mode = LabMode::RealQemu;
+
+        let labs = vec![sim1, vm1, sim2, vm2];
+
+        // Switching back to Simulation with remembered `inc-201` returns index 2 (NOT index 0!)
+        assert_eq!(
+            resolve_mode_switch_target(&labs, LabMode::Simulation, Some("inc-201")),
+            Some(2)
+        );
+        // Switching to Real VM with remembered `vm-lab-1` returns index 1
+        assert_eq!(
+            resolve_mode_switch_target(&labs, LabMode::RealQemu, Some("vm-lab-1")),
+            Some(1)
+        );
+        // If remembered lab was deleted or unset, falls back to the NEWEST lab of that mode
+        assert_eq!(
+            resolve_mode_switch_target(&labs, LabMode::Simulation, Some("deleted-id")),
+            Some(2)
+        );
+        assert_eq!(
+            resolve_mode_switch_target(&labs, LabMode::RealQemu, None),
+            Some(3)
+        );
     }
 }

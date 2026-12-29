@@ -1861,14 +1861,14 @@ pub fn bulk_deploy_default_route(lab: &mut Lab, enable: bool) -> Vec<String> {
     log
 }
 
-/// Evaluates all automated checks for a Catalog / Diagnosis lab.
-#[allow(dead_code)]
+/// Evaluates all automated checks for a Catalog / Ticket / Diagnosis lab.
 pub fn evaluate_lab_checks(lab: &Lab) -> Vec<CheckResult> {
     let Some(course) = &lab.course else {
         return Vec::new();
     };
     let summary = compute_routing_summary(lab);
     let mut results = Vec::with_capacity(course.checks.len());
+    let mut cached_pon: Option<Vec<crate::pro_tools::PonOpticalPath>> = None;
 
     for check in &course.checks {
         let (passed, detail) = match &check.kind {
@@ -1896,9 +1896,9 @@ pub fn evaluate_lab_checks(lab: &Lab) -> Vec<CheckResult> {
                 (
                     found,
                     if found {
-                        format!("Link {a} — {b} is UP")
+                        format!("Link {a} - {b} is UP")
                     } else {
-                        format!("Link {a} — {b} is missing or down")
+                        format!("Link {a} - {b} is missing or down")
                     },
                 )
             }
@@ -1915,6 +1915,84 @@ pub fn evaluate_lab_checks(lab: &Lab) -> Vec<CheckResult> {
                     )
                 }
                 None => (false, format!("Source node {from} not found")),
+            },
+            CheckKind::PingBlocked { from, to } => match lab.node_by_name(from) {
+                Some(src) => {
+                    let res = simulate_ping(lab, src.id, to, 2);
+                    (
+                        !res.success,
+                        if !res.success {
+                            format!("{from} is properly isolated from {to}")
+                        } else {
+                            format!("SECURITY LEAK: {from} can still reach {to}!")
+                        },
+                    )
+                }
+                None => (false, format!("Source node {from} not found")),
+            },
+            CheckKind::MinThroughputMbps { from, to, min_mbps } => {
+                match (lab.node_by_name(from), lab.node_by_name(to)) {
+                    (Some(src), Some(dst)) => {
+                        let telem = crate::traffic_gen::analyze_lab_path(lab, src.id, dst.id);
+                        let cfg = crate::traffic_gen::TrafficGenState::default();
+                        let sample = crate::traffic_gen::compute_interval_metrics(&cfg, &telem, 3, false);
+                        if !sample.reachable {
+                            let reason = telem
+                                .reason
+                                .unwrap_or_else(|| "Path unreachable or out of RF range".to_string());
+                            (false, format!("{from} -> {to} unreachable ({reason})"))
+                        } else {
+                            let ok = sample.tx_mbps >= *min_mbps;
+                            let mbytes = sample.tx_mbps / 8.0;
+                            let target_mbytes = *min_mbps / 8.0;
+                            (
+                                ok,
+                                if ok {
+                                    format!(
+                                        "{:.1} Mbps ({:.1} MB/s) >= {:.1} Mbps ({:.1} MB/s)",
+                                        sample.tx_mbps, mbytes, min_mbps, target_mbytes
+                                    )
+                                } else {
+                                    format!(
+                                        "Too slow: {:.1} Mbps ({:.2} MB/s), need >= {:.1} Mbps ({})",
+                                        sample.tx_mbps, mbytes, min_mbps, telem.bottleneck_label
+                                    )
+                                },
+                            )
+                        }
+                    }
+                    (None, _) => (false, format!("Source node {from} not found")),
+                    (_, None) => (false, format!("Target node {to} not found")),
+                }
+            }
+            CheckKind::PonOnuOnline { onu } => {
+                let paths = cached_pon
+                    .get_or_insert_with(|| crate::pro_tools::compute_pon_paths_for_lab(lab, 1490));
+                match paths.iter().find(|p| p.onu_name.eq_ignore_ascii_case(onu)) {
+                    Some(path) => {
+                        let ok = path.state_label.starts_with("Online");
+                        let rx_txt = path
+                            .onu_rx_dbm
+                            .map(|v| format!("{v:.1} dBm"))
+                            .unwrap_or_else(|| "LOS".to_string());
+                        (
+                            ok,
+                            format!("{onu}: {} (Rx {rx_txt}, loss {:.1} dB)", path.state_label, path.downstream_loss_db),
+                        )
+                    }
+                    None => (false, format!("{onu} has no optical path to any OLT")),
+                }
+            }
+            CheckKind::NatEnabled(node) => match lab.node_by_name(node) {
+                Some(n) => (
+                    n.nat_masquerade,
+                    if n.nat_masquerade {
+                        format!("{node} NAT masquerade is enabled")
+                    } else {
+                        format!("{node} NAT masquerade is disabled")
+                    },
+                ),
+                None => (false, format!("Node {node} not found")),
             },
             CheckKind::OspfNeighbors { node, min_neighbors } => match lab.node_by_name(node) {
                 Some(n) => {

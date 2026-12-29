@@ -29,6 +29,7 @@ pub struct InspectorCtx<'a> {
     pub docker: &'a DockerRuntimeManager,
     pub active_captures: &'a HashSet<CaptureTarget>,
     pub chaos_badges: &'a HashMap<u32, String>,
+    pub ticket_checks: &'a [CheckResult],
     pub selected_node: Option<u32>,
     pub selected_link: Option<u32>,
 }
@@ -156,8 +157,10 @@ pub fn render_inspector_panel(
                     // Reserve right padding so the scrollbar never overlaps buttons
                     ui.set_max_width(ui.available_width() - 8.0);
                     if let Some(node) = c.selected_node.and_then(|id| c.lab.node(id)) {
+                        render_compact_ticket_banner(ui, p, c, actions);
                         render_node_inspector(ui, p, c, node, actions);
                     } else if let Some(link) = c.selected_link.and_then(|id| c.lab.link(id)) {
+                        render_compact_ticket_banner(ui, p, c, actions);
                         render_link_inspector(ui, p, c, link, actions);
                     } else {
                         render_lab_summary(ui, p, c, actions);
@@ -750,6 +753,12 @@ fn render_lab_summary(
         actions.push(CanvasAction::ToggleLabPower);
     }
 
+    // Active IT/NOC Ticket Tracker or Blueprint Mission Guide
+    if lab.ticket.is_some() || lab.course.is_some() {
+        ui.add_space(SP_M);
+        render_ticket_or_course_panel(ui, p, c, actions);
+    }
+
     section_heading(ui, p, "OVERVIEW");
     kv_grid(ui, "insp_lab_overview", |ui| {
         kv_row(ui, p, "Devices", RichText::new(lab.nodes.len().to_string()).monospace().color(p.fg));
@@ -822,6 +831,162 @@ fn render_lab_summary(
 
     ui.add_space(SP_M);
     caption(ui, p, "Click a device or cable on the canvas to inspect and control it here.");
+}
+
+// =============================================================================
+// Active IT/NOC Ticket Tracker & Blueprint Guide
+// =============================================================================
+
+fn ticket_priority_color(p: &ThemePalette, pr: TicketPriority) -> Color32 {
+    match pr {
+        TicketPriority::P1Critical => p.danger,
+        TicketPriority::P2High => p.warn,
+        TicketPriority::P3Normal => p.info,
+    }
+}
+
+/// Slim banner shown above a selected device/cable so the engineer can pop open the Floating Ticket Window in 1 click.
+fn render_compact_ticket_banner(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    c: &InspectorCtx,
+    actions: &mut Vec<CanvasAction>,
+) {
+    let Some(tkt) = &c.lab.ticket else {
+        return;
+    };
+    let accent = if tkt.resolved {
+        p.accent
+    } else {
+        ticket_priority_color(p, tkt.priority)
+    };
+    let passed = c.ticket_checks.iter().filter(|r| r.passed).count();
+    let total = c.ticket_checks.len();
+
+    egui::Frame::new()
+        .fill(p.tint(accent, if p.is_dark() { 28 } else { 18 }))
+        .stroke(Stroke::new(1.0_f32, p.tint(accent, if p.is_dark() { 110 } else { 85 })))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(9, 6))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("{} · {}", tkt.ticket_id, tkt.priority.code()))
+                        .size(11.5)
+                        .strong()
+                        .color(p.readable_accent(accent)),
+                );
+                if total > 0 {
+                    ui.label(
+                        RichText::new(format!("{passed}/{total}"))
+                            .monospace()
+                            .size(11.5)
+                            .color(p.fg_muted),
+                    );
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("Open Ticket")
+                        .on_hover_text("Open the spacious Floating Ticket Window")
+                        .clicked()
+                    {
+                        actions.push(CanvasAction::OpenTicketWindow);
+                    }
+                    if ui
+                        .small_button("Verify")
+                        .on_hover_text("Run automated ticket verification")
+                        .clicked()
+                    {
+                        actions.push(CanvasAction::VerifyActiveTicket);
+                        actions.push(CanvasAction::OpenTicketWindow);
+                    }
+                });
+            });
+        });
+    ui.add_space(SP_S);
+}
+
+/// Calm, compact Active Ticket / Blueprint summary card inside the right Inspector.
+/// Full complaint text, progressive hints, verification details, and Root Cause closure
+/// live in the spacious Floating Ticket Window (`src/ticket_window.rs`).
+fn render_ticket_or_course_panel(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    c: &InspectorCtx,
+    actions: &mut Vec<CanvasAction>,
+) {
+    let lab = c.lab;
+    if let Some(tkt) = &lab.ticket {
+        let accent = if tkt.resolved {
+            p.accent
+        } else {
+            ticket_priority_color(p, tkt.priority)
+        };
+        let passed_cnt = c.ticket_checks.iter().filter(|r| r.passed).count();
+        let total_cnt = c.ticket_checks.len();
+
+        egui::Frame::new()
+            .fill(p.surface)
+            .stroke(Stroke::new(1.2_f32, p.tint(accent, if p.is_dark() { 125 } else { 95 })))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+                    soft_badge(ui, p, &tkt.ticket_id, accent);
+                    soft_badge(ui, p, tkt.priority.label(), ticket_priority_color(p, tkt.priority));
+                    if tkt.resolved {
+                        status_dot_pill(ui, p, "RESOLVED", p.accent, true);
+                    } else if total_cnt > 0 {
+                        let all_ok = passed_cnt == total_cnt;
+                        soft_badge(
+                            ui,
+                            p,
+                            &format!("{passed_cnt}/{total_cnt} PASS"),
+                            if all_ok { p.accent } else { p.danger },
+                        );
+                    }
+                });
+                ui.add_space(SP_XS);
+                ui.label(
+                    RichText::new(format!("{} · {}", tkt.department, tkt.symptom_tag))
+                        .size(12.0)
+                        .color(p.fg_muted),
+                );
+                ui.add_space(SP_S);
+                ui.columns(2, |cols| {
+                    if action_button(&mut cols[0], p, "Open Ticket", BtnKind::Primary, true).clicked() {
+                        actions.push(CanvasAction::OpenTicketWindow);
+                    }
+                    if action_button(&mut cols[1], p, "Verify Fix", BtnKind::Neutral, true).clicked() {
+                        actions.push(CanvasAction::VerifyActiveTicket);
+                        actions.push(CanvasAction::OpenTicketWindow);
+                    }
+                });
+            });
+    } else if let Some(course) = &lab.course {
+        egui::Frame::new()
+            .fill(p.surface)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+                    soft_badge(ui, p, &course.code, p.primary);
+                    soft_badge(ui, p, &course.level, p.info);
+                });
+                ui.add_space(SP_XS);
+                ui.label(RichText::new(&course.title).size(12.5).strong().color(p.fg));
+                ui.add_space(SP_S);
+                if action_button(ui, p, "Open Blueprint Guide", BtnKind::Neutral, true).clicked() {
+                    actions.push(CanvasAction::OpenTicketWindow);
+                }
+            });
+    }
 }
 
 #[cfg(test)]

@@ -87,6 +87,13 @@ pub enum CanvasAction {
     CreateLink { a_node: u32, a_port: String, b_node: u32, b_port: String },
     SelectNode(u32),
     SelectLink(u32),
+    OpenTicketWindow,
+    ToggleTicketWindow,
+    VerifyActiveTicket,
+    RevealTicketHint,
+    SelectTicketRootCause(usize),
+    CloseActiveTicket,
+    ResetActiveTicket,
     ToggleInspector,
     AddFloor,
     RemoveTopFloor,
@@ -120,6 +127,7 @@ pub struct CanvasViewState {
     pub highlight_label: Option<String>,
     pub grid_snap: bool,
     pub needs_fit: bool,
+    pub label_scale: f32,
     pub view_mode: CanvasViewMode,
     pub active_floor: Option<u8>,
     pub cam_3d: Camera3DState,
@@ -149,6 +157,7 @@ impl Default for CanvasViewState {
             highlight_label: None,
             grid_snap: true,
             needs_fit: true,
+            label_scale: 1.15,
             view_mode: CanvasViewMode::Mode2D,
             active_floor: None,
             cam_3d: Camera3DState::default(),
@@ -212,6 +221,7 @@ pub fn render_topology_toolbar(
     active_captures: &HashSet<CaptureTarget>,
     wireshark_available: bool,
     inspector_open: &mut bool,
+    ticket_window_open: bool,
     actions: &mut Vec<CanvasAction>,
 ) {
     let is_real_vm = lab.mode == LabMode::RealQemu;
@@ -376,6 +386,61 @@ pub fn render_topology_toolbar(
                         ui.add_space(4.0);
                         ui.separator();
                         ui.checkbox(&mut view.grid_snap, "Snap nodes to grid");
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new("CABLE & LABEL FONT").size(10.0).strong().color(p.fg_dim));
+                        let prev_ls = view.label_scale;
+                        ui.add(
+                            egui::Slider::new(&mut view.label_scale, 0.80..=1.80)
+                                .step_by(0.05)
+                                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                        );
+                        if (view.label_scale - prev_ls).abs() > 1e-4 {
+                            actions.push(CanvasAction::MarkWorkspaceDirty);
+                        }
+                    },
+                );
+
+                // Quick Cable & Canvas Label Font Size control right on the toolbar
+                ui.menu_button(
+                    egui::RichText::new(format!("Aa {:.0}%", view.label_scale * 100.0))
+                        .size(12.0)
+                        .strong()
+                        .color(if (view.label_scale - 1.15).abs() > 0.05 {
+                            p.readable_accent(p.primary)
+                        } else {
+                            p.fg_muted
+                        }),
+                    |ui| {
+                        ui.set_min_width(220.0);
+                        ui.label(
+                            egui::RichText::new("CABLE, PORT & NODE FONT SIZE")
+                                .size(10.0)
+                                .strong()
+                                .color(p.fg_dim),
+                        );
+                        ui.separator();
+                        let prev = view.label_scale;
+                        ui.add(
+                            egui::Slider::new(&mut view.label_scale, 0.80..=1.80)
+                                .step_by(0.05)
+                                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            for (lbl, sc) in [
+                                ("90%", 0.90_f32),
+                                ("115%", 1.15_f32),
+                                ("140%", 1.40_f32),
+                                ("165%", 1.65_f32),
+                            ] {
+                                if subtle_button(ui, p, lbl, (view.label_scale - sc).abs() < 0.04).clicked() {
+                                    view.label_scale = sc;
+                                }
+                            }
+                        });
+                        if (view.label_scale - prev).abs() > 1e-4 {
+                            actions.push(CanvasAction::MarkWorkspaceDirty);
+                        }
                     },
                 );
 
@@ -434,6 +499,24 @@ pub fn render_topology_toolbar(
                         .clicked()
                     {
                         *inspector_open = !*inspector_open;
+                    }
+
+                    if let Some(tkt) = &lab.ticket {
+                        let lbl = format!("Ticket: {}", tkt.ticket_id);
+                        if subtle_button(ui, p, &lbl, ticket_window_open)
+                            .on_hover_text("Show or hide the Floating Ticket Window (resizable & maximizable)")
+                            .clicked()
+                        {
+                            actions.push(CanvasAction::ToggleTicketWindow);
+                        }
+                    } else if let Some(course) = &lab.course {
+                        let lbl = format!("Guide: {}", course.code);
+                        if subtle_button(ui, p, &lbl, ticket_window_open)
+                            .on_hover_text("Show or hide the Floating Blueprint Guide Window")
+                            .clicked()
+                        {
+                            actions.push(CanvasAction::ToggleTicketWindow);
+                        }
                     }
 
                     // GNS3-style Wireshark Live Capture menu (Cable Ethernet or WiFi AP 802.11)
@@ -1047,7 +1130,8 @@ pub fn render_topology_canvas(
             let col = rf_wall_color(w.material);
             painter.line_segment([a, b], Stroke::new((4.5 * view.zoom).clamp(2.5, 7.0), col));
             let mid = Pos2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5 - 8.0);
-            draw_pill_label(&painter, mid, w.material.label(), col, p.surface, (8.5 * view.zoom).clamp(7.5, 10.0));
+            let ls = view.label_scale.clamp(0.80, 1.80);
+            draw_pill_label(&painter, mid, w.material.label(), col, p.surface, (9.0 * view.zoom * ls).clamp(8.0, 17.0));
         }
     }
     if pro.rf_wall_tool_active {
@@ -1152,14 +1236,17 @@ pub fn render_topology_canvas(
             );
         } else if link.impairment.is_impaired() {
             let txt = link.impairment.summary();
-            draw_pill_label(&painter, mid + Vec2::new(0.0, 13.0), &txt, p.warn, p.surface, 9.5);
+            let ls = view.label_scale.clamp(0.80, 1.80);
+            draw_pill_label(&painter, mid + Vec2::new(0.0, 14.0 * ls.min(1.3)), &txt, p.warn, p.surface, (9.8 * ls).clamp(8.5, 18.0));
         }
+
+        let ls = view.label_scale.clamp(0.80, 1.80);
 
         // Address issue indicator badge
         if let Some(iss) = issue {
             if link.up {
                 let col = if iss.severity == IssueSeverity::Error { p.danger } else { p.warn };
-                draw_pill_label(&painter, mid + Vec2::new(0.0, 12.0), "! Check IP", col, p.surface, 9.0);
+                draw_pill_label(&painter, mid + Vec2::new(0.0, 13.0 * ls.min(1.3)), "! Check IP", col, p.surface, (9.5 * ls).clamp(8.5, 17.0));
             }
         }
 
@@ -1168,7 +1255,7 @@ pub fn render_topology_canvas(
         if is_ws_captured {
             let pulse = ((time_s * 2.4).sin() as f32 * 0.5 + 0.5).clamp(0.0, 1.0);
             let pill_col = p.blend(p.info, p.accent, pulse);
-            draw_pill_label(&painter, mid - Vec2::new(0.0, 13.0), "WIRESHARK", pill_col, p.surface, 8.8);
+            draw_pill_label(&painter, mid - Vec2::new(0.0, 14.0 * ls.min(1.3)), "WIRESHARK", pill_col, p.surface, (9.2 * ls).clamp(8.5, 16.5));
         }
 
         // Active Chaos countdown badge right on affected cable
@@ -1176,28 +1263,29 @@ pub fn render_topology_canvas(
         if let Some(lbl) = chaos_badge {
             let pulse = ((time_s * 3.0).sin() as f32 * 0.5 + 0.5).clamp(0.0, 1.0);
             let col = p.blend(p.danger, p.warn, pulse);
-            let y_off = if is_ws_captured { 25.0 } else { 15.0 };
-            draw_pill_label(&painter, mid + Vec2::new(0.0, y_off), lbl, col, p.surface, 8.8);
+            let y_off = if is_ws_captured { 26.0 } else { 15.0 } * ls.min(1.3);
+            draw_pill_label(&painter, mid + Vec2::new(0.0, y_off), lbl, col, p.surface, (9.2 * ls).clamp(8.5, 16.5));
         }
 
         // Inter-floor riser badge on 2D cables connecting two different floors
         if let (Some(na), Some(nb)) = (lab.node(link.a_node), lab.node(link.b_node)) {
             if na.floor != nb.floor && link.up && !is_ws_captured && chaos_badge.is_none() {
                 let rtag = format!("F{} <-> F{}", na.floor + 1, nb.floor + 1);
-                draw_pill_label(&painter, mid - Vec2::new(0.0, 12.0), &rtag, p.readable_accent(p.violet), p.surface, 8.8);
+                draw_pill_label(&painter, mid - Vec2::new(0.0, 13.0 * ls.min(1.3)), &rtag, p.readable_accent(p.violet), p.surface, (9.2 * ls).clamp(8.5, 16.5));
             }
         }
 
         // Subnet label at midpoint
         if view.show.subnets && link.up && !link.impairment.is_impaired() && issue.is_none() && !is_ws_captured && chaos_badge.is_none() {
             if let Some(subnet) = infer_link_subnet(lab, link) {
-                draw_pill_label(&painter, mid, &subnet, p.fg_dim, p.canvas_bg, 9.5 * view.zoom.clamp(0.85, 1.15));
+                draw_pill_label(&painter, mid, &subnet, p.fg_dim, p.canvas_bg, (9.8 * view.zoom.clamp(0.85, 1.15) * ls).clamp(8.5, 18.5));
             }
         }
     }
 
     // 4. Draw OSPF Neighbor Arcs (Simulation mode only)
     if lab.mode == LabMode::Simulation && view.insights.protocol_neighbors && lab.running {
+        let ls = view.label_scale.clamp(0.80, 1.80);
         for adj in &summary.ospf_adjacencies {
             let (Some(na), Some(nb)) = (lab.node(adj.node_a), lab.node(adj.node_b)) else {
                 continue;
@@ -1219,7 +1307,7 @@ pub fn render_topology_canvas(
                 0.25 * c1.x + 0.5 * ctrl.x + 0.25 * c2.x,
                 0.25 * c1.y + 0.5 * ctrl.y + 0.25 * c2.y,
             );
-            draw_pill_label(&painter, label_pos, &label, arc_col, p.surface, 9.0);
+            draw_pill_label(&painter, label_pos, &label, arc_col, p.surface, (9.4 * ls).clamp(8.5, 17.5));
         }
     }
 
@@ -1981,19 +2069,21 @@ fn draw_port_caption(
         return;
     }
     let iface = node.interface(port_name);
-    let fs = (9.5 * view.zoom).clamp(8.0, 12.0);
+    let ls = view.label_scale.clamp(0.80, 1.80);
+    let fs = (9.8 * view.zoom * ls).clamp(8.5, 20.0);
+    let half_step = (fs * 0.80).max(7.5);
     if view.show.ports {
-        draw_pill_label(painter, pos + Vec2::new(0.0, -7.0), port_name, p.fg_dim, p.canvas_bg, fs);
+        draw_pill_label(painter, pos + Vec2::new(0.0, -half_step), port_name, p.fg_dim, p.canvas_bg, fs);
     }
     if view.show.ipv4 {
         if let Some(ip) = iface.and_then(|i| i.ip_cidr.as_deref()) {
-            draw_pill_label(painter, pos + Vec2::new(0.0, 7.0), ip, p.primary, p.canvas_bg, fs * 0.94);
+            draw_pill_label(painter, pos + Vec2::new(0.0, half_step), ip, p.primary, p.canvas_bg, (fs * 0.96).clamp(8.0, 19.0));
         }
     }
     if view.insights.vlan_tags {
         if let Some(vid) = iface.and_then(|i| i.vlan_id) {
             let tag = format!("{}{}", if iface.map(|i| i.vlan_tagged).unwrap_or(false) { "T" } else { "U" }, vid);
-            draw_pill_label(painter, pos + Vec2::new(0.0, 19.0), &tag, p.violet, p.surface, 8.5);
+            draw_pill_label(painter, pos + Vec2::new(0.0, half_step * 2.7), &tag, p.violet, p.surface, (fs * 0.90).clamp(8.0, 17.5));
         }
     }
 }
@@ -2130,11 +2220,12 @@ fn draw_node(
     painter.circle_filled(dot_pos, 4.2 * z, dot_col);
 
     // Device Name
+    let ls = view.label_scale.clamp(0.80, 1.80);
     painter.text(
         rect.min + Vec2::new(76.0 * z, 21.0 * z),
         Align2::LEFT_CENTER,
         &node.name,
-        FontId::proportional((13.0 * z).clamp(9.0, 16.0)),
+        FontId::proportional((13.0 * z * ls.min(1.35)).clamp(9.5, 20.0)),
         p.fg,
     );
 
@@ -2192,7 +2283,7 @@ fn draw_node(
             rect.min + Vec2::new(63.0 * z, 41.0 * z),
             Align2::LEFT_CENTER,
             sub,
-            FontId::monospace((9.5 * z).clamp(7.5, 11.5)),
+            FontId::monospace((9.8 * z * ls.min(1.35)).clamp(8.0, 16.0)),
             p.fg_dim,
         );
     }
@@ -2732,7 +2823,8 @@ fn draw_rf_walk_links(
             } else {
                 format!("{:.0} dBm", sig.dbm)
             };
-            draw_pill_label(painter, mid, &txt, col, p.surface, (8.8 * view.zoom).clamp(7.5, 10.5));
+            let ls = view.label_scale.clamp(0.80, 1.80);
+            draw_pill_label(painter, mid, &txt, col, p.surface, (9.2 * view.zoom * ls).clamp(8.0, 17.5));
         }
     }
 }
