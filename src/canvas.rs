@@ -1,5 +1,6 @@
 use crate::model::*;
 use crate::office_engine::{ActivityTone, OfficeCanvasActivity};
+use crate::pcap_capture::CaptureTarget;
 use crate::pro_tools::{
     compute_rf_signal_at_point, rf_signal_color, rf_tone_solid, rf_wall_color, ProToolsUiState,
 };
@@ -8,7 +9,7 @@ use crate::sim::{compute_routing_summary, is_link_operational, Ipv4Cidr};
 use crate::theme::{danger_button, primary_button, subtle_button, ThemePalette};
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2};
 use std::collections::hash_map::DefaultHasher;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 pub const NODE_W: f32 = 198.0;
@@ -69,6 +70,10 @@ pub enum CanvasAction {
     ToggleLinkUp(u32),
     OpenLinkImpairment(u32),
     OpenPacketCapture(u32),
+    ToggleWiresharkCable(u32),
+    ToggleWiresharkWifi { node_id: u32, radiotap: bool },
+    StopAllWireshark,
+    ExportCapturePcap(u32),
     DeleteLink(u32),
     RunPing(u32, u32),
     RunTrace(u32, u32),
@@ -183,6 +188,8 @@ pub fn render_topology_toolbar(
     p: &ThemePalette,
     lab: &Lab,
     view: &mut CanvasViewState,
+    active_captures: &HashSet<CaptureTarget>,
+    wireshark_available: bool,
     actions: &mut Vec<CanvasAction>,
 ) {
     let is_real_vm = lab.mode == LabMode::RealQemu;
@@ -338,6 +345,110 @@ pub fn render_topology_toolbar(
                     },
                 );
 
+                // Dedicated GNS3-style Wireshark Live Capture menu (Cable Ethernet or WiFi AP 802.11!)
+                let ws_label = if active_captures.is_empty() {
+                    "Wireshark".to_string()
+                } else {
+                    format!("Wireshark ({})", active_captures.len())
+                };
+                let ws_color = if !active_captures.is_empty() {
+                    p.readable_accent(p.accent)
+                } else if wireshark_available {
+                    p.readable_accent(p.info)
+                } else {
+                    p.fg_dim
+                };
+                ui.menu_button(
+                    egui::RichText::new(ws_label).size(12.0).strong().color(ws_color),
+                    |ui| {
+                        ui.set_min_width(275.0);
+                        if !wireshark_available {
+                            ui.label(
+                                egui::RichText::new("Wireshark binary not detected (install 'wireshark').")
+                                    .size(11.0)
+                                    .color(p.warn),
+                            );
+                            ui.separator();
+                        }
+
+                        ui.label(
+                            egui::RichText::new("CAPTURE ON CABLE (ETHERNET)")
+                                .size(9.5)
+                                .strong()
+                                .color(p.fg_dim),
+                        );
+                        if lab.links.is_empty() {
+                            ui.label(
+                                egui::RichText::new("  (connect two devices with a cable first)")
+                                    .size(11.0)
+                                    .color(p.fg_dim),
+                            );
+                        } else {
+                            for l in &lab.links {
+                                let a = lab.node(l.a_node).map(|n| n.name.as_str()).unwrap_or("?");
+                                let b = lab.node(l.b_node).map(|n| n.name.as_str()).unwrap_or("?");
+                                let cap_on = active_captures.contains(&CaptureTarget::Cable(l.id));
+                                let item_lbl = if cap_on {
+                                    format!("[STOP] {}:{} <-> {}:{}", a, l.a_port, b, l.b_port)
+                                } else {
+                                    format!("{}:{} <-> {}:{}", a, l.a_port, b, l.b_port)
+                                };
+                                if ui.selectable_label(cap_on, item_lbl).clicked() {
+                                    actions.push(CanvasAction::ToggleWiresharkCable(l.id));
+                                    ui.close_menu();
+                                }
+                            }
+                        }
+
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new("CAPTURE ON WIFI AP (802.11 RADIOTAP)")
+                                .size(9.5)
+                                .strong()
+                                .color(p.fg_dim),
+                        );
+                        let wifi_aps: Vec<&Node> = lab
+                            .nodes
+                            .iter()
+                            .filter(|n| n.kind == NodeKind::WifiAp)
+                            .collect();
+                        if wifi_aps.is_empty() {
+                            ui.label(
+                                egui::RichText::new("  (add a Wi-Fi Access Point to capture 802.11)")
+                                    .size(11.0)
+                                    .color(p.fg_dim),
+                            );
+                        } else {
+                            for ap in wifi_aps {
+                                let ssid = ap.wifi_ssid.as_deref().unwrap_or("LabWiFi");
+                                let cap_on = active_captures.contains(&CaptureTarget::WifiAp(ap.id));
+                                let item_lbl = if cap_on {
+                                    format!("[STOP] {} ({ssid}, Ch {})", ap.name, ap.wifi_channel)
+                                } else {
+                                    format!("{} ({ssid}, Ch {}) — 802.11", ap.name, ap.wifi_channel)
+                                };
+                                if ui.selectable_label(cap_on, item_lbl).clicked() {
+                                    actions.push(CanvasAction::ToggleWiresharkWifi {
+                                        node_id: ap.id,
+                                        radiotap: true,
+                                    });
+                                    ui.close_menu();
+                                }
+                            }
+                        }
+
+                        if !active_captures.is_empty() {
+                            ui.add_space(4.0);
+                            ui.separator();
+                            if danger_button(ui, p, "Stop All Wireshark Captures").clicked() {
+                                actions.push(CanvasAction::StopAllWireshark);
+                                ui.close_menu();
+                            }
+                        }
+                    },
+                );
+
                 // Right-aligned Start / Stop Lab button
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if lab.running {
@@ -352,6 +463,7 @@ pub fn render_topology_toolbar(
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_topology_canvas(
     ui: &mut egui::Ui,
     p: &ThemePalette,
@@ -359,6 +471,7 @@ pub fn render_topology_canvas(
     view: &mut CanvasViewState,
     pro: &mut ProToolsUiState,
     activities: &HashMap<u32, OfficeCanvasActivity>,
+    active_captures: &HashSet<CaptureTarget>,
     time_s: f64,
     actions: &mut Vec<CanvasAction>,
 ) {
@@ -859,8 +972,16 @@ pub fn render_topology_canvas(
             }
         }
 
+        // Live Wireshark capture indicator pill right on the cable midpoint (GNS3-style!)
+        let is_ws_captured = active_captures.contains(&CaptureTarget::Cable(link.id));
+        if is_ws_captured {
+            let pulse = ((time_s * 2.4).sin() as f32 * 0.5 + 0.5).clamp(0.0, 1.0);
+            let pill_col = p.blend(p.info, p.accent, pulse);
+            draw_pill_label(&painter, mid - Vec2::new(0.0, 13.0), "WIRESHARK", pill_col, p.surface, 8.8);
+        }
+
         // Subnet label at midpoint
-        if view.show.subnets && link.up && !link.impairment.is_impaired() && issue.is_none() {
+        if view.show.subnets && link.up && !link.impairment.is_impaired() && issue.is_none() && !is_ws_captured {
             if let Some(subnet) = infer_link_subnet(lab, link) {
                 draw_pill_label(&painter, mid, &subnet, p.fg_dim, p.canvas_bg, 9.5 * view.zoom.clamp(0.85, 1.15));
             }
@@ -904,12 +1025,21 @@ pub fn render_topology_canvas(
 
     // 6. Draw Nodes (Cards & Internet Globes)
     let is_real_vm = lab.mode == LabMode::RealQemu;
+    let wifi_cap_act = OfficeCanvasActivity {
+        label: "WIFI CAP".to_string(),
+        tone: ActivityTone::Info,
+        pulsing: true,
+    };
     for node in &lab.nodes {
         let is_selected = view.selected_node == Some(node.id);
         let is_hovered = hovered_node_id == Some(node.id);
         let is_tool_src = matches!(&view.tool, CanvasTool::Ping { source: Some(id) } | CanvasTool::Trace { source: Some(id) } if *id == node.id)
             || matches!(&view.tool, CanvasTool::Connect { first: Some((id, _)), .. } if *id == node.id);
-        let activity = activities.get(&node.id);
+        let activity = if active_captures.contains(&CaptureTarget::WifiAp(node.id)) {
+            Some(&wifi_cap_act)
+        } else {
+            activities.get(&node.id)
+        };
         draw_node(&painter, node, origin, view, p, is_selected, is_hovered, is_tool_src, is_real_vm, activity, time_s);
     }
 
@@ -1366,11 +1496,39 @@ pub fn render_topology_canvas(
                                         ui.separator();
                                     }
                                     if matches!(node.kind, NodeKind::WifiAp | NodeKind::Pc | NodeKind::Router) {
-                                        if node.kind == NodeKind::WifiAp
-                                            && ctx_menu_item(ui, p, CtxIcon::Info, "RF Heatmap & Walls…", false)
-                                        {
-                                            actions.push(CanvasAction::OpenRfWorld);
-                                            close_menu = true;
+                                        if node.kind == NodeKind::WifiAp {
+                                            let cap_on = active_captures.contains(&CaptureTarget::WifiAp(node_id));
+                                            let ws_lbl = if cap_on {
+                                                "Stop WiFi Wireshark Capture"
+                                            } else {
+                                                "Capture WiFi in Wireshark (802.11)"
+                                            };
+                                            if ctx_menu_item(ui, p, CtxIcon::Capture, ws_lbl, cap_on) {
+                                                actions.push(CanvasAction::ToggleWiresharkWifi {
+                                                    node_id,
+                                                    radiotap: true,
+                                                });
+                                                close_menu = true;
+                                            }
+                                            if !cap_on
+                                                && ctx_menu_item(
+                                                    ui,
+                                                    p,
+                                                    CtxIcon::Capture,
+                                                    "Capture WiFi AP (Ethernet Mode)",
+                                                    false,
+                                                )
+                                            {
+                                                actions.push(CanvasAction::ToggleWiresharkWifi {
+                                                    node_id,
+                                                    radiotap: false,
+                                                });
+                                                close_menu = true;
+                                            }
+                                            if ctx_menu_item(ui, p, CtxIcon::Info, "RF Heatmap & Walls…", false) {
+                                                actions.push(CanvasAction::OpenRfWorld);
+                                                close_menu = true;
+                                            }
                                         }
                                         if ctx_menu_item(ui, p, CtxIcon::Sliders, "Antenna & RF Power…", false) {
                                             actions.push(CanvasAction::OpenRfAntenna(node_id));
@@ -1442,7 +1600,17 @@ pub fn render_topology_canvas(
                                             close_menu = true;
                                         }
                                     }
-                                    if ctx_menu_item(ui, p, CtxIcon::Capture, "Packet Capture", false) {
+                                    let ws_on = active_captures.contains(&CaptureTarget::Cable(link_id));
+                                    let ws_txt = if ws_on {
+                                        "Stop Wireshark Capture"
+                                    } else {
+                                        "Start Wireshark Capture"
+                                    };
+                                    if ctx_menu_item(ui, p, CtxIcon::Capture, ws_txt, ws_on) {
+                                        actions.push(CanvasAction::ToggleWiresharkCable(link_id));
+                                        close_menu = true;
+                                    }
+                                    if ctx_menu_item(ui, p, CtxIcon::Capture, "Packet Capture (Built-in)", false) {
                                         actions.push(CanvasAction::OpenPacketCapture(link_id));
                                         close_menu = true;
                                     }

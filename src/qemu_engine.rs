@@ -1,4 +1,8 @@
 use crate::model::{Lab, Node, NodeKind, PacketFrame};
+use crate::pcap_capture::{
+    wrap_ethernet_as_wifi_radiotap, CaptureEncapsulation, CaptureTarget, FabricCaptureSink,
+    RawCapturedPacket,
+};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
@@ -583,12 +587,15 @@ pub struct FabricLinkRule {
     pub loss_pct: f32,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct FabricShared {
     pub links: Arc<Vec<FabricLinkRule>>,
     pub l2_bridge_nodes: Arc<HashSet<u32>>,
     pub capture_link_id: Option<u32>,
     pub captured_frames: VecDeque<PacketFrame>,
+    pub captured_raw_packets: VecDeque<RawCapturedPacket>,
+    pub live_captures: HashMap<CaptureTarget, FabricCaptureSink>,
+    pub wifi_seq_counter: u16,
     pub frame_counter: u32,
     pub link_bytes: HashMap<u32, u64>,
 }
@@ -872,6 +879,7 @@ impl QemuRuntimeManager {
             if shared.capture_link_id != link_id {
                 shared.capture_link_id = link_id;
                 shared.captured_frames.clear();
+                shared.captured_raw_packets.clear();
             }
         }
     }
@@ -881,6 +889,20 @@ impl QemuRuntimeManager {
             shared.captured_frames.drain(..).collect()
         } else {
             Vec::new()
+        }
+    }
+
+    pub fn snapshot_raw_captured_packets(&self) -> Vec<RawCapturedPacket> {
+        if let Ok(shared) = self.fabric.lock() {
+            shared.captured_raw_packets.iter().cloned().collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn clear_raw_captured_packets(&self) {
+        if let Ok(mut shared) = self.fabric.lock() {
+            shared.captured_raw_packets.clear();
         }
     }
 
@@ -1820,7 +1842,8 @@ pub fn spawn_fabric_port_relay(
                     }
                 }
 
-                // Update traffic counters & capture on every traversed link (including downstream switch links)
+                // Update traffic counters, in-app sniffer, & live Wireshark capture sinks
+                let mut sent_live_targets: HashSet<CaptureTarget> = HashSet::new();
                 for lid in traversed_link_ids {
                     *shared.link_bytes.entry(lid).or_insert(0) += len as u64;
                     if shared.capture_link_id == Some(lid) {
@@ -1833,6 +1856,45 @@ pub fn spawn_fabric_port_relay(
                         shared.captured_frames.push_back(frame);
                         while shared.captured_frames.len() > 120 {
                             shared.captured_frames.pop_front();
+                        }
+                        shared
+                            .captured_raw_packets
+                            .push_back(RawCapturedPacket::now(buf[..len].to_vec()));
+                        while shared.captured_raw_packets.len() > 2048 {
+                            shared.captured_raw_packets.pop_front();
+                        }
+                    }
+
+                    if !shared.live_captures.is_empty() {
+                        let matching: Vec<CaptureTarget> = shared
+                            .live_captures
+                            .iter()
+                            .filter(|(t, sink)| {
+                                !sent_live_targets.contains(t) && sink.link_ids.contains(&lid)
+                            })
+                            .map(|(&t, _)| t)
+                            .collect();
+                        for target in matching {
+                            sent_live_targets.insert(target);
+                            let seq = shared.wifi_seq_counter;
+                            shared.wifi_seq_counter = shared.wifi_seq_counter.wrapping_add(1);
+                            if let Some(sink) = shared.live_captures.get(&target) {
+                                let payload = match sink.encapsulation {
+                                    CaptureEncapsulation::Ethernet => Some(buf[..len].to_vec()),
+                                    CaptureEncapsulation::WifiRadiotap => wrap_ethernet_as_wifi_radiotap(
+                                        &buf[..len],
+                                        sink.ap_bssid,
+                                        sink.ap_channel,
+                                        sink.ap_rssi_dbm,
+                                        seq,
+                                    ),
+                                };
+                                if let Some(bytes) = payload {
+                                    if sink.tx.try_send(RawCapturedPacket::now(bytes)).is_err() {
+                                        sink.dropped.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                            }
                         }
                     }
                 }

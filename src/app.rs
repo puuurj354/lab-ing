@@ -8,6 +8,7 @@ use crate::model::*;
 use crate::office_engine::{wall_clock_date_hms, OfficeDeviceManager};
 use crate::office_panel::{render_office_device_panels, OfficePanelUiState};
 use crate::pages::*;
+use crate::pcap_capture::{CaptureEncapsulation, CaptureTarget, WiresharkManager};
 use crate::pro_tools::{render_pro_tool_windows, ProToolsUiState};
 use crate::qemu_engine::{
     build_office_vm_provision_script, infer_kind_from_filename, AsyncFilePicker, FilePickResult,
@@ -113,6 +114,7 @@ pub struct LabingApp {
 
     pub qemu: QemuRuntimeManager,
     pub docker: DockerRuntimeManager,
+    pub wireshark: WiresharkManager,
     pub office_mgr: OfficeDeviceManager,
     pub pro: ProToolsUiState,
     pub file_picker: AsyncFilePicker,
@@ -159,6 +161,7 @@ impl LabingApp {
     ) -> Self {
         let qemu = QemuRuntimeManager::new();
         let docker = DockerRuntimeManager::new(qemu.host.data_dir.clone());
+        let wireshark = WiresharkManager::new(qemu.host.data_dir.clone());
         let account_store = AccountStore::load(qemu.host.data_dir.clone());
 
         let mut app = Self {
@@ -183,6 +186,7 @@ impl LabingApp {
             last_saved_label: "Synced".to_string(),
             qemu,
             docker,
+            wireshark,
             office_mgr: OfficeDeviceManager::new(),
             pro: ProToolsUiState::default(),
             file_picker: AsyncFilePicker::default(),
@@ -271,6 +275,7 @@ impl LabingApp {
     /// Stops active runtime engines and clears all lab-scoped floating windows/selections cleanly.
     fn reset_lab_runtime_state(&mut self, stop_qemu: bool) {
         if stop_qemu {
+            self.wireshark.stop_all(&self.qemu.fabric);
             self.qemu.stop_all();
             self.docker.stop_all();
             for l in &mut self.saved_labs {
@@ -1008,15 +1013,87 @@ impl LabingApp {
                         frames,
                     };
                 }
+                CanvasAction::ToggleWiresharkCable(lid) => {
+                    let target = CaptureTarget::Cable(lid);
+                    if self.wireshark.is_capturing(target) {
+                        let msg = self.wireshark.stop_capture(target, &self.qemu.fabric);
+                        self.set_toast(msg, now);
+                    } else if let Some(lab_snap) = self.active_lab().cloned() {
+                        let is_sim = lab_snap.mode == LabMode::Simulation;
+                        match self.wireshark.start_cable_capture(
+                            &lab_snap,
+                            lid,
+                            std::sync::Arc::clone(&self.qemu.fabric),
+                            is_sim,
+                        ) {
+                            Ok(msg) => self.set_toast(msg, now),
+                            Err(e) => self.set_toast(format!("Wireshark error: {e}"), now),
+                        }
+                    }
+                }
+                CanvasAction::ToggleWiresharkWifi { node_id, radiotap } => {
+                    let target = CaptureTarget::WifiAp(node_id);
+                    if self.wireshark.is_capturing(target) {
+                        let msg = self.wireshark.stop_capture(target, &self.qemu.fabric);
+                        self.set_toast(msg, now);
+                    } else if let Some(lab_snap) = self.active_lab().cloned() {
+                        if let Some(node_snap) = lab_snap.node(node_id).cloned() {
+                            let is_sim = lab_snap.mode == LabMode::Simulation;
+                            let enc = if radiotap {
+                                CaptureEncapsulation::WifiRadiotap
+                            } else {
+                                CaptureEncapsulation::Ethernet
+                            };
+                            match self.wireshark.start_wifi_capture(
+                                &lab_snap,
+                                &node_snap,
+                                enc,
+                                std::sync::Arc::clone(&self.qemu.fabric),
+                                is_sim,
+                            ) {
+                                Ok(msg) => self.set_toast(msg, now),
+                                Err(e) => self.set_toast(format!("Wireshark WiFi error: {e}"), now),
+                            }
+                        }
+                    }
+                }
+                CanvasAction::StopAllWireshark => {
+                    self.wireshark.stop_all(&self.qemu.fabric);
+                    self.set_toast("Stopped all live Wireshark captures".to_string(), now);
+                }
+                CanvasAction::ExportCapturePcap(lid) => {
+                    if let Some(lab_id) = self.active_lab().map(|l| l.id.clone()) {
+                        let raw_pkts = self.qemu.snapshot_raw_captured_packets();
+                        if raw_pkts.is_empty() {
+                            self.set_toast(
+                                "No raw Ethernet packets buffered yet — run traffic on the cable or start live Wireshark capture".to_string(),
+                                now,
+                            );
+                        } else {
+                            match self.wireshark.export_pcap_snapshot(&lab_id, lid, &raw_pkts) {
+                                Ok(path) => self.set_toast(
+                                    format!("Exported {} packets to {}", raw_pkts.len(), path.display()),
+                                    now,
+                                ),
+                                Err(e) => self.set_toast(format!("PCAP export failed: {e}"), now),
+                            }
+                        }
+                    }
+                }
                 CanvasAction::DeleteLink(lid) => {
+                    if self.wireshark.is_capturing(CaptureTarget::Cable(lid)) {
+                        self.wireshark
+                            .stop_capture(CaptureTarget::Cable(lid), &self.qemu.fabric);
+                    }
                     let is_real = self.active_lab().map(|l| l.mode == LabMode::RealQemu).unwrap_or(false);
                     if let Some(lab) = self.active_lab_mut() {
                         lab.delete_link(lid);
                     }
-                    if is_real {
-                        if let Some(lab) = self.active_lab() {
+                    if let Some(lab) = self.active_lab() {
+                        if is_real {
                             self.qemu.sync_fabric(lab);
                         }
+                        self.wireshark.sync_wifi_links(lab, &self.qemu.fabric);
                     }
                     self.canvas_view.selected_link = None;
                     self.workspace_dirty = true;
@@ -1029,10 +1106,11 @@ impl LabingApp {
                         .and_then(|lab| lab.add_link(a_node, a_port.clone(), b_node, b_port.clone()))
                         .is_some();
                     if added {
-                        if is_real {
-                            if let Some(lab) = self.active_lab() {
+                        if let Some(lab) = self.active_lab() {
+                            if is_real {
                                 self.qemu.sync_fabric(lab);
                             }
+                            self.wireshark.sync_wifi_links(lab, &self.qemu.fabric);
                         }
                         self.workspace_dirty = true;
                         self.set_toast(format!("Connected {a_port} ↔ {b_port}"), now);
@@ -2656,6 +2734,7 @@ impl LabingApp {
 
 impl Drop for LabingApp {
     fn drop(&mut self) {
+        self.wireshark.stop_all(&self.qemu.fabric);
         self.persist_active_workspace();
     }
 }
@@ -2763,6 +2842,7 @@ impl eframe::App for LabingApp {
             self.last_tick_time = now;
             self.sim_tick = self.sim_tick.wrapping_add(1);
             let tick = self.sim_tick;
+            self.wireshark.poll(&self.qemu.fabric);
             if let Some(idx) = self.active_lab_idx {
                 let is_real_vm = self.saved_labs[idx].mode == LabMode::RealQemu;
                 if self.office_mgr.sync_states_to_lab(&mut self.saved_labs[idx]) {
@@ -2804,11 +2884,14 @@ impl eframe::App for LabingApp {
             .active_lab()
             .map(|l| self.office_mgr.canvas_activity_snapshot(l, now))
             .unwrap_or_default();
+        let active_captures = self.wireshark.active_targets();
+        let wireshark_available = self.wireshark.wireshark_bin.is_some();
 
         if let Some(lab) = self.active_lab() {
             if (self.page == Page::Topology && lab.running && self.canvas_view.show.traffic_flow)
                 || (lab.mode == LabMode::RealQemu && self.qemu.running_count() > 0 && !self.consoles.is_empty())
                 || canvas_activities.values().any(|a| a.pulsing)
+                || !active_captures.is_empty()
             {
                 ctx.request_repaint_after(std::time::Duration::from_millis(60));
             }
@@ -2845,6 +2928,8 @@ impl eframe::App for LabingApp {
                             &p,
                             &self.saved_labs[idx],
                             &mut self.canvas_view,
+                            &active_captures,
+                            wireshark_available,
                             &mut canvas_actions,
                         );
                         render_topology_canvas(
@@ -2854,6 +2939,7 @@ impl eframe::App for LabingApp {
                             &mut self.canvas_view,
                             &mut self.pro,
                             &canvas_activities,
+                            &active_captures,
                             now,
                             &mut canvas_actions,
                         );
@@ -3091,7 +3177,29 @@ impl eframe::App for LabingApp {
             if qcfg_was_open && !self.quick_cfg_modal.open {
                 self.workspace_dirty = true;
             }
-            render_capture_window(ctx, &p, &self.saved_labs[idx], &mut self.capture_win);
+            let cap_ws_active = self
+                .wireshark
+                .is_capturing(CaptureTarget::Cable(self.capture_win.link_id));
+            let cap_actions = render_capture_window(
+                ctx,
+                &p,
+                &self.saved_labs[idx],
+                &mut self.capture_win,
+                cap_ws_active,
+            );
+            if cap_actions.clear_raw {
+                self.qemu.clear_raw_captured_packets();
+            }
+            let mut late_cap_actions = Vec::new();
+            if let Some(lid) = cap_actions.toggle_wireshark {
+                late_cap_actions.push(CanvasAction::ToggleWiresharkCable(lid));
+            }
+            if let Some(lid) = cap_actions.export_pcap {
+                late_cap_actions.push(CanvasAction::ExportCapturePcap(lid));
+            }
+            if !late_cap_actions.is_empty() {
+                self.handle_canvas_actions(late_cap_actions, now);
+            }
             render_sim_desktop_popup(
                 ctx,
                 &p,

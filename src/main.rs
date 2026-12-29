@@ -7,6 +7,7 @@ mod model;
 mod office_engine;
 mod office_panel;
 mod pages;
+mod pcap_capture;
 mod pro_tools;
 mod qemu_engine;
 mod sim;

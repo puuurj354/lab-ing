@@ -3476,22 +3476,32 @@ pub fn render_sim_desktop_popup(
     }
 }
 
-/// Renders Live Packet Capture sniffer window.
+/// Actions emitted from the built-in Packet Capture sniffer window.
+#[derive(Debug, Default)]
+pub struct CaptureWindowActions {
+    pub toggle_wireshark: Option<u32>,
+    pub export_pcap: Option<u32>,
+    pub clear_raw: bool,
+}
+
+/// Renders Live Packet Capture sniffer window (with direct Open in Wireshark & Export .pcap controls).
 pub fn render_capture_window(
     ctx: &egui::Context,
     p: &ThemePalette,
     lab: &Lab,
     cap: &mut CaptureWindowState,
-) {
+    wireshark_active: bool,
+) -> CaptureWindowActions {
+    let mut out = CaptureWindowActions::default();
     if !cap.open {
-        return;
+        return out;
     }
     let link_title = lab
         .link(cap.link_id)
         .map(|l| {
             let a = lab.node(l.a_node).map(|n| n.name.as_str()).unwrap_or("?");
             let b = lab.node(l.b_node).map(|n| n.name.as_str()).unwrap_or("?");
-            format!("Packet Capture — {}:{} ↔ {}:{}", a, l.a_port, b, l.b_port)
+            format!("Packet Capture — {}:{} <-> {}:{}", a, l.a_port, b, l.b_port)
         })
         .unwrap_or_else(|| "Packet Capture".to_string());
 
@@ -3499,23 +3509,35 @@ pub fn render_capture_window(
     egui::Window::new(link_title)
         .id(egui::Id::new("packet_capture_win"))
         .open(&mut is_open)
-        .default_size([620.0, 320.0])
+        .collapsible(false)
+        .default_size([700.0, 360.0])
         .resizable(true)
         .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                if subtle_button(ui, p, if cap.paused { "▶ Resume" } else { "⏸ Pause" }, cap.paused).clicked() {
+            ui.horizontal_wrapped(|ui| {
+                if subtle_button(ui, p, if cap.paused { "Resume" } else { "Pause" }, cap.paused).clicked() {
                     cap.paused = !cap.paused;
                 }
-                if ui.button("Clear").clicked() {
+                if subtle_button(ui, p, "Clear", false).clicked() {
                     cap.frames.clear();
+                    out.clear_raw = true;
+                }
+                if wireshark_active {
+                    if danger_button(ui, p, "Stop Wireshark").clicked() {
+                        out.toggle_wireshark = Some(cap.link_id);
+                    }
+                } else if primary_button(ui, p, "Open in Wireshark").clicked() {
+                    out.toggle_wireshark = Some(cap.link_id);
+                }
+                if subtle_button(ui, p, "Export .pcap", false).clicked() {
+                    out.export_pcap = Some(cap.link_id);
                 }
                 ui.add(
                     egui::TextEdit::singleline(&mut cap.filter)
-                        .hint_text("Filter (e.g. OSPF, ICMP, LLDP)…")
-                        .desired_width(210.0),
+                        .hint_text("Filter (e.g. OSPF, ICMP, ARP)…")
+                        .desired_width(185.0),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    badge(ui, &format!("{} frames", cap.frames.len()), p.info, p.tint(p.info, 28));
+                    soft_badge(ui, p, &format!("{} frames", cap.frames.len()), p.info);
                 });
             });
             ui.separator();
@@ -3545,7 +3567,7 @@ pub fn render_capture_window(
                             "ICMP" => p.accent,
                             _ => p.info,
                         };
-                        badge(ui, &f.proto, pcol, p.tint(pcol, 28));
+                        soft_badge(ui, p, &f.proto, pcol);
                         ui.label(RichText::new(f.length.to_string()).monospace().size(11.0));
                         ui.label(RichText::new(&f.info).monospace().size(11.0));
                         ui.end_row();
@@ -3554,4 +3576,5 @@ pub fn render_capture_window(
             });
         });
     cap.open = is_open;
+    out
 }
