@@ -29,6 +29,10 @@ use crate::sim::{
     compute_routing_summary, evaluate_lab_checks, generate_capture_frames, simulate_ping,
     simulate_traceroute,
 };
+use crate::sim_advanced_ui::{
+    render_net_services_window, render_packet_flow_window, NetServicesTab, NetServicesWindowState,
+    PacketFlowTab, PacketFlowWindowState,
+};
 use crate::theme::{apply_theme, badge, primary_button, subtle_button, ThemeMode, ThemePalette};
 use crate::ticket_window::{render_ticket_window, TicketWindowState, TicketWindowTab};
 use crate::traffic_gen::{render_traffic_gen_window, TrafficGenState, TrafficTab};
@@ -220,6 +224,8 @@ pub struct LabingApp {
     pub subnet_planner: SubnetPlannerState,
     pub chaos_failover: ChaosFailoverState,
     pub traffic_gen: TrafficGenState,
+    pub packet_flow_win: PacketFlowWindowState,
+    pub net_services_win: NetServicesWindowState,
     pub file_picker: AsyncFilePicker,
     pub custom_img_input: CustomImageInputState,
 
@@ -317,6 +323,8 @@ impl LabingApp {
             subnet_planner: SubnetPlannerState::default(),
             chaos_failover: ChaosFailoverState::default(),
             traffic_gen: TrafficGenState::default(),
+            packet_flow_win: PacketFlowWindowState::default(),
+            net_services_win: NetServicesWindowState::default(),
             file_picker: AsyncFilePicker::default(),
             custom_img_input: CustomImageInputState::default(),
             canvas_view: CanvasViewState::default(),
@@ -449,6 +457,8 @@ impl LabingApp {
         self.capture_win.open = false;
         self.capture_win.frames.clear();
         self.traffic_gen.reset_for_lab_switch();
+        self.packet_flow_win.reset_for_lab_switch();
+        self.net_services_win.reset_for_lab_switch();
         self.pro.rf_antenna_node_id = None;
         self.pro.rf_wall_tool_active = false;
         self.pro.rf_wall_start_world = None;
@@ -771,6 +781,37 @@ impl LabingApp {
                     self.traffic_gen.tab = TrafficTab::FileDownload;
                     if let Some(nid) = cli_opt {
                         self.traffic_gen.src_node_id = Some(nid);
+                    }
+                }
+                CanvasAction::OpenPacketFlowDebugger {
+                    src_node_id,
+                    firewall_tab,
+                } => {
+                    self.packet_flow_win.open = true;
+                    self.packet_flow_win.tab = if firewall_tab {
+                        PacketFlowTab::FirewallAcls
+                    } else {
+                        PacketFlowTab::Debugger
+                    };
+                    if let Some(nid) = src_node_id {
+                        if firewall_tab {
+                            self.packet_flow_win.acl_node_id = Some(nid);
+                        } else {
+                            self.packet_flow_win.src_node_id = Some(nid);
+                        }
+                    }
+                }
+                CanvasAction::OpenNetServices { node_id, tab } => {
+                    self.net_services_win.open = true;
+                    self.net_services_win.tab = match tab {
+                        1 => NetServicesTab::Dns,
+                        2 => NetServicesTab::Bgp,
+                        _ => NetServicesTab::Dhcp,
+                    };
+                    if let Some(nid) = node_id {
+                        self.net_services_win.selected_node_id = Some(nid);
+                        self.net_services_win.loaded_dhcp_node = None;
+                        self.net_services_win.loaded_bgp_node = None;
                     }
                 }
                 CanvasAction::OpenOfficePanel(nid) => {
@@ -2877,6 +2918,38 @@ impl LabingApp {
                                         ui.label(RichText::new(&r.dst_cidr).monospace());
                                         ui.label(RichText::new(&r.gateway).monospace());
                                         ui.label(RichText::new(&r.interface).monospace().color(p.fg_dim));
+                                        let asp = if r.as_path.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!(
+                                                "AS[{}]",
+                                                r.as_path.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(" ")
+                                            )
+                                        };
+                                        ui.label(RichText::new(asp).monospace().size(10.5).color(p.fg_muted));
+                                        ui.end_row();
+                                    }
+                                });
+                            }
+                            let node_bgp: Vec<_> = summary
+                                .bgp_sessions
+                                .iter()
+                                .filter(|s| s.local_node == nid)
+                                .collect();
+                            if !node_bgp.is_empty() {
+                                ui.add_space(8.0);
+                                ui.label(RichText::new("BGP SESSIONS").size(11.0).strong().color(p.fg_dim));
+                                ui.separator();
+                                egui::Grid::new("insp_bgp").striped(true).spacing([12.0, 4.0]).show(ui, |ui| {
+                                    for s in node_bgp {
+                                        ui.label(RichText::new(&s.peer_ip).monospace());
+                                        ui.label(RichText::new(format!("AS {}", s.remote_as)).monospace());
+                                        ui.label(RichText::new(if s.is_ebgp { "eBGP" } else { "iBGP" }).size(11.0));
+                                        ui.label(
+                                            RichText::new(&s.state)
+                                                .size(11.0)
+                                                .color(if s.established { p.readable_accent(p.accent) } else { p.readable_accent(p.danger) }),
+                                        );
                                         ui.end_row();
                                     }
                                 });
@@ -4608,6 +4681,28 @@ impl eframe::App for LabingApp {
                 now,
                 &mut page_toast,
             );
+            let (pflow_mut, pflow_links) = render_packet_flow_window(
+                ctx,
+                &p,
+                &mut self.saved_labs[idx],
+                &mut self.packet_flow_win,
+                &mut page_toast,
+            );
+            if pflow_mut {
+                self.workspace_dirty = true;
+            }
+            if let Some(links) = pflow_links {
+                self.canvas_view.highlighted_links = links;
+            }
+            if render_net_services_window(
+                ctx,
+                &p,
+                &mut self.saved_labs[idx],
+                &mut self.net_services_win,
+                &mut page_toast,
+            ) {
+                self.workspace_dirty = true;
+            }
             let mut ticket_actions = Vec::new();
             if render_ticket_window(
                 ctx,

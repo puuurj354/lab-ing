@@ -536,6 +536,9 @@ pub fn compute_routing_summary(lab: &Lab) -> RoutingSummary {
                         protocol: "C",
                         distance: 0,
                         active: true,
+                        as_path: Vec::new(),
+                        local_pref: 100,
+                        med: 0,
                     });
                 }
             }
@@ -552,6 +555,9 @@ pub fn compute_routing_summary(lab: &Lab) -> RoutingSummary {
                         protocol: "C",
                         distance: 0,
                         active: linked_up,
+                        as_path: Vec::new(),
+                        local_pref: 100,
+                        med: 0,
                     });
                 }
             }
@@ -564,6 +570,9 @@ pub fn compute_routing_summary(lab: &Lab) -> RoutingSummary {
                     protocol: "S",
                     distance: 1,
                     active,
+                    as_path: Vec::new(),
+                    local_pref: 100,
+                    med: 0,
                 });
             }
             for sr in &node.static_routes {
@@ -575,6 +584,9 @@ pub fn compute_routing_summary(lab: &Lab) -> RoutingSummary {
                     protocol: "S",
                     distance: sr.distance,
                     active,
+                    as_path: Vec::new(),
+                    local_pref: 100,
+                    med: 0,
                 });
             }
         }
@@ -663,6 +675,9 @@ pub fn compute_routing_summary(lab: &Lab) -> RoutingSummary {
                         protocol: "O",
                         distance: 110,
                         active: true,
+                        as_path: Vec::new(),
+                        local_pref: 100,
+                        med: 0,
                     });
                 }
             }
@@ -672,11 +687,636 @@ pub fn compute_routing_summary(lab: &Lab) -> RoutingSummary {
         }
     }
 
+    // 5. Compute BGP Multi-AS sessions, Loc-RIB best-path selection, and install Be/Bi routes
+    let (bgp_sessions, bgp_rib) = compute_bgp_routes(lab, &mut routes_by_node);
+
     RoutingSummary {
         routes_by_node,
         ospf_adjacencies,
+        bgp_sessions,
+        bgp_rib,
         address_issues,
     }
+}
+
+/// Evaluates a packet against `node`'s ordered Firewall ACL rules and default policy.
+pub fn evaluate_firewall_acl(
+    node: &Node,
+    src_ip: u32,
+    dst_ip: u32,
+    proto: PacketProto,
+    dst_port: Option<u16>,
+) -> FirewallVerdict {
+    for rule in &node.firewall_rules {
+        if !rule.enabled {
+            continue;
+        }
+        let proto_ok = match rule.protocol {
+            FirewallProto::Any => true,
+            FirewallProto::Icmp => proto == PacketProto::Icmp,
+            FirewallProto::Tcp => proto == PacketProto::Tcp,
+            FirewallProto::Udp => proto == PacketProto::Udp,
+        };
+        if !proto_ok {
+            continue;
+        }
+        if let Some(src_s) = rule.src_cidr.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let Some(src_net) = Ipv4Cidr::parse(src_s) else {
+                continue;
+            };
+            if !src_net.contains(src_ip) {
+                continue;
+            }
+        }
+        if let Some(dst_s) = rule.dst_cidr.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let Some(dst_net) = Ipv4Cidr::parse(dst_s) else {
+                continue;
+            };
+            if !dst_net.contains(dst_ip) {
+                continue;
+            }
+        }
+        if let Some(rport) = rule.dst_port {
+            if proto == PacketProto::Icmp || dst_port != Some(rport) {
+                continue;
+            }
+        }
+        return match rule.action {
+            FirewallAction::Allow => FirewallVerdict::AllowRule {
+                rule_id: rule.id,
+                comment: rule.comment.clone(),
+            },
+            FirewallAction::Deny => FirewallVerdict::DenyRule {
+                rule_id: rule.id,
+                comment: rule.comment.clone(),
+            },
+        };
+    }
+    if node.firewall_default_drop {
+        FirewallVerdict::DenyDefault
+    } else {
+        FirewallVerdict::AllowImplicit
+    }
+}
+
+fn node_bgp_router_id(node: &Node) -> String {
+    if let Some(rid) = node.bgp_router_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if parse_ipv4(rid).is_some() {
+            return rid.to_string();
+        }
+    }
+    if let Some(lo) = node.loopback_ip.as_deref().and_then(Ipv4Cidr::parse) {
+        return lo.ip_string();
+    }
+    let highest = node
+        .interfaces
+        .iter()
+        .filter(|i| i.enabled)
+        .filter_map(|i| i.ip_cidr.as_deref().and_then(Ipv4Cidr::parse))
+        .map(|c| c.ip)
+        .max();
+    if let Some(ip) = highest {
+        format_ipv4(ip)
+    } else {
+        format!("0.0.0.{}", node.id & 0xFF)
+    }
+}
+
+fn longest_prefix_route(routes: &[ComputedRoute], dst_ip: u32) -> Option<(&ComputedRoute, u8)> {
+    let mut best: Option<(&ComputedRoute, u8)> = None;
+    for r in routes {
+        if !r.active {
+            continue;
+        }
+        let Some(net) = Ipv4Cidr::parse(&r.dst_cidr) else {
+            continue;
+        };
+        if net.contains(dst_ip) {
+            let better = match best {
+                None => true,
+                Some((prev_r, prev_pref)) => {
+                    net.prefix > prev_pref || (net.prefix == prev_pref && r.distance < prev_r.distance)
+                }
+            };
+            if better {
+                best = Some((r, net.prefix));
+            }
+        }
+    }
+    best
+}
+
+fn bgp_resolve_igp_hop(
+    lab: &Lab,
+    igp_routes: &BTreeMap<u32, Vec<ComputedRoute>>,
+    src_id: u32,
+    dst_ip: u32,
+) -> Option<(String, String, u32)> {
+    // Returns (next_hop_ip_str, egress_iface, local_src_ip)
+    let src_node = lab.node(src_id)?;
+    let routes = igp_routes.get(&src_id)?;
+    let (route, _) = longest_prefix_route(routes, dst_ip)?;
+    let local_ip = src_node
+        .interface(&route.interface)
+        .and_then(|i| i.ip_cidr.as_deref())
+        .and_then(Ipv4Cidr::parse)
+        .map(|c| c.ip)
+        .or_else(|| src_node.loopback_ip.as_deref().and_then(Ipv4Cidr::parse).map(|c| c.ip))
+        .unwrap_or(0);
+    let nh = if route.gateway == "direct" {
+        format_ipv4(dst_ip)
+    } else {
+        route.gateway.clone()
+    };
+    Some((nh, route.interface.clone(), local_ip))
+}
+
+fn bgp_igp_can_reach(
+    lab: &Lab,
+    igp_routes: &BTreeMap<u32, Vec<ComputedRoute>>,
+    src_id: u32,
+    dst_ip: u32,
+) -> bool {
+    let mut cur = src_id;
+    let mut visited = HashSet::new();
+    for _ in 0..16 {
+        let Some(node) = lab.node(cur) else {
+            return false;
+        };
+        if node.state != NodeState::Running || !visited.insert(cur) {
+            return false;
+        }
+        if node_owns_ip(node, dst_ip) {
+            return true;
+        }
+        let Some(routes) = igp_routes.get(&cur) else {
+            return false;
+        };
+        let Some((route, _)) = longest_prefix_route(routes, dst_ip) else {
+            return false;
+        };
+        let nh_ip = if route.gateway == "direct" {
+            dst_ip
+        } else {
+            let Some(ip) = parse_ipv4(&route.gateway) else {
+                return false;
+            };
+            ip
+        };
+        let peers = l2_reachable_l3_peers(lab, cur, &route.interface);
+        let Some((next_id, _, _)) = peers
+            .into_iter()
+            .find(|(pid, _, _)| lab.node(*pid).is_some_and(|p| node_owns_ip(p, nh_ip)))
+        else {
+            return false;
+        };
+        cur = next_id;
+    }
+    false
+}
+
+fn bgp_compare_candidates(a: &BgpRibEntry, b: &BgpRibEntry) -> Ordering {
+    // Lower Ordering::Less means `a` is BETTER than `b` (RFC 4271 deterministic subset).
+    if a.is_local != b.is_local {
+        return if a.is_local { Ordering::Less } else { Ordering::Greater };
+    }
+    if a.local_pref != b.local_pref {
+        return b.local_pref.cmp(&a.local_pref); // higher LOCAL_PREF wins
+    }
+    if a.as_path.len() != b.as_path.len() {
+        return a.as_path.len().cmp(&b.as_path.len()); // shorter AS_PATH wins
+    }
+    if a.as_path.first() == b.as_path.first() && a.med != b.med {
+        return a.med.cmp(&b.med); // lower MED wins when comparing same neighbor AS
+    }
+    if a.is_ebgp != b.is_ebgp {
+        return if a.is_ebgp { Ordering::Less } else { Ordering::Greater }; // eBGP beats iBGP
+    }
+    let rid_a = parse_ipv4(&a.peer_router_id).unwrap_or(u32::MAX);
+    let rid_b = parse_ipv4(&b.peer_router_id).unwrap_or(u32::MAX);
+    rid_a.cmp(&rid_b).then_with(|| a.next_hop.cmp(&b.next_hop))
+}
+
+fn compute_bgp_routes(
+    lab: &Lab,
+    routes_by_node: &mut BTreeMap<u32, Vec<ComputedRoute>>,
+) -> (Vec<BgpSessionStatus>, BTreeMap<u32, Vec<BgpRibEntry>>) {
+    let igp_snapshot = routes_by_node.clone();
+    let mut sessions: Vec<BgpSessionStatus> = Vec::new();
+    let mut rib_by_node: BTreeMap<u32, Vec<BgpRibEntry>> = BTreeMap::new();
+
+    #[derive(Clone)]
+    struct EstEdge {
+        local_id: u32,
+        local_as: u32,
+        local_rid: String,
+        local_ip: u32,
+        peer_id: u32,
+        peer_as: u32,
+        peer_ip: String,
+        peer_local_pref: u32,
+        local_med: u32,
+        is_ebgp: bool,
+        session_idx: usize,
+    }
+
+    let mut edges: Vec<EstEdge> = Vec::new();
+
+    // 1. Discover & validate BGP peering sessions (using BTree ordering via node slice sorted by id)
+    let mut speaker_ids: Vec<u32> = lab
+        .nodes
+        .iter()
+        .filter(|n| n.kind.is_l3_router() && n.bgp_as.is_some())
+        .map(|n| n.id)
+        .collect();
+    speaker_ids.sort();
+
+    for &uid in &speaker_ids {
+        let Some(u) = lab.node(uid) else {
+            continue;
+        };
+        let Some(u_as) = u.bgp_as else {
+            continue;
+        };
+        let u_rid = node_bgp_router_id(u);
+        for nbr in &u.bgp_neighbors {
+            if !nbr.enabled {
+                continue;
+            }
+            let is_ebgp = nbr.remote_as != u_as;
+            let Some(peer_ip_u32) = parse_ipv4(&nbr.peer_ip) else {
+                sessions.push(BgpSessionStatus {
+                    local_node: uid,
+                    local_as: u_as,
+                    peer_node: None,
+                    peer_ip: nbr.peer_ip.clone(),
+                    remote_as: nbr.remote_as,
+                    is_ebgp,
+                    state: "Idle (Bad IP)".to_string(),
+                    established: false,
+                    prefixes_received: 0,
+                });
+                continue;
+            };
+            if u.state != NodeState::Running {
+                sessions.push(BgpSessionStatus {
+                    local_node: uid,
+                    local_as: u_as,
+                    peer_node: None,
+                    peer_ip: nbr.peer_ip.clone(),
+                    remote_as: nbr.remote_as,
+                    is_ebgp,
+                    state: "Idle (Down)".to_string(),
+                    established: false,
+                    prefixes_received: 0,
+                });
+                continue;
+            }
+            let peer_opt = lab
+                .nodes
+                .iter()
+                .find(|n| n.kind.is_l3_router() && n.id != uid && node_owns_ip(n, peer_ip_u32));
+            let Some(v) = peer_opt else {
+                sessions.push(BgpSessionStatus {
+                    local_node: uid,
+                    local_as: u_as,
+                    peer_node: None,
+                    peer_ip: nbr.peer_ip.clone(),
+                    remote_as: nbr.remote_as,
+                    is_ebgp,
+                    state: "Idle (Peer Missing)".to_string(),
+                    established: false,
+                    prefixes_received: 0,
+                });
+                continue;
+            };
+            if v.state != NodeState::Running {
+                sessions.push(BgpSessionStatus {
+                    local_node: uid,
+                    local_as: u_as,
+                    peer_node: Some(v.id),
+                    peer_ip: nbr.peer_ip.clone(),
+                    remote_as: nbr.remote_as,
+                    is_ebgp,
+                    state: "Idle (Peer Down)".to_string(),
+                    established: false,
+                    prefixes_received: 0,
+                });
+                continue;
+            }
+            if v.bgp_as != Some(nbr.remote_as) {
+                sessions.push(BgpSessionStatus {
+                    local_node: uid,
+                    local_as: u_as,
+                    peer_node: Some(v.id),
+                    peer_ip: nbr.peer_ip.clone(),
+                    remote_as: nbr.remote_as,
+                    is_ebgp,
+                    state: "Idle (AS Mismatch)".to_string(),
+                    established: false,
+                    prefixes_received: 0,
+                });
+                continue;
+            }
+            let reciprocal = v.bgp_neighbors.iter().find(|vn| {
+                vn.enabled
+                    && vn.remote_as == u_as
+                    && parse_ipv4(&vn.peer_ip).is_some_and(|ip| node_owns_ip(u, ip))
+            });
+            let Some(v_nbr) = reciprocal else {
+                sessions.push(BgpSessionStatus {
+                    local_node: uid,
+                    local_as: u_as,
+                    peer_node: Some(v.id),
+                    peer_ip: nbr.peer_ip.clone(),
+                    remote_as: nbr.remote_as,
+                    is_ebgp,
+                    state: "Active (No Peer Config)".to_string(),
+                    established: false,
+                    prefixes_received: 0,
+                });
+                continue;
+            };
+            if !bgp_igp_can_reach(lab, &igp_snapshot, uid, peer_ip_u32) {
+                sessions.push(BgpSessionStatus {
+                    local_node: uid,
+                    local_as: u_as,
+                    peer_node: Some(v.id),
+                    peer_ip: nbr.peer_ip.clone(),
+                    remote_as: nbr.remote_as,
+                    is_ebgp,
+                    state: "Idle (No Route)".to_string(),
+                    established: false,
+                    prefixes_received: 0,
+                });
+                continue;
+            }
+            let local_ip = bgp_resolve_igp_hop(lab, &igp_snapshot, uid, peer_ip_u32)
+                .map(|(_, _, lip)| lip)
+                .or_else(|| parse_ipv4(&v_nbr.peer_ip))
+                .unwrap_or(0);
+            let acl_u = evaluate_firewall_acl(u, peer_ip_u32, local_ip, PacketProto::Tcp, Some(179));
+            let acl_v = evaluate_firewall_acl(v, local_ip, peer_ip_u32, PacketProto::Tcp, Some(179));
+            if !acl_u.is_allowed() || !acl_v.is_allowed() {
+                sessions.push(BgpSessionStatus {
+                    local_node: uid,
+                    local_as: u_as,
+                    peer_node: Some(v.id),
+                    peer_ip: nbr.peer_ip.clone(),
+                    remote_as: nbr.remote_as,
+                    is_ebgp,
+                    state: "Idle (TCP/179 Blocked)".to_string(),
+                    established: false,
+                    prefixes_received: 0,
+                });
+                continue;
+            }
+            let s_idx = sessions.len();
+            sessions.push(BgpSessionStatus {
+                local_node: uid,
+                local_as: u_as,
+                peer_node: Some(v.id),
+                peer_ip: nbr.peer_ip.clone(),
+                remote_as: nbr.remote_as,
+                is_ebgp,
+                state: "Established".to_string(),
+                established: true,
+                prefixes_received: 0,
+            });
+            edges.push(EstEdge {
+                local_id: uid,
+                local_as: u_as,
+                local_rid: u_rid.clone(),
+                local_ip,
+                peer_id: v.id,
+                peer_as: nbr.remote_as,
+                peer_ip: nbr.peer_ip.clone(),
+                peer_local_pref: nbr.local_pref,
+                local_med: v_nbr.med,
+                is_ebgp,
+                session_idx: s_idx,
+            });
+        }
+    }
+
+    if speaker_ids.is_empty() {
+        return (sessions, rib_by_node);
+    }
+
+    // 2. Seed Loc-RIB with local originated prefixes
+    let mut locals_by_node: BTreeMap<u32, Vec<BgpRibEntry>> = BTreeMap::new();
+    for &nid in &speaker_ids {
+        let Some(node) = lab.node(nid) else {
+            continue;
+        };
+        if node.state != NodeState::Running {
+            continue;
+        }
+        let rid = node_bgp_router_id(node);
+        let mut prefixes: Vec<String> = Vec::new();
+        if !node.bgp_networks.is_empty() {
+            for p in &node.bgp_networks {
+                if let Some(c) = Ipv4Cidr::parse(p) {
+                    prefixes.push(c.network_string());
+                }
+            }
+        } else {
+            // Auto-originate active connected & loopback prefixes when no explicit networks are listed
+            if let Some(lo) = node.loopback_ip.as_deref().and_then(Ipv4Cidr::parse) {
+                prefixes.push(lo.network_string());
+            }
+            for iface in &node.interfaces {
+                if iface.enabled && is_interface_linked_up(lab, nid, &iface.name) {
+                    if let Some(c) = iface.ip_cidr.as_deref().and_then(Ipv4Cidr::parse) {
+                        prefixes.push(c.network_string());
+                    }
+                }
+            }
+        }
+        prefixes.sort();
+        prefixes.dedup();
+        let entries: Vec<BgpRibEntry> = prefixes
+            .into_iter()
+            .map(|prefix| BgpRibEntry {
+                prefix,
+                next_hop: "0.0.0.0".to_string(),
+                interface: "local".to_string(),
+                as_path: Vec::new(),
+                local_pref: 100,
+                med: 0,
+                is_ebgp: false,
+                is_local: true,
+                best: true,
+                peer_router_id: rid.clone(),
+            })
+            .collect();
+        locals_by_node.insert(nid, entries);
+    }
+
+    // 3. Iterative path-vector propagation (max 16 rounds, strictly deterministic BTreeMap)
+    let mut best_by_node: BTreeMap<u32, BTreeMap<String, BgpRibEntry>> = BTreeMap::new();
+    for (&nid, entries) in &locals_by_node {
+        let map = best_by_node.entry(nid).or_default();
+        for e in entries {
+            map.insert(e.prefix.clone(), e.clone());
+        }
+    }
+
+    // Map reverse edge lookup (receiver, sender) -> receiver's configured local_pref / session_idx
+    let mut recv_cfg: BTreeMap<(u32, u32), (u32, usize)> = BTreeMap::new();
+    for e in &edges {
+        recv_cfg.insert((e.local_id, e.peer_id), (e.peer_local_pref, e.session_idx));
+    }
+
+    let mut final_all_candidates: BTreeMap<u32, Vec<BgpRibEntry>> = BTreeMap::new();
+
+    for _round in 0..16 {
+        let mut candidates_by_node: BTreeMap<u32, Vec<BgpRibEntry>> = locals_by_node.clone();
+        let mut rx_counts: BTreeMap<usize, usize> = BTreeMap::new();
+
+        for edge in &edges {
+            let Some(u_best) = best_by_node.get(&edge.local_id) else {
+                continue;
+            };
+            let (v_local_pref, v_session_idx) = recv_cfg
+                .get(&(edge.peer_id, edge.local_id))
+                .copied()
+                .unwrap_or((100, edge.session_idx));
+            let Some(peer_ip_u32) = parse_ipv4(&edge.peer_ip) else {
+                continue;
+            };
+            // Determine egress interface on receiver `v` toward `edge.local_ip`
+            let v_hop = bgp_resolve_igp_hop(lab, &igp_snapshot, edge.peer_id, edge.local_ip);
+            let Some((v_gw_to_u, v_out_if, _)) = v_hop else {
+                continue;
+            };
+            let _ = peer_ip_u32;
+
+            for route in u_best.values() {
+                // iBGP split-horizon: never re-advertise an iBGP-learned route to another iBGP peer
+                if !edge.is_ebgp && !route.is_local && !route.is_ebgp {
+                    continue;
+                }
+                // AS_PATH loop prevention on eBGP (and safety check for own AS)
+                if edge.is_ebgp && route.as_path.contains(&edge.peer_as) {
+                    continue;
+                }
+                let mut next_path = route.as_path.clone();
+                let (next_nh, next_if, next_lp, next_med) = if edge.is_ebgp {
+                    next_path.insert(0, edge.local_as);
+                    (
+                        format_ipv4(edge.local_ip),
+                        v_out_if.clone(),
+                        v_local_pref,
+                        edge.local_med,
+                    )
+                } else {
+                    // iBGP preserves AS_PATH, LOCAL_PREF, MED, and resolves recursive next-hop via IGP
+                    let rec_nh = if route.is_local {
+                        format_ipv4(edge.local_ip)
+                    } else {
+                        route.next_hop.clone()
+                    };
+                    let rec_ip = parse_ipv4(&rec_nh).unwrap_or(edge.local_ip);
+                    let (res_gw, res_if) = bgp_resolve_igp_hop(lab, &igp_snapshot, edge.peer_id, rec_ip)
+                        .map(|(g, i, _)| (g, i))
+                        .unwrap_or_else(|| (v_gw_to_u.clone(), v_out_if.clone()));
+                    (res_gw, res_if, route.local_pref, route.med)
+                };
+
+                *rx_counts.entry(v_session_idx).or_insert(0) += 1;
+                candidates_by_node
+                    .entry(edge.peer_id)
+                    .or_default()
+                    .push(BgpRibEntry {
+                        prefix: route.prefix.clone(),
+                        next_hop: next_nh,
+                        interface: next_if,
+                        as_path: next_path,
+                        local_pref: next_lp,
+                        med: next_med,
+                        is_ebgp: edge.is_ebgp,
+                        is_local: false,
+                        best: false,
+                        peer_router_id: edge.local_rid.clone(),
+                    });
+            }
+        }
+
+        let mut next_best_by_node: BTreeMap<u32, BTreeMap<String, BgpRibEntry>> = BTreeMap::new();
+        for (&nid, list) in &mut candidates_by_node {
+            let mut winners: BTreeMap<String, usize> = BTreeMap::new();
+            for (idx, cand) in list.iter().enumerate() {
+                let replace = match winners.get(&cand.prefix) {
+                    None => true,
+                    Some(&prev_idx) => bgp_compare_candidates(cand, &list[prev_idx]) == Ordering::Less,
+                };
+                if replace {
+                    winners.insert(cand.prefix.clone(), idx);
+                }
+            }
+            for &win_idx in winners.values() {
+                list[win_idx].best = true;
+                let w = list[win_idx].clone();
+                next_best_by_node.entry(nid).or_default().insert(w.prefix.clone(), w);
+            }
+        }
+
+        for (idx, sess) in sessions.iter_mut().enumerate() {
+            sess.prefixes_received = rx_counts.get(&idx).copied().unwrap_or(0);
+        }
+
+        let converged = next_best_by_node.len() == best_by_node.len()
+            && next_best_by_node.iter().all(|(nid, map)| {
+                let Some(prev) = best_by_node.get(nid) else {
+                    return false;
+                };
+                map.len() == prev.len()
+                    && map.iter().all(|(p, e)| {
+                        prev.get(p).is_some_and(|pe| {
+                            pe.next_hop == e.next_hop
+                                && pe.as_path == e.as_path
+                                && pe.local_pref == e.local_pref
+                                && pe.is_ebgp == e.is_ebgp
+                        })
+                    })
+            });
+        best_by_node = next_best_by_node;
+        final_all_candidates = candidates_by_node;
+        if converged {
+            break;
+        }
+    }
+
+    // 4. Sort Loc-RIB entries and install non-local best BGP routes into `routes_by_node`
+    for (nid, mut entries) in final_all_candidates {
+        entries.sort_by(|a, b| {
+            a.prefix
+                .cmp(&b.prefix)
+                .then_with(|| b.best.cmp(&a.best))
+                .then_with(|| bgp_compare_candidates(a, b))
+        });
+        let target_table = routes_by_node.entry(nid).or_default();
+        for e in &entries {
+            if !e.best || e.is_local {
+                continue;
+            }
+            target_table.push(ComputedRoute {
+                dst_cidr: e.prefix.clone(),
+                gateway: e.next_hop.clone(),
+                interface: e.interface.clone(),
+                protocol: if e.is_ebgp { "Be" } else { "Bi" },
+                distance: if e.is_ebgp { 20 } else { 200 },
+                active: true,
+                as_path: e.as_path.clone(),
+                local_pref: e.local_pref,
+                med: e.med,
+            });
+        }
+        rib_by_node.insert(nid, entries);
+    }
+
+    (sessions, rib_by_node)
 }
 
 fn resolve_gateway_egress(lab: &Lab, node: &Node, gw: &str) -> (String, bool) {
@@ -697,7 +1337,151 @@ fn resolve_gateway_egress(lab: &Lab, node: &Node, gw: &str) -> (String, bool) {
     ("unreachable".to_string(), false)
 }
 
-/// Resolve a target string (either node name or IPv4 address) to (target_ip, display_name).
+/// Resolves `query` against the nearest reachable running internal DNS server (honoring UDP/53 ACLs).
+pub fn resolve_dns_for_node(
+    lab: &Lab,
+    summary: &RoutingSummary,
+    from_id: u32,
+    query: &str,
+) -> DnsResolutionResult {
+    let q = query.trim().trim_end_matches('.').to_string();
+    if let Some(ip) = parse_ipv4(&q) {
+        return DnsResolutionResult {
+            query: q,
+            resolved_ip: Some(format_ipv4(ip)),
+            server_name: None,
+            server_ip: None,
+            cname_chain: Vec::new(),
+            error: None,
+        };
+    }
+
+    let dns_servers: Vec<&Node> = lab
+        .nodes
+        .iter()
+        .filter(|n| n.dns_enabled && n.state == NodeState::Running)
+        .collect();
+    if dns_servers.is_empty() {
+        return DnsResolutionResult {
+            query: q,
+            resolved_ip: None,
+            server_name: None,
+            server_ip: None,
+            cname_chain: Vec::new(),
+            error: Some("No internal DNS server enabled in this lab.".to_string()),
+        };
+    }
+
+    // Prefer the DNS server matching any connected DHCP server's `dhcp_dns_server` setting
+    let preferred_ip: Option<u32> = lab
+        .node(from_id)
+        .and_then(|src| src.interfaces.first())
+        .and_then(|iface| {
+            l2_reachable_l3_peers(lab, from_id, &iface.name)
+                .into_iter()
+                .find_map(|(pid, _, _)| {
+                    lab.node(pid)
+                        .filter(|n| n.dhcp_server)
+                        .and_then(|n| n.dhcp_dns_server.as_deref())
+                        .and_then(parse_ipv4)
+                })
+        });
+
+    let mut ordered: Vec<&Node> = dns_servers;
+    if let Some(pip) = preferred_ip {
+        ordered.sort_by_key(|n| if node_owns_ip(n, pip) { 0 } else { 1 });
+    }
+
+    let mut last_err = None;
+    for srv in ordered {
+        let Some(srv_ip_str) = srv.first_ip() else {
+            continue;
+        };
+        let Some(srv_ip) = parse_ipv4(&srv_ip_str) else {
+            continue;
+        };
+        let (_, _, reached, _, _, _) =
+            trace_packet_path_detailed(lab, summary, from_id, srv_ip, PacketProto::Udp, Some(53));
+        if !reached && srv.id != from_id {
+            last_err = Some(format!(
+                "DNS query to {} ({}:53/UDP) blocked by ACL or unreachable",
+                srv.name, srv_ip_str
+            ));
+            continue;
+        }
+
+        // Follow CNAME chains up to 4 hops inside static records
+        let mut cur_name = q.to_ascii_lowercase();
+        let mut cname_chain = Vec::new();
+        for _ in 0..4 {
+            let rec = srv
+                .dns_records
+                .iter()
+                .find(|r| r.hostname.trim().trim_end_matches('.').eq_ignore_ascii_case(&cur_name));
+            let Some(rec) = rec else {
+                break;
+            };
+            if rec.record_type.eq_ignore_ascii_case("CNAME") {
+                let target_alias = rec.ip.trim().trim_end_matches('.').to_string();
+                cname_chain.push(format!("{cur_name} -> {target_alias}"));
+                cur_name = target_alias.to_ascii_lowercase();
+            } else if let Some(ip) = parse_ipv4(&rec.ip) {
+                return DnsResolutionResult {
+                    query: q,
+                    resolved_ip: Some(format_ipv4(ip)),
+                    server_name: Some(srv.name.clone()),
+                    server_ip: Some(srv_ip_str),
+                    cname_chain,
+                    error: None,
+                };
+            } else {
+                break;
+            }
+        }
+
+        // Auto-answer `<node>.local` / `<node>.lab` / `<node>` if node is running
+        let stripped = cur_name
+            .strip_suffix(".local")
+            .or_else(|| cur_name.strip_suffix(".lab"))
+            .unwrap_or(&cur_name);
+        if let Some(matched) = lab
+            .nodes
+            .iter()
+            .find(|n| n.name.eq_ignore_ascii_case(stripped) && n.first_ip().is_some())
+        {
+            if let Some(ip) = matched.first_ip() {
+                return DnsResolutionResult {
+                    query: q,
+                    resolved_ip: Some(ip),
+                    server_name: Some(srv.name.clone()),
+                    server_ip: Some(srv_ip_str),
+                    cname_chain,
+                    error: None,
+                };
+            }
+        }
+
+        return DnsResolutionResult {
+            query: q,
+            resolved_ip: None,
+            server_name: Some(srv.name.clone()),
+            server_ip: Some(srv_ip_str.clone()),
+            cname_chain,
+            error: Some(format!("NXDOMAIN from {} ({})", srv.name, srv_ip_str)),
+        };
+    }
+
+    DnsResolutionResult {
+        query: q,
+        resolved_ip: None,
+        server_name: None,
+        server_ip: None,
+        cname_chain: Vec::new(),
+        error: Some(last_err.unwrap_or_else(|| "No reachable DNS server.".to_string())),
+    }
+}
+
+/// Resolve a target string (IPv4, DNS hostname, or node name) to (target_ip, display_name).
 pub fn resolve_target(lab: &Lab, from_id: u32, target: &str) -> Option<(u32, String)> {
     let trimmed = target.trim();
     if let Some(ip) = parse_ipv4(trimmed) {
@@ -708,6 +1492,21 @@ pub fn resolve_target(lab: &Lab, from_id: u32, target: &str) -> Option<(u32, Str
             .map(|n| n.name.clone())
             .unwrap_or_else(|| trimmed.to_string());
         return Some((ip, name));
+    }
+    if lab.nodes.iter().any(|n| n.dns_enabled && n.state == NodeState::Running) {
+        let summary = compute_routing_summary(lab);
+        let res = resolve_dns_for_node(lab, &summary, from_id, trimmed);
+        if let Some(ip_s) = res.resolved_ip {
+            if let Some(ip) = parse_ipv4(&ip_s) {
+                let disp = lab
+                    .nodes
+                    .iter()
+                    .find(|n| node_owns_ip(n, ip))
+                    .map(|n| n.name.clone())
+                    .unwrap_or_else(|| trimmed.to_string());
+                return Some((ip, disp));
+            }
+        }
     }
     let target_node = lab.node_by_name(trimmed)?;
     if target_node.kind == NodeKind::Internet {
@@ -752,7 +1551,7 @@ fn node_owns_ip(node: &Node, ip: u32) -> bool {
 /// Trace hop-by-hop L3 packet forwarding from `src_node_id` to `dst_ip`.
 pub fn trace_packet_path(lab: &Lab, summary: &RoutingSummary, src_node_id: u32, dst_ip: u32) -> (Vec<PingHop>, Vec<u32>, bool, f32) {
     let (hops, path_links, reached, loss_prob, _src_ip, _jitter) =
-        trace_packet_path_detailed(lab, summary, src_node_id, dst_ip);
+        trace_packet_path_detailed(lab, summary, src_node_id, dst_ip, PacketProto::Icmp, None);
     (hops, path_links, reached, loss_prob)
 }
 
@@ -761,6 +1560,8 @@ fn trace_packet_path_detailed(
     summary: &RoutingSummary,
     src_node_id: u32,
     dst_ip: u32,
+    proto: PacketProto,
+    dst_port: Option<u16>,
 ) -> (Vec<PingHop>, Vec<u32>, bool, f32, Option<u32>, f32) {
     let mut hops = Vec::new();
     let mut path_links = Vec::new();
@@ -769,7 +1570,10 @@ fn trace_packet_path_detailed(
     let mut cumulative_rtt = 0.0f32;
     let mut cumulative_jitter = 0.0f32;
     let mut loss_prob = 0.0f32;
-    let mut packet_src_ip: Option<u32> = None;
+    let mut packet_src_ip: Option<u32> = lab
+        .node(src_node_id)
+        .and_then(|n| n.first_ip())
+        .and_then(|s| parse_ipv4(&s));
     let mut nat_translated = false;
 
     for _ttl in 0..16 {
@@ -782,6 +1586,13 @@ fn trace_packet_path_detailed(
         if !visited.insert(current_id) {
             break; // routing loop protection
         }
+        if current_id != src_node_id {
+            let eff_src = packet_src_ip.unwrap_or(0);
+            let verdict = evaluate_firewall_acl(curr, eff_src, dst_ip, proto, dst_port);
+            if !verdict.is_allowed() {
+                break;
+            }
+        }
         if node_owns_ip(curr, dst_ip) {
             return (hops, path_links, true, loss_prob, packet_src_ip, cumulative_jitter);
         }
@@ -790,28 +1601,7 @@ fn trace_packet_path_detailed(
         let Some(routes) = summary.routes_by_node.get(&current_id) else {
             break;
         };
-        let mut best_route: Option<(&ComputedRoute, u8)> = None;
-        for r in routes {
-            if !r.active {
-                continue;
-            }
-            let Some(net) = Ipv4Cidr::parse(&r.dst_cidr) else {
-                continue;
-            };
-            if net.contains(dst_ip) {
-                let better = match best_route {
-                    None => true,
-                    Some((prev_r, prev_pref)) => {
-                        net.prefix > prev_pref || (net.prefix == prev_pref && r.distance < prev_r.distance)
-                    }
-                };
-                if better {
-                    best_route = Some((r, net.prefix));
-                }
-            }
-        }
-
-        let Some((route, _)) = best_route else {
+        let Some((route, _)) = longest_prefix_route(routes, dst_ip) else {
             break; // No route to host
         };
 
@@ -905,6 +1695,502 @@ fn trace_packet_path_detailed(
     (hops, path_links, false, loss_prob, packet_src_ip, cumulative_jitter)
 }
 
+/// Generates a rich hop-by-hop diagnostic trace for the Packet Flow Debugger UI.
+pub fn trace_packet_flow(
+    lab: &Lab,
+    src_node_id: u32,
+    raw_target: &str,
+    proto: PacketProto,
+    dst_port: Option<u16>,
+) -> PacketFlowReport {
+    let summary = compute_routing_summary(lab);
+    let src_name = lab
+        .node(src_node_id)
+        .map(|n| n.name.clone())
+        .unwrap_or_else(|| "?".to_string());
+    let mut src_ip_u32 = lab
+        .node(src_node_id)
+        .and_then(|n| n.first_ip())
+        .and_then(|s| parse_ipv4(&s))
+        .unwrap_or(0);
+    let mut steps: Vec<PacketFlowStep> = Vec::new();
+    let mut path_links: Vec<u32> = Vec::new();
+    let target_trim = raw_target.trim();
+
+    let dst_ip: u32 = if let Some(ip) = parse_ipv4(target_trim) {
+        ip
+    } else {
+        let has_dns = lab
+            .nodes
+            .iter()
+            .any(|n| n.dns_enabled && n.state == NodeState::Running);
+        if has_dns {
+            let dns_res = resolve_dns_for_node(lab, &summary, src_node_id, target_trim);
+            if let Some(ip_s) = dns_res.resolved_ip.as_deref() {
+                let cname_note = if dns_res.cname_chain.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", dns_res.cname_chain.join(", "))
+                };
+                steps.push(PacketFlowStep {
+                    hop_index: 0,
+                    node_id: src_node_id,
+                    node_name: dns_res.server_name.clone().unwrap_or_else(|| "DNS".to_string()),
+                    stage: "DNS".to_string(),
+                    detail: format!("Resolved '{target_trim}' -> {ip_s}{cname_note}"),
+                    route_info: dns_res.server_ip.map(|s| format!("UDP/53 @ {s}")),
+                    acl_verdict: Some(FirewallVerdict::AllowImplicit),
+                    nat_note: None,
+                    rtt_ms: 0.8,
+                    is_drop: false,
+                });
+                parse_ipv4(ip_s).unwrap_or_default()
+            } else if let Some((fallback_ip, fallback_name)) = lab
+                .node_by_name(target_trim)
+                .and_then(|n| {
+                    if n.kind == NodeKind::Internet {
+                        Some((parse_ipv4("8.8.8.8")?, n.name.clone()))
+                    } else {
+                        Some((parse_ipv4(&n.first_ip()?)?, n.name.clone()))
+                    }
+                })
+            {
+                steps.push(PacketFlowStep {
+                    hop_index: 0,
+                    node_id: src_node_id,
+                    node_name: "DNS".to_string(),
+                    stage: "DNS".to_string(),
+                    detail: format!(
+                        "{} — fell back to canvas node '{fallback_name}' ({})",
+                        dns_res.error.unwrap_or_else(|| "Lookup failed".to_string()),
+                        format_ipv4(fallback_ip)
+                    ),
+                    route_info: None,
+                    acl_verdict: None,
+                    nat_note: None,
+                    rtt_ms: 0.0,
+                    is_drop: false,
+                });
+                fallback_ip
+            } else {
+                let err_msg = dns_res.error.unwrap_or_else(|| "DNS resolution failed".to_string());
+                steps.push(PacketFlowStep {
+                    hop_index: 0,
+                    node_id: src_node_id,
+                    node_name: "DNS".to_string(),
+                    stage: "Drop".to_string(),
+                    detail: err_msg.clone(),
+                    route_info: None,
+                    acl_verdict: None,
+                    nat_note: None,
+                    rtt_ms: 0.0,
+                    is_drop: true,
+                });
+                return PacketFlowReport {
+                    src_node_id,
+                    src_name,
+                    src_ip: format_ipv4(src_ip_u32),
+                    raw_target: target_trim.to_string(),
+                    resolved_ip: None,
+                    proto,
+                    dst_port,
+                    delivered: false,
+                    reverse_ok: false,
+                    verdict_title: "DROPPED (DNS)".to_string(),
+                    verdict_detail: err_msg,
+                    total_rtt_ms: 0.0,
+                    path_links,
+                    steps,
+                };
+            }
+        } else if let Some((ip, _)) = resolve_target(lab, src_node_id, target_trim) {
+            ip
+        } else {
+            return PacketFlowReport {
+                src_node_id,
+                src_name,
+                src_ip: format_ipv4(src_ip_u32),
+                raw_target: target_trim.to_string(),
+                resolved_ip: None,
+                proto,
+                dst_port,
+                delivered: false,
+                reverse_ok: false,
+                verdict_title: "UNRESOLVED".to_string(),
+                verdict_detail: format!("Cannot resolve target '{target_trim}'"),
+                total_rtt_ms: 0.0,
+                path_links,
+                steps,
+            };
+        }
+    };
+
+    let dst_ip_str = format_ipv4(dst_ip);
+    let mut visited = HashSet::new();
+    let mut current_id = src_node_id;
+    let mut cumulative_rtt = 0.0f32;
+    let mut nat_translated = false;
+    let mut hop_idx = 1usize;
+    let mut delivered = false;
+    let mut drop_reason = String::new();
+    let mut reached_node_id: Option<u32> = None;
+
+    for _ttl in 0..16 {
+        let Some(curr) = lab.node(current_id) else {
+            drop_reason = "Node missing from topology".to_string();
+            break;
+        };
+        if curr.state != NodeState::Running {
+            steps.push(PacketFlowStep {
+                hop_index: hop_idx,
+                node_id: curr.id,
+                node_name: curr.name.clone(),
+                stage: "Drop".to_string(),
+                detail: "Device is powered off".to_string(),
+                route_info: None,
+                acl_verdict: None,
+                nat_note: None,
+                rtt_ms: cumulative_rtt,
+                is_drop: true,
+            });
+            drop_reason = format!("{} is powered off", curr.name);
+            break;
+        }
+        if !visited.insert(current_id) {
+            steps.push(PacketFlowStep {
+                hop_index: hop_idx,
+                node_id: curr.id,
+                node_name: curr.name.clone(),
+                stage: "Drop".to_string(),
+                detail: "TTL expired — routing loop detected".to_string(),
+                route_info: None,
+                acl_verdict: None,
+                nat_note: None,
+                rtt_ms: cumulative_rtt,
+                is_drop: true,
+            });
+            drop_reason = format!("Routing loop at {}", curr.name);
+            break;
+        }
+
+        // Firewall ACL check on every hop after source
+        if current_id != src_node_id {
+            let verdict = evaluate_firewall_acl(curr, src_ip_u32, dst_ip, proto, dst_port);
+            if !verdict.is_allowed() {
+                drop_reason = format!("Blocked at {} by {}", curr.name, verdict.summary());
+                steps.push(PacketFlowStep {
+                    hop_index: hop_idx,
+                    node_id: curr.id,
+                    node_name: curr.name.clone(),
+                    stage: "Drop".to_string(),
+                    detail: format!(
+                        "{}{} {} -> {} blocked by Firewall ACL",
+                        proto.label(),
+                        dst_port.map(|p| format!("/{p}")).unwrap_or_default(),
+                        format_ipv4(src_ip_u32),
+                        dst_ip_str
+                    ),
+                    route_info: None,
+                    acl_verdict: Some(verdict),
+                    nat_note: None,
+                    rtt_ms: cumulative_rtt,
+                    is_drop: true,
+                });
+                break;
+            }
+            if matches!(verdict, FirewallVerdict::AllowRule { .. }) || !curr.firewall_rules.is_empty() {
+                steps.push(PacketFlowStep {
+                    hop_index: hop_idx,
+                    node_id: curr.id,
+                    node_name: curr.name.clone(),
+                    stage: "Firewall ACL".to_string(),
+                    detail: format!(
+                        "Permitted {}{} packet",
+                        proto.label(),
+                        dst_port.map(|p| format!("/{p}")).unwrap_or_default()
+                    ),
+                    route_info: None,
+                    acl_verdict: Some(verdict),
+                    nat_note: None,
+                    rtt_ms: cumulative_rtt,
+                    is_drop: false,
+                });
+                hop_idx += 1;
+            }
+        }
+
+        if node_owns_ip(curr, dst_ip) {
+            steps.push(PacketFlowStep {
+                hop_index: hop_idx,
+                node_id: curr.id,
+                node_name: curr.name.clone(),
+                stage: "Deliver".to_string(),
+                detail: format!("Delivered to {} ({dst_ip_str})", curr.name),
+                route_info: None,
+                acl_verdict: None,
+                nat_note: None,
+                rtt_ms: cumulative_rtt,
+                is_drop: false,
+            });
+            delivered = true;
+            reached_node_id = Some(curr.id);
+            break;
+        }
+
+        let Some(routes) = summary.routes_by_node.get(&current_id) else {
+            drop_reason = format!("No routing table on {}", curr.name);
+            break;
+        };
+        let Some((route, _)) = longest_prefix_route(routes, dst_ip) else {
+            drop_reason = format!("No route to {dst_ip_str} on {}", curr.name);
+            steps.push(PacketFlowStep {
+                hop_index: hop_idx,
+                node_id: curr.id,
+                node_name: curr.name.clone(),
+                stage: "Drop".to_string(),
+                detail: format!("No matching route for {dst_ip_str}"),
+                route_info: None,
+                acl_verdict: None,
+                nat_note: None,
+                rtt_ms: cumulative_rtt,
+                is_drop: true,
+            });
+            break;
+        };
+
+        if current_id == src_node_id {
+            if let Some(ip) = curr
+                .interface(&route.interface)
+                .and_then(|i| i.ip_cidr.as_deref())
+                .and_then(Ipv4Cidr::parse)
+                .map(|c| c.ip)
+            {
+                src_ip_u32 = ip;
+            }
+        }
+
+        let as_note = if route.as_path.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " AS[{}]",
+                route
+                    .as_path
+                    .iter()
+                    .map(|a| a.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
+        };
+        let route_desc = format!(
+            "[{}] {} via {} out {}{}",
+            route.protocol, route.dst_cidr, route.gateway, route.interface, as_note
+        );
+        let mut nat_note = None;
+        if curr.nat_masquerade {
+            nat_translated = true;
+            let egress_ip = curr
+                .interface(&route.interface)
+                .and_then(|i| i.ip_cidr.as_deref())
+                .and_then(Ipv4Cidr::parse)
+                .map(|c| c.ip_string())
+                .unwrap_or_else(|| "egress".to_string());
+            nat_note = Some(format!("NAT MASQ {} -> {egress_ip}", format_ipv4(src_ip_u32)));
+        }
+
+        steps.push(PacketFlowStep {
+            hop_index: hop_idx,
+            node_id: curr.id,
+            node_name: curr.name.clone(),
+            stage: if curr.nat_masquerade { "NAT" } else { "L3 Route" }.to_string(),
+            detail: format!("Forwarded out {}", route.interface),
+            route_info: Some(route_desc),
+            acl_verdict: None,
+            nat_note,
+            rtt_ms: cumulative_rtt,
+            is_drop: false,
+        });
+        hop_idx += 1;
+
+        let next_hop_ip = if route.gateway == "direct" {
+            dst_ip
+        } else {
+            match parse_ipv4(&route.gateway) {
+                Some(ip) => ip,
+                None => {
+                    drop_reason = format!("Invalid gateway '{}'", route.gateway);
+                    break;
+                }
+            }
+        };
+
+        let peers = l2_reachable_l3_peers(lab, current_id, &route.interface);
+        let mut matched_peer: Option<(u32, Vec<u32>, bool)> = None;
+        for (pid, _pport, links) in &peers {
+            let Some(pnode) = lab.node(*pid) else {
+                continue;
+            };
+            if node_owns_ip(pnode, next_hop_ip) {
+                matched_peer = Some((*pid, links.clone(), false));
+                break;
+            }
+            if pnode.kind == NodeKind::Internet {
+                let dst_non_public = is_non_public_ipv4(dst_ip);
+                let src_is_private = is_non_public_ipv4(src_ip_u32);
+                if (!dst_non_public || dst_ip == next_hop_ip) && (!src_is_private || nat_translated) {
+                    matched_peer = Some((*pid, links.clone(), true));
+                    break;
+                }
+            }
+        }
+        let Some((next_id, hop_links, reached_inet)) = matched_peer else {
+            drop_reason = format!(
+                "Next-hop {} unreachable on {} (ARP/VLAN/NAT issue)",
+                format_ipv4(next_hop_ip),
+                route.interface
+            );
+            steps.push(PacketFlowStep {
+                hop_index: hop_idx,
+                node_id: curr.id,
+                node_name: curr.name.clone(),
+                stage: "Drop".to_string(),
+                detail: drop_reason.clone(),
+                route_info: None,
+                acl_verdict: None,
+                nat_note: None,
+                rtt_ms: cumulative_rtt,
+                is_drop: true,
+            });
+            break;
+        };
+
+        // Record intermediate L2 Switches traversed on this segment
+        for lid in &hop_links {
+            path_links.push(*lid);
+            if let Some(l) = lab.link(*lid) {
+                cumulative_rtt += (l.impairment.delay_ms as f32) * 2.0 + 0.4;
+                for (sw_id, sw_port) in [(l.a_node, &l.a_port), (l.b_node, &l.b_port)] {
+                    if let Some(sw) = lab.node(sw_id) {
+                        if sw.kind == NodeKind::Switch {
+                            let tag = sw
+                                .interface(sw_port)
+                                .map(|i| {
+                                    if i.vlan_tagged {
+                                        match i.vlan_id {
+                                            Some(v) => format!("Trunk VLAN {v}"),
+                                            None => "Trunk ALL".to_string(),
+                                        }
+                                    } else {
+                                        format!("Access VLAN {}", i.vlan_id.unwrap_or(1))
+                                    }
+                                })
+                                .unwrap_or_default();
+                            steps.push(PacketFlowStep {
+                                hop_index: hop_idx,
+                                node_id: sw.id,
+                                node_name: sw.name.clone(),
+                                stage: "L2 Switch".to_string(),
+                                detail: format!("Switched via {sw_port} ({tag})"),
+                                route_info: None,
+                                acl_verdict: None,
+                                nat_note: None,
+                                rtt_ms: cumulative_rtt,
+                                is_drop: false,
+                            });
+                            hop_idx += 1;
+                        }
+                    }
+                }
+            }
+        }
+        cumulative_rtt += 1.2;
+
+        if reached_inet {
+            let inet_name = lab.node(next_id).map(|n| n.name.clone()).unwrap_or_else(|| "Internet".into());
+            steps.push(PacketFlowStep {
+                hop_index: hop_idx,
+                node_id: next_id,
+                node_name: inet_name,
+                stage: "Deliver".to_string(),
+                detail: format!("Egress to Internet cloud toward {dst_ip_str}"),
+                route_info: None,
+                acl_verdict: None,
+                nat_note: None,
+                rtt_ms: cumulative_rtt,
+                is_drop: false,
+            });
+            delivered = true;
+            reached_node_id = Some(next_id);
+            break;
+        }
+        current_id = next_id;
+    }
+
+    let reverse_ok = if delivered {
+        match reached_node_id.and_then(|rid| lab.node(rid)) {
+            Some(rn) if rn.kind == NodeKind::Internet => true,
+            Some(rn) => {
+                let (_, _, rev, _, _, _) = trace_packet_path_detailed(
+                    lab,
+                    &summary,
+                    rn.id,
+                    src_ip_u32,
+                    PacketProto::Icmp,
+                    None,
+                );
+                rev
+            }
+            None => false,
+        }
+    } else {
+        false
+    };
+
+    let (verdict_title, verdict_detail) = if delivered && reverse_ok {
+        (
+            "DELIVERED".to_string(),
+            format!(
+                "{}{} from {} reached {dst_ip_str} with valid return path ({:.1} ms)",
+                proto.label(),
+                dst_port.map(|p| format!("/{p}")).unwrap_or_default(),
+                src_name,
+                cumulative_rtt
+            ),
+        )
+    } else if delivered {
+        (
+            "ASYMMETRIC RETURN".to_string(),
+            format!("Forward path reached {dst_ip_str}, but reverse path back to {} failed!", format_ipv4(src_ip_u32)),
+        )
+    } else {
+        (
+            "DROPPED".to_string(),
+            if drop_reason.is_empty() {
+                "Packet dropped before reaching destination.".to_string()
+            } else {
+                drop_reason
+            },
+        )
+    };
+
+    PacketFlowReport {
+        src_node_id,
+        src_name,
+        src_ip: format_ipv4(src_ip_u32),
+        raw_target: target_trim.to_string(),
+        resolved_ip: Some(dst_ip_str),
+        proto,
+        dst_port,
+        delivered,
+        reverse_ok,
+        verdict_title,
+        verdict_detail,
+        total_rtt_ms: cumulative_rtt,
+        path_links,
+        steps,
+    }
+}
+
 pub fn simulate_ping(lab: &Lab, from_id: u32, target: &str, count: usize) -> PingResult {
     let from_name = lab.node(from_id).map(|n| n.name.clone()).unwrap_or_else(|| "?".to_string());
     let summary = compute_routing_summary(lab);
@@ -925,7 +2211,7 @@ pub fn simulate_ping(lab: &Lab, from_id: u32, target: &str, count: usize) -> Pin
 
     let dst_str = format_ipv4(dst_ip);
     let (hops, path_links, forward_ok, loss_prob, egress_src_ip, jitter_ms) =
-        trace_packet_path_detailed(lab, &summary, from_id, dst_ip);
+        trace_packet_path_detailed(lab, &summary, from_id, dst_ip, PacketProto::Icmp, None);
 
     // Also verify reverse path if target is an internal lab node (not Internet NAT)
     let mut reached = forward_ok;
@@ -1103,7 +2389,32 @@ pub fn execute_console_command(lab: &mut Lab, node_id: u32, raw_cmd: &str) -> Ve
         };
     }
 
-    // Ping / traceroute work on all devices
+    // Ping / traceroute / DNS lookup work on all devices
+    if tokens
+        .first()
+        .map(|s| s.eq_ignore_ascii_case("nslookup") || s.eq_ignore_ascii_case("dig"))
+        .unwrap_or(false)
+    {
+        if tokens.len() < 2 {
+            return vec!["Usage: nslookup <hostname>".to_string()];
+        }
+        let summary = compute_routing_summary(lab);
+        let res = resolve_dns_for_node(lab, &summary, node_id, tokens[1]);
+        let mut out = Vec::new();
+        if let (Some(sn), Some(sip)) = (&res.server_name, &res.server_ip) {
+            out.push(format!("Server:   {sn} ({sip})"));
+        }
+        if let Some(err) = res.error {
+            out.push(format!("Error:    {err}"));
+        } else if let Some(ip) = res.resolved_ip {
+            for hop in &res.cname_chain {
+                out.push(format!("CNAME:    {hop}"));
+            }
+            out.push(format!("Name:     {}", res.query));
+            out.push(format!("Address:  {ip}"));
+        }
+        return out;
+    }
     if tokens.first().map(|s| s.eq_ignore_ascii_case("ping")).unwrap_or(false) {
         if tokens.len() < 2 {
             return vec!["Usage: ping <ip-or-node-name>".to_string()];
@@ -1548,8 +2859,327 @@ pub fn execute_console_command(lab: &mut Lab, node_id: u32, raw_cmd: &str) -> Ve
         }
         return vec!["DHCP server disabled.".to_string()];
     }
+    if lower == "ip dhcp-server lease print" || lower == "/ip dhcp-server lease print" {
+        let mut out = vec!["IP ADDRESS       MAC ADDRESS        HOSTNAME         TTL(s)".to_string()];
+        for l in &node_snapshot.dhcp_leases {
+            out.push(format!(
+                "{:<16} {:<18} {:<16} {}",
+                l.ip, l.mac, l.hostname, l.expires_sec
+            ));
+        }
+        if out.len() == 1 {
+            out.push("(no active DHCP leases)".to_string());
+        }
+        return out;
+    }
+    if lower.starts_with("ip dhcp-server pool set") || lower.starts_with("/ip dhcp-server pool set") {
+        let mut start = None;
+        let mut end = None;
+        let mut dns = None;
+        for tok in &tokens {
+            if let Some(v) = tok.strip_prefix("start=") {
+                start = Some(v);
+            } else if let Some(v) = tok.strip_prefix("end=") {
+                end = Some(v);
+            } else if let Some(v) = tok.strip_prefix("dns=") {
+                dns = Some(v);
+            }
+        }
+        if let Some(n) = lab.node_mut(node_id) {
+            if let Some(s) = start.filter(|x| parse_ipv4(x).is_some()) {
+                n.dhcp_pool_start = Some(s.to_string());
+            }
+            if let Some(e) = end.filter(|x| parse_ipv4(x).is_some()) {
+                n.dhcp_pool_end = Some(e.to_string());
+            }
+            if let Some(d) = dns.filter(|x| parse_ipv4(x).is_some()) {
+                n.dhcp_dns_server = Some(d.to_string());
+            }
+            n.dhcp_server = true;
+            return vec![format!(
+                "DHCP pool updated ({} - {}, DNS {}).",
+                n.dhcp_pool_start.as_deref().unwrap_or("auto"),
+                n.dhcp_pool_end.as_deref().unwrap_or("auto"),
+                n.dhcp_dns_server.as_deref().unwrap_or("none")
+            )];
+        }
+    }
 
     let trimmed_slash = lower.trim_start_matches('/');
+    // Internal DNS commands
+    if trimmed_slash == "ip dns enable" {
+        if let Some(n) = lab.node_mut(node_id) {
+            n.dns_enabled = true;
+        }
+        return vec!["Internal DNS server (UDP/53) enabled.".to_string()];
+    }
+    if trimmed_slash == "ip dns disable" {
+        if let Some(n) = lab.node_mut(node_id) {
+            n.dns_enabled = false;
+        }
+        return vec!["Internal DNS server disabled.".to_string()];
+    }
+    if trimmed_slash == "ip dns static print" {
+        let mut out = vec!["TYPE   HOSTNAME                  VALUE".to_string()];
+        for r in &node_snapshot.dns_records {
+            out.push(format!("{:<6} {:<25} {}", r.record_type, r.hostname, r.ip));
+        }
+        if out.len() == 1 {
+            out.push("(no static DNS records)".to_string());
+        }
+        return out;
+    }
+    if trimmed_slash.starts_with("ip dns static add") {
+        let mut name = None;
+        let mut addr = None;
+        let mut rtype = "A";
+        for tok in &tokens {
+            if let Some(v) = tok.strip_prefix("name=") {
+                name = Some(v);
+            } else if let Some(v) = tok.strip_prefix("address=") {
+                addr = Some(v);
+            } else if let Some(v) = tok.strip_prefix("type=") {
+                rtype = v;
+            }
+        }
+        let (Some(h), Some(a)) = (name, addr) else {
+            return vec!["Usage: ip dns static add name=web.local address=10.10.1.10 [type=A|CNAME]".to_string()];
+        };
+        if let Some(n) = lab.node_mut(node_id) {
+            n.dns_enabled = true;
+            n.dns_records.push(DnsRecord {
+                hostname: h.to_string(),
+                ip: a.to_string(),
+                record_type: rtype.to_ascii_uppercase(),
+            });
+        }
+        return vec![format!("Added DNS {} record: {h} -> {a}", rtype.to_ascii_uppercase())];
+    }
+    if trimmed_slash.starts_with("ip dns static remove ") {
+        let target_h = tokens.get(4).or_else(|| tokens.get(3)).copied().unwrap_or("");
+        if let Some(n) = lab.node_mut(node_id) {
+            let before = n.dns_records.len();
+            n.dns_records.retain(|r| !r.hostname.eq_ignore_ascii_case(target_h));
+            return vec![if n.dns_records.len() < before {
+                format!("Removed DNS record '{target_h}'.")
+            } else {
+                format!("DNS record '{target_h}' not found.")
+            }];
+        }
+    }
+
+    // Firewall ACL commands
+    if trimmed_slash == "ip firewall filter print" || trimmed_slash == "show access-lists" {
+        let mut out = vec![format!(
+            "Default policy: {}",
+            if node_snapshot.firewall_default_drop { "DROP" } else { "ACCEPT" }
+        )];
+        out.push("#   EN  ACT    PROTO  SRC              DST              PORT   COMMENT".to_string());
+        for r in &node_snapshot.firewall_rules {
+            out.push(format!(
+                "{:<3} {:<3} {:<6} {:<6} {:<16} {:<16} {:<6} {}",
+                r.id,
+                if r.enabled { "Y" } else { "N" },
+                r.action.label(),
+                r.protocol.label(),
+                r.src_cidr.as_deref().unwrap_or("any"),
+                r.dst_cidr.as_deref().unwrap_or("any"),
+                r.dst_port.map(|p| p.to_string()).unwrap_or_else(|| "any".into()),
+                r.comment
+            ));
+        }
+        if node_snapshot.firewall_rules.is_empty() {
+            out.push("(no firewall filter rules)".to_string());
+        }
+        return out;
+    }
+    if trimmed_slash.starts_with("ip firewall default-policy ") {
+        let pol = tokens.last().copied().unwrap_or("");
+        if let Some(n) = lab.node_mut(node_id) {
+            n.firewall_default_drop = matches!(pol.to_ascii_lowercase().as_str(), "drop" | "deny");
+            return vec![format!(
+                "Firewall default policy set to {}.",
+                if n.firewall_default_drop { "DROP" } else { "ACCEPT" }
+            )];
+        }
+    }
+    if trimmed_slash == "ip firewall filter clear" {
+        if let Some(n) = lab.node_mut(node_id) {
+            n.firewall_rules.clear();
+        }
+        return vec!["Cleared all firewall filter rules.".to_string()];
+    }
+    if trimmed_slash.starts_with("ip firewall filter remove ") {
+        if let Some(rid) = tokens.last().and_then(|s| s.parse::<u32>().ok()) {
+            if let Some(n) = lab.node_mut(node_id) {
+                n.firewall_rules.retain(|r| r.id != rid);
+                return vec![format!("Removed firewall rule #{rid}.")];
+            }
+        }
+        return vec!["Usage: ip firewall filter remove <rule-id>".to_string()];
+    }
+    if trimmed_slash.starts_with("ip firewall filter add") {
+        let mut action = FirewallAction::Deny;
+        let mut protocol = FirewallProto::Any;
+        let mut src_cidr = None;
+        let mut dst_cidr = None;
+        let mut dst_port = None;
+        let mut comment = String::new();
+        for tok in &tokens {
+            if let Some(v) = tok.strip_prefix("action=") {
+                action = if matches!(v.to_ascii_lowercase().as_str(), "allow" | "accept" | "permit") {
+                    FirewallAction::Allow
+                } else {
+                    FirewallAction::Deny
+                };
+            } else if let Some(v) = tok.strip_prefix("proto=") {
+                if let Some(p) = FirewallProto::from_str_lossy(v) {
+                    protocol = p;
+                }
+            } else if let Some(v) = tok.strip_prefix("src=") {
+                src_cidr = Some(v.to_string());
+            } else if let Some(v) = tok.strip_prefix("dst=") {
+                dst_cidr = Some(v.to_string());
+            } else if let Some(v) = tok.strip_prefix("dst-port=") {
+                dst_port = v.parse::<u16>().ok();
+            } else if let Some(v) = tok.strip_prefix("comment=") {
+                comment = v.to_string();
+            }
+        }
+        if let Some(n) = lab.node_mut(node_id) {
+            let next_id = n.firewall_rules.iter().map(|r| r.id).max().unwrap_or(0) + 1;
+            n.firewall_rules.push(FirewallRule {
+                id: next_id,
+                enabled: true,
+                action,
+                protocol,
+                src_cidr,
+                dst_cidr,
+                dst_port,
+                comment,
+            });
+            return vec![format!(
+                "Added firewall rule #{next_id} ({} {}).",
+                action.label(),
+                protocol.label()
+            )];
+        }
+    }
+
+    // BGP Multi-AS commands
+    if trimmed_slash.starts_with("routing bgp set ") {
+        let mut asn = None;
+        let mut rid = None;
+        for tok in &tokens {
+            if let Some(v) = tok.strip_prefix("as=") {
+                asn = v.parse::<u32>().ok();
+            } else if let Some(v) = tok.strip_prefix("router-id=") {
+                rid = Some(v.to_string());
+            }
+        }
+        let Some(a) = asn else {
+            return vec!["Usage: routing bgp set as=<asn> [router-id=<ip>]".to_string()];
+        };
+        if let Some(n) = lab.node_mut(node_id) {
+            n.bgp_as = Some(a);
+            if rid.is_some() {
+                n.bgp_router_id = rid;
+            }
+        }
+        return vec![format!("BGP local AS set to {a}.")];
+    }
+    if trimmed_slash.starts_with("routing bgp peer add") {
+        let mut peer_ip = None;
+        let mut remote_as = None;
+        let mut local_pref = 100u32;
+        let mut med = 0u32;
+        for tok in &tokens {
+            if let Some(v) = tok.strip_prefix("remote-address=") {
+                peer_ip = Some(v.to_string());
+            } else if let Some(v) = tok.strip_prefix("remote-as=") {
+                remote_as = v.parse::<u32>().ok();
+            } else if let Some(v) = tok.strip_prefix("local-pref=") {
+                if let Ok(lp) = v.parse::<u32>() {
+                    local_pref = lp;
+                }
+            } else if let Some(v) = tok.strip_prefix("med=") {
+                if let Ok(m) = v.parse::<u32>() {
+                    med = m;
+                }
+            }
+        }
+        let (Some(pip), Some(ras)) = (peer_ip, remote_as) else {
+            return vec!["Usage: routing bgp peer add remote-address=<ip> remote-as=<asn> [local-pref=100] [med=0]".to_string()];
+        };
+        if let Some(n) = lab.node_mut(node_id) {
+            n.bgp_neighbors.push(BgpNeighbor {
+                peer_ip: pip.clone(),
+                remote_as: ras,
+                local_pref,
+                med,
+                description: String::new(),
+                enabled: true,
+            });
+        }
+        return vec![format!("Added BGP neighbor {pip} (AS {ras}).")];
+    }
+    if trimmed_slash.starts_with("routing bgp network add") {
+        let net = tokens
+            .iter()
+            .find_map(|t| t.strip_prefix("network="))
+            .unwrap_or("");
+        if Ipv4Cidr::parse(net).is_none() {
+            return vec!["Usage: routing bgp network add network=<cidr>".to_string()];
+        }
+        if let Some(n) = lab.node_mut(node_id) {
+            if !n.bgp_networks.iter().any(|x| x == net) {
+                n.bgp_networks.push(net.to_string());
+            }
+        }
+        return vec![format!("Advertising BGP prefix {net}.")];
+    }
+    if trimmed_slash == "routing bgp peer print" || trimmed_slash == "show ip bgp summary" {
+        let summary = compute_routing_summary(lab);
+        let mut out = vec!["NEIGHBOR         REMOTE-AS  TYPE   STATE                     PFX".to_string()];
+        for s in &summary.bgp_sessions {
+            if s.local_node == node_id {
+                out.push(format!(
+                    "{:<16} {:<10} {:<6} {:<25} {}",
+                    s.peer_ip,
+                    s.remote_as,
+                    if s.is_ebgp { "eBGP" } else { "iBGP" },
+                    s.state,
+                    s.prefixes_received
+                ));
+            }
+        }
+        if out.len() == 1 {
+            out.push("(no BGP neighbors configured)".to_string());
+        }
+        return out;
+    }
+    if trimmed_slash == "show ip bgp" || trimmed_slash == "routing bgp advertisements print" {
+        let summary = compute_routing_summary(lab);
+        let mut out = vec!["   NETWORK             NEXT-HOP         LP   MED  PATH".to_string()];
+        if let Some(entries) = summary.bgp_rib.get(&node_id) {
+            for e in entries {
+                let mark = if e.best { "*>" } else { "  " };
+                let path = if e.is_local {
+                    "i (local)".to_string()
+                } else {
+                    e.as_path.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(" ")
+                };
+                out.push(format!(
+                    "{mark} {:<19} {:<16} {:<4} {:<4} {path}",
+                    e.prefix, e.next_hop, e.local_pref, e.med
+                ));
+            }
+        }
+        if out.len() == 1 {
+            out.push("(empty BGP table)".to_string());
+        }
+        return out;
+    }
     if trimmed_slash == "routing ospf enable" || trimmed_slash == "ospf enable" {
         if let Some(n) = lab.node_mut(node_id) {
             n.ospf_enabled = true;
@@ -1655,14 +3285,19 @@ pub fn execute_console_command(lab: &mut Lab, node_id: u32, raw_cmd: &str) -> Ve
 fn format_route_table(lab: &Lab, node_id: u32) -> Vec<String> {
     let summary = compute_routing_summary(lab);
     let mut out = vec![
-        "Flags: C - connected, S - static, O - OSPF, A - active".to_string(),
-        "FLG  DST-ADDRESS         GATEWAY          INTERFACE  DIST".to_string(),
+        "Flags: C - connected, S - static, O - OSPF, Be - eBGP, Bi - iBGP, A - active".to_string(),
+        "FLG  DST-ADDRESS         GATEWAY          INTERFACE  DIST  AS-PATH".to_string(),
     ];
     if let Some(routes) = summary.routes_by_node.get(&node_id) {
         for r in routes {
             let act = if r.active { "A" } else { " " };
+            let asp = if r.as_path.is_empty() {
+                String::new()
+            } else {
+                r.as_path.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(" ")
+            };
             out.push(format!(
-                "{}{}   {:<19} {:<16} {:<10} {}",
+                "{}{:<2}  {:<19} {:<16} {:<10} {:<4}  {asp}",
                 act, r.protocol, r.dst_cidr, r.gateway, r.interface, r.distance
             ));
         }
@@ -1670,23 +3305,55 @@ fn format_route_table(lab: &Lab, node_id: u32) -> Vec<String> {
     out
 }
 
-fn run_pc_dhcp(lab: &mut Lab, pc_id: u32) -> Vec<String> {
+/// Releases a single DHCP lease on `server_id` matching `mac`.
+pub fn release_dhcp_lease(lab: &mut Lab, server_id: u32, mac: &str) {
+    if let Some(srv) = lab.node_mut(server_id) {
+        srv.dhcp_leases.retain(|l| !l.mac.eq_ignore_ascii_case(mac));
+    }
+}
+
+/// Attempts DHCP acquisition on every running endpoint that currently lacks an IP address.
+pub fn renew_all_dhcp_clients(lab: &mut Lab) -> Vec<String> {
+    let client_ids: Vec<u32> = lab
+        .nodes
+        .iter()
+        .filter(|n| n.kind.is_endpoint() && n.state == NodeState::Running && n.first_ip().is_none())
+        .map(|n| n.id)
+        .collect();
+    let mut logs = Vec::new();
+    for cid in client_ids {
+        let name = lab.node(cid).map(|n| n.name.clone()).unwrap_or_default();
+        let res = run_pc_dhcp(lab, cid);
+        if let Some(last) = res.last() {
+            logs.push(format!("{name}: {last}"));
+        }
+    }
+    if logs.is_empty() {
+        logs.push("All running endpoints already have IP addresses.".to_string());
+    }
+    logs
+}
+
+pub fn run_pc_dhcp(lab: &mut Lab, pc_id: u32) -> Vec<String> {
     let Some(pc) = lab.node(pc_id).cloned() else {
         return vec!["PC not found.".to_string()];
     };
     let Some(first_if) = pc.interfaces.first() else {
         return vec!["No network interface on PC.".to_string()];
     };
-    let peers = l2_reachable_l3_peers(lab, pc_id, &first_if.name);
+    let client_mac = first_if.mac.clone();
+    let client_if_name = first_if.name.clone();
+    let peers = l2_reachable_l3_peers(lab, pc_id, &client_if_name);
     let mut disabled_router: Option<String> = None;
+
     for (pid, pport, _) in peers {
-        let Some(router) = lab.node(pid) else {
+        let Some(srv) = lab.node(pid).cloned() else {
             continue;
         };
-        if !router.kind.is_l3_router() {
+        if !srv.kind.is_l3_router() && srv.kind != NodeKind::Server {
             continue;
         }
-        let Some(r_cidr) = router
+        let Some(r_cidr) = srv
             .interface(&pport)
             .filter(|i| i.enabled)
             .and_then(|i| i.ip_cidr.as_deref())
@@ -1694,33 +3361,115 @@ fn run_pc_dhcp(lab: &mut Lab, pc_id: u32) -> Vec<String> {
         else {
             continue;
         };
-        if !router.dhcp_server {
-            disabled_router = Some(router.name.clone());
+        if !srv.dhcp_server {
+            disabled_router = Some(srv.name.clone());
             continue;
         }
         let host_space = (1u32 << (32 - r_cidr.prefix.min(30))).saturating_sub(2);
         if host_space < 2 {
             continue;
         }
-        let offset = if host_space > 12 {
-            10 + (pc_id % (host_space - 10).clamp(1, 200))
+        let net_u32 = r_cidr.network();
+        let bcast_u32 = net_u32 | (!r_cidr.mask());
+        let default_start = if host_space > 12 {
+            net_u32.saturating_add(10)
         } else {
-            2 + (pc_id % (host_space - 1).max(1))
+            net_u32.saturating_add(2)
         };
-        let assigned_ip = r_cidr.network().saturating_add(offset);
-        let cidr_str = format!("{}/{}", format_ipv4(assigned_ip), r_cidr.prefix);
+        let default_end = bcast_u32.saturating_sub(1);
+        let pool_start = srv
+            .dhcp_pool_start
+            .as_deref()
+            .and_then(parse_ipv4)
+            .filter(|&ip| r_cidr.contains(ip) && ip > net_u32 && ip < bcast_u32)
+            .unwrap_or(default_start);
+        let pool_end = srv
+            .dhcp_pool_end
+            .as_deref()
+            .and_then(parse_ipv4)
+            .filter(|&ip| r_cidr.contains(ip) && ip >= pool_start && ip < bcast_u32)
+            .unwrap_or(default_end);
+
+        // Reuse existing lease for this client MAC when valid
+        let existing_ip = srv
+            .dhcp_leases
+            .iter()
+            .find(|l| l.mac.eq_ignore_ascii_case(&client_mac))
+            .and_then(|l| parse_ipv4(&l.ip))
+            .filter(|&ip| ip >= pool_start && ip <= pool_end);
+
+        let mut used_ips: HashSet<u32> = HashSet::new();
+        used_ips.insert(r_cidr.ip);
+        for node in &lab.nodes {
+            if node.id == pc_id {
+                continue;
+            }
+            for iface in &node.interfaces {
+                if let Some(c) = iface.ip_cidr.as_deref().and_then(Ipv4Cidr::parse) {
+                    used_ips.insert(c.ip);
+                }
+            }
+        }
+        for lease in &srv.dhcp_leases {
+            if !lease.mac.eq_ignore_ascii_case(&client_mac) {
+                if let Some(ip) = parse_ipv4(&lease.ip) {
+                    used_ips.insert(ip);
+                }
+            }
+        }
+
+        let Some(assigned_ip) = existing_ip.or_else(|| (pool_start..=pool_end).find(|ip| !used_ips.contains(ip))) else {
+            return vec![format!(
+                "DHCPNAK from {}: address pool {}-{} exhausted!",
+                srv.name,
+                format_ipv4(pool_start),
+                format_ipv4(pool_end)
+            )];
+        };
+
+        let ip_str = format_ipv4(assigned_ip);
+        let cidr_str = format!("{ip_str}/{}", r_cidr.prefix);
         let gw_str = r_cidr.ip_string();
-        let router_name = router.name.clone();
+        let dns_note = srv
+            .dhcp_dns_server
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|d| format!(" dns {d}"))
+            .unwrap_or_default();
+        let lease_sec = srv.dhcp_lease_sec.max(60);
+
         if let Some(pc_mut) = lab.node_mut(pc_id) {
             if let Some(i) = pc_mut.interfaces.first_mut() {
                 i.ip_cidr = Some(cidr_str.clone());
             }
             pc_mut.default_gateway = Some(gw_str.clone());
         }
+        if let Some(srv_mut) = lab.node_mut(pid) {
+            if let Some(existing) = srv_mut
+                .dhcp_leases
+                .iter_mut()
+                .find(|l| l.mac.eq_ignore_ascii_case(&client_mac))
+            {
+                existing.ip = ip_str.clone();
+                existing.hostname = pc.name.clone();
+                existing.node_id = pc_id;
+                existing.expires_sec = lease_sec;
+            } else {
+                srv_mut.dhcp_leases.push(DhcpLease {
+                    mac: client_mac,
+                    ip: ip_str,
+                    hostname: pc.name.clone(),
+                    node_id: pc_id,
+                    expires_sec: lease_sec,
+                    static_reservation: false,
+                });
+            }
+        }
         return vec![
-            format!("DHCPDISCOVER on {} ...", first_if.name),
-            format!("DHCPOFFER from {} ({})", router_name, gw_str),
-            format!("DHCPACK: bound to {} gateway {}", cidr_str, gw_str),
+            format!("DHCPDISCOVER on {} ...", client_if_name),
+            format!("DHCPOFFER from {} ({})", srv.name, gw_str),
+            format!("DHCPREQUEST for {cidr_str}"),
+            format!("DHCPACK: bound to {cidr_str} gateway {gw_str}{dns_note} (lease {lease_sec}s)"),
         ];
     }
     if let Some(rname) = disabled_router {
@@ -2328,5 +4077,232 @@ mod tests {
         let rm_out = execute_console_command(&mut lab, r1_id, "ip address remove interface=ether3");
         assert!(rm_out[0].contains("Removed IP address"));
         assert!(lab.node(r1_id).unwrap().interface("ether3").unwrap().ip_cidr.is_none());
+    }
+
+    #[test]
+    fn firewall_acl_allows_and_blocks_by_port_and_reports_packet_flow() {
+        let mut lab = Lab::empty("fw-test".into(), "FW".into(), "".into());
+        let pc = lab.add_node("PC1".into(), NodeKind::Pc, 0.0, 0.0, 1, 64, 1);
+        let fw = lab.add_node("FW1".into(), NodeKind::Firewall, 100.0, 0.0, 2, 256, 1);
+        let srv = lab.add_node("SRV1".into(), NodeKind::Server, 200.0, 0.0, 1, 256, 1);
+        lab.add_link(pc, "eth1".into(), fw, "ether1".into());
+        lab.add_link(fw, "ether2".into(), srv, "eth1".into());
+
+        lab.node_mut(pc).unwrap().set_ip("eth1", "10.10.1.10/24");
+        lab.node_mut(pc).unwrap().default_gateway = Some("10.10.1.1".into());
+        lab.node_mut(fw).unwrap().set_ip("ether1", "10.10.1.1/24");
+        lab.node_mut(fw).unwrap().set_ip("ether2", "10.10.2.1/24");
+        lab.node_mut(srv).unwrap().set_ip("eth1", "10.10.2.10/24");
+        lab.node_mut(srv).unwrap().default_gateway = Some("10.10.2.1".into());
+
+        if let Some(f) = lab.node_mut(fw) {
+            f.firewall_default_drop = true;
+            f.firewall_rules = vec![
+                FirewallRule {
+                    id: 1,
+                    enabled: true,
+                    action: FirewallAction::Allow,
+                    protocol: FirewallProto::Tcp,
+                    src_cidr: None,
+                    dst_cidr: None,
+                    dst_port: Some(80),
+                    comment: "Allow HTTP".into(),
+                },
+                FirewallRule {
+                    id: 2,
+                    enabled: true,
+                    action: FirewallAction::Deny,
+                    protocol: FirewallProto::Tcp,
+                    src_cidr: None,
+                    dst_cidr: None,
+                    dst_port: Some(22),
+                    comment: "Block SSH".into(),
+                },
+                FirewallRule {
+                    id: 3,
+                    enabled: true,
+                    action: FirewallAction::Allow,
+                    protocol: FirewallProto::Icmp,
+                    src_cidr: None,
+                    dst_cidr: None,
+                    dst_port: None,
+                    comment: "Allow Ping".into(),
+                },
+            ];
+        }
+        lab.start_all();
+
+        let http = trace_packet_flow(&lab, pc, "10.10.2.10", PacketProto::Tcp, Some(80));
+        assert!(http.delivered && http.reverse_ok, "HTTP/80 should be delivered");
+        assert!(http.steps.iter().any(|s| matches!(s.acl_verdict, Some(FirewallVerdict::AllowRule { rule_id: 1, .. }))));
+
+        let ssh = trace_packet_flow(&lab, pc, "10.10.2.10", PacketProto::Tcp, Some(22));
+        assert!(!ssh.delivered, "SSH/22 should be blocked");
+        assert!(ssh.steps.iter().any(|s| matches!(s.acl_verdict, Some(FirewallVerdict::DenyRule { rule_id: 2, .. }))));
+
+        let https = trace_packet_flow(&lab, pc, "10.10.2.10", PacketProto::Tcp, Some(443));
+        assert!(!https.delivered, "HTTPS/443 should hit default drop");
+        assert!(https.steps.iter().any(|s| matches!(s.acl_verdict, Some(FirewallVerdict::DenyDefault))));
+
+        assert!(simulate_ping(&lab, pc, "10.10.2.10", 2).success, "ICMP rule allows ping");
+        lab.node_mut(fw).unwrap().firewall_rules.retain(|r| r.id != 3);
+        assert!(!simulate_ping(&lab, pc, "10.10.2.10", 2).success, "Removing ICMP rule triggers default drop");
+    }
+
+    #[test]
+    fn dhcp_pool_lease_assignment_and_internal_dns_udp53_enforcement() {
+        let mut lab = Lab::empty("dhcp-dns".into(), "DHCP+DNS".into(), "".into());
+        let pc = lab.add_node("PC1".into(), NodeKind::Pc, 0.0, 0.0, 1, 64, 1);
+        let r1 = lab.add_node("R1".into(), NodeKind::Router, 100.0, 0.0, 2, 256, 1);
+        let dns = lab.add_node("DNS1".into(), NodeKind::Server, 200.0, 0.0, 1, 256, 1);
+        lab.add_link(pc, "eth1".into(), r1, "ether1".into());
+        lab.add_link(r1, "ether2".into(), dns, "eth1".into());
+
+        if let Some(r) = lab.node_mut(r1) {
+            r.set_ip("ether1", "10.10.10.1/24");
+            r.set_ip("ether2", "10.10.20.1/24");
+            r.dhcp_server = true;
+            r.dhcp_pool_start = Some("10.10.10.50".into());
+            r.dhcp_pool_end = Some("10.10.10.60".into());
+            r.dhcp_dns_server = Some("10.10.20.53".into());
+        }
+        if let Some(d) = lab.node_mut(dns) {
+            d.set_ip("eth1", "10.10.20.53/24");
+            d.default_gateway = Some("10.10.20.1".into());
+            d.dns_enabled = true;
+            d.dns_records = vec![
+                DnsRecord { hostname: "app.corp.local".into(), ip: "web.corp.local".into(), record_type: "CNAME".into() },
+                DnsRecord { hostname: "web.corp.local".into(), ip: "10.10.20.80".into(), record_type: "A".into() },
+            ];
+        }
+        lab.start_all();
+
+        let dhcp_out = execute_console_command(&mut lab, pc, "ip dhcp");
+        assert!(dhcp_out.iter().any(|l| l.contains("DHCPACK") && l.contains("10.10.10.50/24")), "got: {dhcp_out:?}");
+        assert_eq!(lab.node(pc).unwrap().first_ip().as_deref(), Some("10.10.10.50"));
+        assert_eq!(lab.node(r1).unwrap().dhcp_leases.len(), 1);
+        assert_eq!(lab.node(r1).unwrap().dhcp_leases[0].ip, "10.10.10.50");
+
+        let sum = compute_routing_summary(&lab);
+        let res_ok = resolve_dns_for_node(&lab, &sum, pc, "app.corp.local");
+        assert_eq!(res_ok.resolved_ip.as_deref(), Some("10.10.20.80"));
+        assert_eq!(res_ok.cname_chain.len(), 1);
+
+        // Block UDP/53 on R1 -> internal DNS resolution fails!
+        lab.node_mut(r1).unwrap().firewall_rules.push(FirewallRule {
+            id: 1,
+            enabled: true,
+            action: FirewallAction::Deny,
+            protocol: FirewallProto::Udp,
+            src_cidr: None,
+            dst_cidr: None,
+            dst_port: Some(53),
+            comment: "Block DNS".into(),
+        });
+        let sum_blocked = compute_routing_summary(&lab);
+        let res_blocked = resolve_dns_for_node(&lab, &sum_blocked, pc, "app.corp.local");
+        assert!(res_blocked.resolved_ip.is_none(), "UDP/53 ACL must block DNS query");
+        assert!(res_blocked.error.is_some());
+    }
+
+    #[test]
+    fn bgp_multi_as_ebgp_ibgp_best_path_and_loop_prevention() {
+        // AS 65001 (R1) <-> AS 65002 (R2a --iBGP-- R2b) <-> AS 65003 (R3)
+        // Plus backup direct link R1 <-> R3 with lower LOCAL_PREF (50) so R1 prefers transit via AS 65002 (LP=200)!
+        let mut lab = Lab::empty("bgp-test".into(), "BGP".into(), "".into());
+        let r1 = lab.add_node("R1".into(), NodeKind::Router, 0.0, 0.0, 3, 256, 1);
+        let r2a = lab.add_node("R2a".into(), NodeKind::Router, 100.0, 0.0, 2, 256, 1);
+        let r2b = lab.add_node("R2b".into(), NodeKind::Router, 200.0, 0.0, 2, 256, 1);
+        let r3 = lab.add_node("R3".into(), NodeKind::Router, 300.0, 0.0, 3, 256, 1);
+
+        lab.add_link(r1, "ether1".into(), r2a, "ether1".into());
+        lab.add_link(r2a, "ether2".into(), r2b, "ether1".into());
+        lab.add_link(r2b, "ether2".into(), r3, "ether1".into());
+        lab.add_link(r1, "ether2".into(), r3, "ether2".into());
+
+        // R1 (AS 65001)
+        if let Some(n) = lab.node_mut(r1) {
+            n.set_ip("ether1", "10.0.12.1/30");
+            n.set_ip("ether2", "10.0.13.1/30");
+            n.loopback_ip = Some("172.16.10.1/32".into());
+            n.bgp_as = Some(65001);
+            n.bgp_networks = vec!["172.16.10.0/24".into()];
+            n.bgp_neighbors = vec![
+                BgpNeighbor { peer_ip: "10.0.12.2".into(), remote_as: 65002, local_pref: 200, med: 0, description: "Primary".into(), enabled: true },
+                BgpNeighbor { peer_ip: "10.0.13.2".into(), remote_as: 65003, local_pref: 50, med: 0, description: "Backup".into(), enabled: true },
+            ];
+        }
+        // R2a (AS 65002)
+        if let Some(n) = lab.node_mut(r2a) {
+            n.set_ip("ether1", "10.0.12.2/30");
+            n.set_ip("ether2", "10.0.22.1/30");
+            n.bgp_as = Some(65002);
+            n.bgp_neighbors = vec![
+                BgpNeighbor { peer_ip: "10.0.12.1".into(), remote_as: 65001, local_pref: 100, med: 0, description: "".into(), enabled: true },
+                BgpNeighbor { peer_ip: "10.0.22.2".into(), remote_as: 65002, local_pref: 100, med: 0, description: "iBGP".into(), enabled: true },
+            ];
+        }
+        // R2b (AS 65002)
+        if let Some(n) = lab.node_mut(r2b) {
+            n.set_ip("ether1", "10.0.22.2/30");
+            n.set_ip("ether2", "10.0.23.1/30");
+            n.bgp_as = Some(65002);
+            n.bgp_neighbors = vec![
+                BgpNeighbor { peer_ip: "10.0.22.1".into(), remote_as: 65002, local_pref: 100, med: 0, description: "iBGP".into(), enabled: true },
+                BgpNeighbor { peer_ip: "10.0.23.2".into(), remote_as: 65003, local_pref: 100, med: 0, description: "".into(), enabled: true },
+            ];
+        }
+        // R3 (AS 65003)
+        if let Some(n) = lab.node_mut(r3) {
+            n.set_ip("ether1", "10.0.23.2/30");
+            n.set_ip("ether2", "10.0.13.2/30");
+            n.loopback_ip = Some("172.16.30.1/32".into());
+            n.bgp_as = Some(65003);
+            n.bgp_networks = vec!["172.16.30.0/24".into()];
+            n.bgp_neighbors = vec![
+                BgpNeighbor { peer_ip: "10.0.23.1".into(), remote_as: 65002, local_pref: 100, med: 0, description: "".into(), enabled: true },
+                BgpNeighbor { peer_ip: "10.0.13.1".into(), remote_as: 65001, local_pref: 100, med: 0, description: "".into(), enabled: true },
+            ];
+        }
+        lab.start_all();
+
+        let sum = compute_routing_summary(&lab);
+        assert!(
+            sum.bgp_sessions.iter().all(|s| s.established),
+            "All eBGP & iBGP sessions should be Established: {:?}",
+            sum.bgp_sessions
+        );
+
+        let r1_best = sum
+            .routes_by_node
+            .get(&r1)
+            .unwrap()
+            .iter()
+            .find(|r| r.dst_cidr == "172.16.30.0/24")
+            .expect("R1 must learn 172.16.30.0/24 via BGP");
+        assert_eq!(r1_best.protocol, "Be");
+        assert_eq!(r1_best.local_pref, 200, "Higher LOCAL_PREF (200) must beat direct shorter AS_PATH (LP=50)");
+        assert_eq!(r1_best.as_path, vec![65002, 65003]);
+        assert!(!r1_best.as_path.contains(&65001), "Loop prevention must drop own AS");
+
+        // Block TCP/179 on R2a -> R1-R2a eBGP session drops to Idle (TCP/179 Blocked)!
+        lab.node_mut(r2a).unwrap().firewall_rules.push(FirewallRule {
+            id: 1,
+            enabled: true,
+            action: FirewallAction::Deny,
+            protocol: FirewallProto::Tcp,
+            src_cidr: None,
+            dst_cidr: None,
+            dst_port: Some(179),
+            comment: "Block BGP".into(),
+        });
+        let sum_blocked = compute_routing_summary(&lab);
+        let sess_r1_r2a = sum_blocked
+            .bgp_sessions
+            .iter()
+            .find(|s| s.local_node == r1 && s.peer_ip == "10.0.12.2")
+            .unwrap();
+        assert!(!sess_r1_r2a.established);
+        assert!(sess_r1_r2a.state.contains("TCP/179"), "got: {}", sess_r1_r2a.state);
     }
 }

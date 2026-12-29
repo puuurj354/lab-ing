@@ -15,6 +15,7 @@ mod pcap_capture;
 mod pro_tools;
 mod qemu_engine;
 mod sim;
+mod sim_advanced_ui;
 mod theme;
 mod ticket_window;
 mod traffic_gen;

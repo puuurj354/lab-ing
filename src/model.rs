@@ -681,8 +681,32 @@ pub struct Node {
     /// Reserved for future BGP multi-AS simulation (not yet active in the sim engine).
     #[serde(default)]
     pub bgp_as: Option<u32>,
+    #[serde(default)]
+    pub bgp_router_id: Option<String>,
+    #[serde(default)]
+    pub bgp_neighbors: Vec<BgpNeighbor>,
+    #[serde(default)]
+    pub bgp_networks: Vec<String>,
     pub nat_masquerade: bool,
     pub dhcp_server: bool,
+    #[serde(default)]
+    pub dhcp_pool_start: Option<String>,
+    #[serde(default)]
+    pub dhcp_pool_end: Option<String>,
+    #[serde(default)]
+    pub dhcp_dns_server: Option<String>,
+    #[serde(default = "default_dhcp_lease_sec")]
+    pub dhcp_lease_sec: u32,
+    #[serde(default)]
+    pub dhcp_leases: Vec<DhcpLease>,
+    #[serde(default)]
+    pub dns_enabled: bool,
+    #[serde(default)]
+    pub dns_records: Vec<DnsRecord>,
+    #[serde(default)]
+    pub firewall_rules: Vec<FirewallRule>,
+    #[serde(default)]
+    pub firewall_default_drop: bool,
     pub wifi_ssid: Option<String>,
     pub wifi_channel: u8,
     pub cpu_pct: f32,
@@ -709,6 +733,251 @@ fn default_true() -> bool {
 
 fn default_link_mtu() -> u16 {
     1500
+}
+
+fn default_dhcp_lease_sec() -> u32 {
+    3600
+}
+
+fn default_dns_type() -> String {
+    "A".to_string()
+}
+
+fn default_bgp_local_pref() -> u32 {
+    100
+}
+
+/// Action taken when a [`FirewallRule`] matches a packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FirewallAction {
+    Allow,
+    Deny,
+}
+
+impl FirewallAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Allow => "ALLOW",
+            Self::Deny => "DENY",
+        }
+    }
+}
+
+/// Protocol filter supported by Simulation-mode Firewall ACL rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FirewallProto {
+    Any,
+    Icmp,
+    Tcp,
+    Udp,
+}
+
+impl FirewallProto {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Any => "ANY",
+            Self::Icmp => "ICMP",
+            Self::Tcp => "TCP",
+            Self::Udp => "UDP",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "any" | "all" | "*" => Some(Self::Any),
+            "icmp" => Some(Self::Icmp),
+            "tcp" => Some(Self::Tcp),
+            "udp" => Some(Self::Udp),
+            _ => None,
+        }
+    }
+}
+
+/// Single ordered Firewall ACL rule evaluated top-to-bottom on a router/firewall/server.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FirewallRule {
+    pub id: u32,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub action: FirewallAction,
+    pub protocol: FirewallProto,
+    #[serde(default)]
+    pub src_cidr: Option<String>,
+    #[serde(default)]
+    pub dst_cidr: Option<String>,
+    #[serde(default)]
+    pub dst_port: Option<u16>,
+    #[serde(default)]
+    pub comment: String,
+}
+
+/// Active DHCP lease tracked by a Simulation-mode DHCP server node.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DhcpLease {
+    pub mac: String,
+    pub ip: String,
+    pub hostname: String,
+    #[serde(default)]
+    pub node_id: u32,
+    #[serde(default = "default_dhcp_lease_sec")]
+    pub expires_sec: u32,
+    #[serde(default)]
+    pub static_reservation: bool,
+}
+
+/// Static DNS record hosted by an internal DNS server node.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DnsRecord {
+    pub hostname: String,
+    pub ip: String,
+    #[serde(default = "default_dns_type")]
+    pub record_type: String,
+}
+
+/// BGP peering neighbor configuration attached to an L3 router or firewall.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BgpNeighbor {
+    pub peer_ip: String,
+    pub remote_as: u32,
+    #[serde(default = "default_bgp_local_pref")]
+    pub local_pref: u32,
+    #[serde(default)]
+    pub med: u32,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// Live computed status of a single BGP peering session.
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct BgpSessionStatus {
+    pub local_node: u32,
+    pub local_as: u32,
+    pub peer_node: Option<u32>,
+    pub peer_ip: String,
+    pub remote_as: u32,
+    pub is_ebgp: bool,
+    pub state: String,
+    pub established: bool,
+    pub prefixes_received: usize,
+}
+
+/// Entry in a BGP speaker's Loc-RIB table.
+#[derive(Debug, Clone)]
+pub struct BgpRibEntry {
+    pub prefix: String,
+    pub next_hop: String,
+    pub interface: String,
+    pub as_path: Vec<u32>,
+    pub local_pref: u32,
+    pub med: u32,
+    pub is_ebgp: bool,
+    pub is_local: bool,
+    pub best: bool,
+    pub peer_router_id: String,
+}
+
+/// Transport protocol used by Packet Flow Debugger and ACL evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PacketProto {
+    Icmp,
+    Tcp,
+    Udp,
+}
+
+impl PacketProto {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Icmp => "ICMP",
+            Self::Tcp => "TCP",
+            Self::Udp => "UDP",
+        }
+    }
+}
+
+/// Outcome of evaluating a packet against a node's Firewall ACL policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FirewallVerdict {
+    AllowImplicit,
+    AllowRule { rule_id: u32, comment: String },
+    DenyRule { rule_id: u32, comment: String },
+    DenyDefault,
+}
+
+impl FirewallVerdict {
+    pub fn is_allowed(&self) -> bool {
+        matches!(self, Self::AllowImplicit | Self::AllowRule { .. })
+    }
+
+    pub fn summary(&self) -> String {
+        match self {
+            Self::AllowImplicit => "ALLOW (implicit)".to_string(),
+            Self::AllowRule { rule_id, comment } => {
+                if comment.is_empty() {
+                    format!("ALLOW (rule #{rule_id})")
+                } else {
+                    format!("ALLOW (rule #{rule_id}: {comment})")
+                }
+            }
+            Self::DenyRule { rule_id, comment } => {
+                if comment.is_empty() {
+                    format!("DENY (rule #{rule_id})")
+                } else {
+                    format!("DENY (rule #{rule_id}: {comment})")
+                }
+            }
+            Self::DenyDefault => "DENY (default policy)".to_string(),
+        }
+    }
+}
+
+/// Single step in the Packet Flow Debugger hop-by-hop trace timeline.
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct PacketFlowStep {
+    pub hop_index: usize,
+    pub node_id: u32,
+    pub node_name: String,
+    pub stage: String,
+    pub detail: String,
+    pub route_info: Option<String>,
+    pub acl_verdict: Option<FirewallVerdict>,
+    pub nat_note: Option<String>,
+    pub rtt_ms: f32,
+    pub is_drop: bool,
+}
+
+/// Complete hop-by-hop Packet Flow Debugger report.
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct PacketFlowReport {
+    pub src_node_id: u32,
+    pub src_name: String,
+    pub src_ip: String,
+    pub raw_target: String,
+    pub resolved_ip: Option<String>,
+    pub proto: PacketProto,
+    pub dst_port: Option<u16>,
+    pub delivered: bool,
+    pub reverse_ok: bool,
+    pub verdict_title: String,
+    pub verdict_detail: String,
+    pub total_rtt_ms: f32,
+    pub path_links: Vec<u32>,
+    pub steps: Vec<PacketFlowStep>,
+}
+
+/// Result of resolving a hostname via an internal DNS server (honoring UDP/53 ACLs).
+#[derive(Debug, Clone)]
+pub struct DnsResolutionResult {
+    pub query: String,
+    pub resolved_ip: Option<String>,
+    pub server_name: Option<String>,
+    pub server_ip: Option<String>,
+    pub cname_chain: Vec<String>,
+    pub error: Option<String>,
 }
 
 impl Node {
@@ -778,8 +1047,20 @@ impl Node {
             ospf_enabled: false,
             ospf_area: "0.0.0.0".to_string(),
             bgp_as: None,
+            bgp_router_id: None,
+            bgp_neighbors: Vec::new(),
+            bgp_networks: Vec::new(),
             nat_masquerade: kind == NodeKind::Internet,
             dhcp_server: false,
+            dhcp_pool_start: None,
+            dhcp_pool_end: None,
+            dhcp_dns_server: None,
+            dhcp_lease_sec: default_dhcp_lease_sec(),
+            dhcp_leases: Vec::new(),
+            dns_enabled: false,
+            dns_records: Vec::new(),
+            firewall_rules: Vec::new(),
+            firewall_default_drop: false,
             wifi_ssid,
             wifi_channel: 6,
             cpu_pct: 0.0,
@@ -1587,6 +1868,7 @@ pub struct OspfAdjacency {
     pub up: bool,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct ComputedRoute {
     pub dst_cidr: String,
@@ -1595,12 +1877,17 @@ pub struct ComputedRoute {
     pub protocol: &'static str,
     pub distance: u8,
     pub active: bool,
+    pub as_path: Vec<u32>,
+    pub local_pref: u32,
+    pub med: u32,
 }
 
 #[derive(Debug, Clone)]
 pub struct RoutingSummary {
     pub routes_by_node: BTreeMap<u32, Vec<ComputedRoute>>,
     pub ospf_adjacencies: Vec<OspfAdjacency>,
+    pub bgp_sessions: Vec<BgpSessionStatus>,
+    pub bgp_rib: BTreeMap<u32, Vec<BgpRibEntry>>,
     pub address_issues: Vec<AddressIssue>,
 }
 

@@ -259,7 +259,14 @@ fn render_node_inspector(
     // ---- Network ----
     section_heading(ui, p, "NETWORK");
     render_interfaces(ui, p, lab, node, actions);
-    let has_l3_meta = node.default_gateway.is_some() || node.loopback_ip.is_some() || node.ospf_enabled;
+    let has_l3_meta = node.default_gateway.is_some()
+        || node.loopback_ip.is_some()
+        || node.ospf_enabled
+        || node.bgp_as.is_some()
+        || node.dhcp_server
+        || node.dns_enabled
+        || !node.firewall_rules.is_empty()
+        || node.firewall_default_drop;
     if has_l3_meta {
         ui.add_space(SP_S);
         kv_grid(ui, &format!("insp_l3_{nid}"), |ui| {
@@ -275,6 +282,47 @@ fn render_node_inspector(
                     p,
                     "OSPF",
                     RichText::new(format!("Area {}", node.ospf_area)).monospace().color(p.readable_accent(p.violet)),
+                );
+            }
+            if let Some(asn) = node.bgp_as {
+                kv_row(
+                    ui,
+                    p,
+                    "BGP",
+                    RichText::new(format!("AS {asn} ({} nbrs)", node.bgp_neighbors.len()))
+                        .monospace()
+                        .color(p.readable_accent(p.violet)),
+                );
+            }
+            if node.dhcp_server {
+                kv_row(
+                    ui,
+                    p,
+                    "DHCP",
+                    RichText::new(format!("{} lease(s)", node.dhcp_leases.len()))
+                        .monospace()
+                        .color(p.readable_accent(p.info)),
+                );
+            }
+            if node.dns_enabled {
+                kv_row(
+                    ui,
+                    p,
+                    "DNS",
+                    RichText::new(format!("{} record(s)", node.dns_records.len()))
+                        .monospace()
+                        .color(p.readable_accent(p.info)),
+                );
+            }
+            if !node.firewall_rules.is_empty() || node.firewall_default_drop {
+                let pol = if node.firewall_default_drop { "drop" } else { "allow" };
+                kv_row(
+                    ui,
+                    p,
+                    "Firewall",
+                    RichText::new(format!("{} rule(s) ({pol})", node.firewall_rules.len()))
+                        .monospace()
+                        .color(p.readable_accent(p.warn)),
                 );
             }
         });
@@ -655,6 +703,40 @@ fn render_node_tools(
     if !is_real {
         tools.push(("Configure IP / OSPF".to_string(), CanvasAction::OpenQuickConfig(nid)));
         tools.push(("Routes & Addresses".to_string(), CanvasAction::InspectNode(nid)));
+        if !node.kind.is_l2_transparent() && node.kind != NodeKind::Internet {
+            tools.push((
+                "Packet Flow Debugger".to_string(),
+                CanvasAction::OpenPacketFlowDebugger {
+                    src_node_id: Some(nid),
+                    firewall_tab: false,
+                },
+            ));
+        }
+        if node.kind.is_l3_router() || node.kind == NodeKind::Server {
+            tools.push((
+                "Firewall ACLs".to_string(),
+                CanvasAction::OpenPacketFlowDebugger {
+                    src_node_id: Some(nid),
+                    firewall_tab: true,
+                },
+            ));
+            tools.push((
+                "DHCP & DNS".to_string(),
+                CanvasAction::OpenNetServices {
+                    node_id: Some(nid),
+                    tab: 0,
+                },
+            ));
+        }
+        if node.kind.is_l3_router() {
+            tools.push((
+                "BGP Multi-AS".to_string(),
+                CanvasAction::OpenNetServices {
+                    node_id: Some(nid),
+                    tab: 2,
+                },
+            ));
+        }
     }
     tools.push(("Rename".to_string(), CanvasAction::OpenRenameNode(nid)));
     if !node.kind.is_l2_transparent() && node.kind != NodeKind::Internet {

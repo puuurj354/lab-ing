@@ -59,6 +59,8 @@ pub enum CanvasAction {
     OpenSubnetPlanner,
     OpenChaosTester(Option<u32>),
     OpenTrafficGen(Option<u32>),
+    OpenPacketFlowDebugger { src_node_id: Option<u32>, firewall_tab: bool },
+    OpenNetServices { node_id: Option<u32>, tab: u8 },
     OpenDownloadSim(Option<u32>),
     OpenConsole(u32),
     OpenDesktop(u32),
@@ -678,6 +680,20 @@ pub fn render_topology_toolbar(
                             ui.separator();
                             if ui.button("VLSM / Subnet Planner & IPAM").clicked() {
                                 actions.push(CanvasAction::OpenSubnetPlanner);
+                                ui.close_menu();
+                            }
+                            if ui.button("Packet Flow Debugger & Firewall ACL").clicked() {
+                                actions.push(CanvasAction::OpenPacketFlowDebugger {
+                                    src_node_id: None,
+                                    firewall_tab: false,
+                                });
+                                ui.close_menu();
+                            }
+                            if ui.button("DHCP Leases, Internal DNS & BGP").clicked() {
+                                actions.push(CanvasAction::OpenNetServices {
+                                    node_id: None,
+                                    tab: 0,
+                                });
                                 ui.close_menu();
                             }
                             if ui.button("Network Chaos & Failover Tester").clicked() {
