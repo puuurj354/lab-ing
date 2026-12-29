@@ -236,10 +236,29 @@ pub fn infer_kind_from_filename(path: &Path) -> NodeKind {
         NodeKind::IpPhone
     } else if lower.contains("fingerprint") || lower.contains("biometric") || lower.contains("zkteco") || lower.contains("attendance") {
         NodeKind::Fingerprint
-    } else if lower.contains("openwrt") || lower.contains("wifi") || lower.contains("ap") {
-        NodeKind::WifiAp
-    } else if lower.contains("iosl2") || lower.contains("switch") || lower.contains("ce6800") {
+    } else if lower.contains("iosl2")
+        || lower.contains("veos")
+        || lower.contains("ceos")
+        || lower.contains("arista")
+        || lower.contains("switch")
+        || lower.contains("ce6800")
+    {
         NodeKind::Switch
+    } else if lower.contains("vyos")
+        || lower.contains("frr")
+        || lower.contains("quagga")
+        || lower.contains("bird")
+        || lower.contains("junos")
+        || lower.contains("chr")
+        || lower.contains("routeros")
+    {
+        NodeKind::Router
+    } else if lower.contains("openwrt")
+        || lower.contains("wifi")
+        || lower.contains("-ap")
+        || lower.starts_with("ap")
+    {
+        NodeKind::WifiAp
     } else if lower.contains("ubuntu") || lower.contains("debian") || lower.contains("alpine") || lower.contains("server") || lower.contains("centos") {
         NodeKind::Server
     } else if lower.contains("kali") || lower.contains("desktop") || lower.contains("win") || lower.contains("pc") {
@@ -433,6 +452,10 @@ fn scan_silab_images(root: &Path, out: &mut Vec<DiscoveredImage>) {
         ("opnsense/pfsense.qcow2", "pfSense Firewall", NodeKind::Firewall, "CE", "e1000", "virtio", 1024, 2, 4),
         ("cisco/ios.qcow2", "Cisco IOSv Router", NodeKind::Router, "15.9", "e1000", "virtio", 512, 1, 4),
         ("cisco/iosl2.qcow2", "Cisco IOSvL2 Switch", NodeKind::Switch, "L2", "e1000", "virtio", 768, 1, 8),
+        ("vyos/vyos.qcow2", "VyOS Router", NodeKind::Router, "1.4 LTS", "virtio-net-pci", "virtio", 512, 1, 4),
+        ("frr/frr.qcow2", "FRRouting Appliance", NodeKind::Router, "10.0", "virtio-net-pci", "virtio", 256, 1, 4),
+        ("arista/veos.qcow2", "Arista vEOS Switch", NodeKind::Switch, "4.31", "e1000", "virtio", 2048, 2, 8),
+        ("alpine/alpine.qcow2", "Alpine Linux Server", NodeKind::Server, "3.20", "virtio-net-pci", "virtio", 256, 1, 2),
         ("ubuntu/kali.qcow2", "Kali Linux Workstation", NodeKind::Pc, "Rolling", "virtio-net-pci", "virtio", 2048, 2, 1),
     ];
     for (rel, label, kind, ver, nic, disk_if, ram, cpus, ports) in known {
@@ -608,8 +631,50 @@ impl AsyncFilePicker {
     }
 }
 
+/// Per-port VLAN & admin state for L2Fabric transparent bridges/switches.
+#[derive(Debug, Clone)]
+pub struct FabricPortVlan {
+    pub name: String,
+    pub enabled: bool,
+    pub vlan_id: Option<u16>,
+    pub tagged: bool,
+}
+
+/// L2Fabric node descriptor distinguishing Managed 802.1Q Switches from dumb Hubs/Splitters.
+#[derive(Debug, Clone)]
+pub struct FabricL2Node {
+    pub is_managed_switch: bool,
+    pub ports: Vec<FabricPortVlan>,
+}
+
+/// Learned CAM/FDB entry inside a Managed Virtual Switch.
+#[derive(Debug, Clone)]
+pub struct FabricMacEntry {
+    pub mac: [u8; 6],
+    pub port_idx: usize,
+    pub port_name: String,
+    pub vlan_id: u16,
+    pub last_seen_s: f32,
+}
+
+/// Resolved destination delivery emitted by `forward_l2_fabric_frame`.
+#[derive(Debug, Clone)]
+pub struct ResolvedFabricEgress {
+    pub dst_node: u32,
+    pub dst_port_idx: usize,
+    pub delay_ms: u32,
+    pub jitter_ms: f32,
+    pub loss_pct: f32,
+    pub bandwidth_mbps: f32,
+    pub payload: Vec<u8>,
+}
+
+const MAC_AGING_SECS: f32 = 300.0;
+const MAC_TABLE_MAX_ENTRIES: usize = 512;
+const DEFAULT_FABRIC_MTU: u16 = 1500;
+
 /// Shared live topology snapshot consumed by the in-process L2 UDP Ethernet Fabric thread.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct FabricLinkRule {
     pub link_id: u32,
     pub a_node: u32,
@@ -618,15 +683,37 @@ pub struct FabricLinkRule {
     pub b_port_idx: usize,
     pub up: bool,
     pub delay_ms: u32,
+    pub jitter_ms: f32,
     pub loss_pct: f32,
     /// Effective link bandwidth in Mbps (incorporates both manual Link Quality cap and live Wi-Fi RF MCS).
     pub bandwidth_mbps: f32,
+    /// Maximum L3 payload size in bytes (excluding Ethernet/802.1Q header).
+    pub mtu: u16,
+}
+
+impl Default for FabricLinkRule {
+    fn default() -> Self {
+        Self {
+            link_id: 0,
+            a_node: 0,
+            a_port_idx: 0,
+            b_node: 0,
+            b_port_idx: 0,
+            up: false,
+            delay_ms: 0,
+            jitter_ms: 0.0,
+            loss_pct: 0.0,
+            bandwidth_mbps: 1000.0,
+            mtu: DEFAULT_FABRIC_MTU,
+        }
+    }
 }
 
 #[derive(Default)]
 pub struct FabricShared {
     pub links: Arc<Vec<FabricLinkRule>>,
-    pub l2_bridge_nodes: Arc<HashSet<u32>>,
+    pub l2_nodes: Arc<HashMap<u32, FabricL2Node>>,
+    pub switch_mac_tables: HashMap<u32, HashMap<(u16, [u8; 6]), FabricMacEntry>>,
     pub capture_link_id: Option<u32>,
     pub captured_frames: VecDeque<PacketFrame>,
     pub captured_raw_packets: VecDeque<RawCapturedPacket>,
@@ -748,6 +835,7 @@ pub struct QemuRuntimeManager {
     pub active_account: String,
     vms: HashMap<u32, RunningVm>,
     pub fabric: Arc<Mutex<FabricShared>>,
+    carrier_states: Mutex<HashMap<(u32, usize), bool>>,
     fabric_started_at: Instant,
 }
 
@@ -758,6 +846,7 @@ impl QemuRuntimeManager {
             active_account: "admin".to_string(),
             vms: HashMap::new(),
             fabric: Arc::new(Mutex::new(FabricShared::default())),
+            carrier_states: Mutex::new(HashMap::new()),
             fabric_started_at: Instant::now(),
         }
     }
@@ -876,40 +965,185 @@ impl QemuRuntimeManager {
     }
 
     pub fn sync_fabric(&self, lab: &Lab) {
-        let Ok(mut shared) = self.fabric.lock() else {
-            return;
-        };
-        let bridges: HashSet<u32> = lab
-            .nodes
-            .iter()
-            .filter(|n| n.kind.is_l2_transparent() && n.vm_image_path.is_none())
-            .map(|n| n.id)
-            .collect();
-        shared.l2_bridge_nodes = Arc::new(bridges);
-
-        let links: Vec<FabricLinkRule> = lab
-            .links
-            .iter()
-            .filter_map(|l| {
-                let na = lab.node(l.a_node)?;
-                let nb = lab.node(l.b_node)?;
-                let a_idx = na.interfaces.iter().position(|i| i.name == l.a_port)?;
-                let b_idx = nb.interfaces.iter().position(|i| i.name == l.b_port)?;
-                let eff = crate::pro_tools::effective_link_physics(lab, l);
-                Some(FabricLinkRule {
-                    link_id: l.id,
-                    a_node: l.a_node,
-                    a_port_idx: a_idx,
-                    b_node: l.b_node,
-                    b_port_idx: b_idx,
-                    up: l.up && eff.bandwidth_mbps > 0.05 && eff.loss_pct < 99.9,
-                    delay_ms: eff.delay_ms,
-                    loss_pct: eff.loss_pct,
-                    bandwidth_mbps: eff.bandwidth_mbps,
+        {
+            let Ok(mut shared) = self.fabric.lock() else {
+                return;
+            };
+            let l2_nodes: HashMap<u32, FabricL2Node> = lab
+                .nodes
+                .iter()
+                .filter(|n| n.kind.is_l2_transparent() && n.vm_image_path.is_none())
+                .map(|n| {
+                    let ports = n
+                        .interfaces
+                        .iter()
+                        .map(|iface| FabricPortVlan {
+                            name: iface.name.clone(),
+                            enabled: iface.enabled,
+                            vlan_id: iface.vlan_id,
+                            tagged: iface.vlan_tagged,
+                        })
+                        .collect();
+                    (
+                        n.id,
+                        FabricL2Node {
+                            is_managed_switch: n.kind == NodeKind::Switch,
+                            ports,
+                        },
+                    )
                 })
+                .collect();
+            shared
+                .switch_mac_tables
+                .retain(|sw_id, _| l2_nodes.get(sw_id).is_some_and(|n| n.is_managed_switch));
+            shared.l2_nodes = Arc::new(l2_nodes);
+
+            let links: Vec<FabricLinkRule> = lab
+                .links
+                .iter()
+                .filter_map(|l| {
+                    let na = lab.node(l.a_node)?;
+                    let nb = lab.node(l.b_node)?;
+                    let a_idx = na.interfaces.iter().position(|i| i.name == l.a_port)?;
+                    let b_idx = nb.interfaces.iter().position(|i| i.name == l.b_port)?;
+                    let eff = crate::pro_tools::effective_link_physics(lab, l);
+                    Some(FabricLinkRule {
+                        link_id: l.id,
+                        a_node: l.a_node,
+                        a_port_idx: a_idx,
+                        b_node: l.b_node,
+                        b_port_idx: b_idx,
+                        up: l.up
+                            && na.interfaces[a_idx].enabled
+                            && nb.interfaces[b_idx].enabled
+                            && eff.bandwidth_mbps > 0.05
+                            && eff.loss_pct < 99.9,
+                        delay_ms: eff.delay_ms,
+                        jitter_ms: eff.jitter_ms,
+                        loss_pct: eff.loss_pct,
+                        bandwidth_mbps: eff.bandwidth_mbps,
+                        mtu: l.impairment.mtu.clamp(576, 9216),
+                    })
+                })
+                .collect();
+            shared.links = Arc::new(links);
+        }
+        self.sync_qmp_carriers(lab);
+    }
+
+    /// Computes whether a QEMU guest data port should report physical link carrier UP.
+    pub fn desired_port_carrier(lab: &Lab, node: &Node, port_idx: usize) -> bool {
+        let Some(iface) = node.interfaces.get(port_idx) else {
+            return false;
+        };
+        if !iface.enabled {
+            return false;
+        }
+        let Some(link) = lab.links.iter().find(|l| {
+            (l.a_node == node.id && l.a_port == iface.name)
+                || (l.b_node == node.id && l.b_port == iface.name)
+        }) else {
+            return false;
+        };
+        if !link.up {
+            return false;
+        }
+        let eff = crate::pro_tools::effective_link_physics(lab, link);
+        if eff.bandwidth_mbps <= 0.05 || eff.loss_pct >= 99.9 {
+            return false;
+        }
+        let (peer_id, peer_port) = if link.a_node == node.id && link.a_port == iface.name {
+            (link.b_node, link.b_port.as_str())
+        } else {
+            (link.a_node, link.a_port.as_str())
+        };
+        let Some(peer) = lab.node(peer_id) else {
+            return false;
+        };
+        if peer.interface(peer_port).is_some_and(|pi| !pi.enabled) {
+            return false;
+        }
+        let peer_always_on = peer.kind == NodeKind::Internet
+            || (peer.kind.is_l2_transparent() && peer.vm_image_path.is_none());
+        peer_always_on || peer.state == crate::model::NodeState::Running
+    }
+
+    /// Reconciles live QEMU NIC carrier state (`set_link`) with Canvas link/port/peer state.
+    /// Does zero filesystem/socket syscalls when no carrier boolean changed.
+    pub fn sync_qmp_carriers(&self, lab: &Lab) {
+        if self.vms.is_empty() {
+            return;
+        }
+        let mut diffs: Vec<(u32, usize, bool, PathBuf)> = Vec::new();
+        {
+            let Ok(states) = self.carrier_states.lock() else {
+                return;
+            };
+            for (&nid, vm) in &self.vms {
+                if vm.info.started_at.elapsed() < Duration::from_millis(250) {
+                    continue;
+                }
+                let Some(node) = lab.node(nid) else {
+                    continue;
+                };
+                let port_count = node.interfaces.len().min(16);
+                let mut any_diff = false;
+                for port_idx in 0..port_count {
+                    let desired = Self::desired_port_carrier(lab, node, port_idx);
+                    if states.get(&(nid, port_idx)) != Some(&desired) {
+                        any_diff = true;
+                        diffs.push((nid, port_idx, desired, vm.info.qmp_sock.clone()));
+                    }
+                }
+                if any_diff && !vm.info.qmp_sock.exists() {
+                    diffs.retain(|d| d.0 != nid);
+                }
+            }
+        }
+        if diffs.is_empty() {
+            return;
+        }
+        for (nid, port_idx, desired, sock) in diffs {
+            let cmd = format!(
+                r#"{{"execute":"set_link","arguments":{{"name":"nic_p{port_idx}","up":{desired}}}}}"#
+            );
+            if send_qmp_command(&sock, &cmd).is_ok() {
+                if let Ok(mut states) = self.carrier_states.lock() {
+                    states.insert((nid, port_idx), desired);
+                }
+            }
+        }
+    }
+
+    /// Returns a snapshot of learned MAC entries on a Managed Virtual Switch paired with age in seconds.
+    pub fn switch_mac_table(&self, switch_id: u32) -> Vec<(FabricMacEntry, f32)> {
+        let now_s = self.fabric_started_at.elapsed().as_secs_f32();
+        let Ok(shared) = self.fabric.lock() else {
+            return Vec::new();
+        };
+        let Some(table) = shared.switch_mac_tables.get(&switch_id) else {
+            return Vec::new();
+        };
+        let mut rows: Vec<(FabricMacEntry, f32)> = table
+            .values()
+            .filter_map(|e| {
+                let age = (now_s - e.last_seen_s).max(0.0);
+                if age <= MAC_AGING_SECS {
+                    Some((e.clone(), age))
+                } else {
+                    None
+                }
             })
             .collect();
-        shared.links = Arc::new(links);
+        rows.sort_by_key(|(e, _)| (e.vlan_id, e.port_idx, e.mac));
+        rows
+    }
+
+    /// Flushes all learned CAM/FDB entries on a Managed Virtual Switch.
+    pub fn clear_switch_mac_table(&self, switch_id: u32) {
+        if let Ok(mut shared) = self.fabric.lock() {
+            shared.switch_mac_tables.remove(&switch_id);
+        }
     }
 
     pub fn set_capture_link(&self, link_id: Option<u32>) {
@@ -974,12 +1208,16 @@ impl QemuRuntimeManager {
                 vm.port_sockets_stop.store(true, Ordering::Relaxed);
                 let _ = fs::remove_file(&vm.info.qmp_sock);
             }
+            if let Ok(mut states) = self.carrier_states.lock() {
+                states.retain(|&(node_id, _), _| node_id != nid);
+            }
             if let Some(n) = lab.node_mut(nid) {
                 n.state = crate::model::NodeState::Stopped;
                 n.cpu_pct = 0.0;
                 n.mem_used_mb = 0;
             }
         }
+        self.sync_qmp_carriers(lab);
     }
 
     pub fn is_desktop_node(node: &Node) -> bool {
@@ -1179,17 +1417,14 @@ impl QemuRuntimeManager {
         };
         let cpus = node.cpus.max(1);
         let accel = if self.host.kvm_available { "kvm" } else { "tcg" };
-        let machine_arg = if self.host.kvm_available {
-            "pc,accel=kvm:tcg"
-        } else {
-            "pc,accel=tcg"
-        };
+        let (machine_arg, net_args, needs_udp_relay) =
+            build_qemu_network_and_machine_args(lab, node, &nic_model, self.host.kvm_available);
 
         let mut args: Vec<String> = vec![
             "-name".into(),
             format!("labing-{}", node.name),
             "-machine".into(),
-            machine_arg.into(),
+            machine_arg,
             "-m".into(),
             ram.to_string(),
             "-smp".into(),
@@ -1211,7 +1446,6 @@ impl QemuRuntimeManager {
             args.extend(["-display".into(), "none".into()]);
         }
 
-        let mgmt_netdev = build_mgmt_netdev_arg(node);
         args.extend([
             "-drive".into(),
             format!("file={},format=qcow2,if={}", overlay_path.display(), disk_if),
@@ -1221,14 +1455,6 @@ impl QemuRuntimeManager {
             "chardev:con0".into(),
             "-qmp".into(),
             format!("unix:{},server=on,wait=off", qmp_sock.display()),
-            "-netdev".into(),
-            mgmt_netdev,
-            "-device".into(),
-            format!(
-                "{nic_model},netdev=mgmt,mac=02:4c:ab:{:02x}:{:02x}:00",
-                (node.id >> 8) & 0xFF,
-                node.id & 0xFF
-            ),
         ]);
 
         // Real-VM Office Device extensions (Printer / NAS):
@@ -1278,24 +1504,17 @@ impl QemuRuntimeManager {
             args.push("host".into());
         }
 
-        let data_ports = node.interfaces.len().min(8);
-        for port_idx in 0..data_ports {
-            let vm_p = vm_udp_port(node.id, port_idx);
-            let fab_p = fabric_udp_port(node.id, port_idx);
-            let mac = &node.interfaces[port_idx].mac;
-            args.push("-netdev".into());
-            args.push(format!(
-                "socket,id=p{port_idx},udp=127.0.0.1:{fab_p},localaddr=127.0.0.1:{vm_p}"
-            ));
-            args.push("-device".into());
-            args.push(format!("{nic_model},netdev=p{port_idx},mac={mac}"));
-        }
+        // Attach Canvas data NICs FIRST (1:1 mapping: ether1/eth0 = Canvas port 1), then optional OOB mgmt NIC LAST.
+        args.extend(net_args);
 
         let cmdline_preview = format!("{} {}", qemu_bin.display(), args.join(" "));
 
         let port_stop = Arc::new(AtomicBool::new(false));
-        let mut relay_handles = Vec::with_capacity(data_ports);
-        for port_idx in 0..data_ports {
+        let mut relay_handles = Vec::with_capacity(needs_udp_relay.len());
+        for (port_idx, needs_relay) in needs_udp_relay.iter().enumerate() {
+            if !*needs_relay {
+                continue;
+            }
             if let Some(h) = spawn_fabric_port_relay(
                 node.id,
                 port_idx,
@@ -1383,6 +1602,9 @@ impl QemuRuntimeManager {
         for handle in vm.relay_handles {
             let _ = handle.join();
         }
+        if let Ok(mut states) = self.carrier_states.lock() {
+            states.retain(|&(nid, _), _| nid != node_id);
+        }
         let _ = fs::remove_file(&vm.info.qmp_sock);
         format!("Stopped QEMU VM (PID {})", vm.info.pid)
     }
@@ -1435,8 +1657,8 @@ impl Drop for QemuRuntimeManager {
 
 fn send_qmp_command(sock_path: &Path, json_cmd: &str) -> Result<(), String> {
     let mut stream = UnixStream::connect(sock_path).map_err(|e| format!("QMP connect failed: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(150)));
     let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
     let mut greeting = String::new();
     let _ = reader.read_line(&mut greeting);
@@ -1448,7 +1670,452 @@ fn send_qmp_command(sock_path: &Path, json_cmd: &str) -> Result<(), String> {
     stream
         .write_all(format!("{json_cmd}\n").as_bytes())
         .map_err(|e| e.to_string())?;
+    let mut reply = String::new();
+    let _ = reader.read_line(&mut reply);
+    if reply.contains("\"error\"") {
+        return Err(format!("QMP error: {}", reply.trim()));
+    }
     Ok(())
+}
+
+/// Checks if `node`'s interface at `port_idx` is directly cabled to a `NodeKind::Internet` cloud node.
+fn is_direct_internet_port(lab: &Lab, node: &Node, port_idx: usize) -> bool {
+    let Some(iface) = node.interfaces.get(port_idx) else {
+        return false;
+    };
+    lab.links.iter().any(|l| {
+        if l.a_node == node.id && l.a_port == iface.name {
+            lab.node(l.b_node).is_some_and(|n| n.kind == NodeKind::Internet)
+        } else if l.b_node == node.id && l.b_port == iface.name {
+            lab.node(l.a_node).is_some_and(|n| n.kind == NodeKind::Internet)
+        } else {
+            false
+        }
+    })
+}
+
+/// Builds the `-machine` string and ordered `-netdev`/`-device` arguments for a QEMU VM.
+/// Canvas data ports (`p0..pN`) are always placed BEFORE the optional OOB management NIC (`mgmt`)
+/// so `ether1`/`eth0` inside the guest matches Canvas port 1 directly.
+/// Returns `(machine_arg, net_args, needs_udp_relay_per_port)`.
+pub fn build_qemu_network_and_machine_args(
+    lab: &Lab,
+    node: &Node,
+    default_nic_model: &str,
+    kvm_available: bool,
+) -> (String, Vec<String>, Vec<bool>) {
+    let effective_nic = node
+        .qemu_nic_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_nic_model);
+    let data_ports = node.interfaces.len().min(16);
+    let chipset = match node.qemu_machine.as_deref() {
+        Some("q35") => "q35",
+        Some("pc") => "pc",
+        _ if data_ports > 6 => "q35",
+        _ => "pc",
+    };
+    let machine_arg = if kvm_available {
+        format!("{chipset},accel=kvm:tcg")
+    } else {
+        format!("{chipset},accel=tcg")
+    };
+
+    let mut net_args = Vec::with_capacity((data_ports + 1) * 4);
+    let mut needs_udp_relay = Vec::with_capacity(data_ports);
+    let mut hostfwd_assigned = node.qemu_oob_mgmt;
+
+    for port_idx in 0..data_ports {
+        let mac = &node.interfaces[port_idx].mac;
+        if is_direct_internet_port(lab, node, port_idx) {
+            let include_hostfwd = !hostfwd_assigned;
+            let netdev = build_wan_slirp_netdev_arg(node, port_idx, include_hostfwd);
+            hostfwd_assigned = true;
+            net_args.push("-netdev".into());
+            net_args.push(netdev);
+            net_args.push("-device".into());
+            net_args.push(format!("{effective_nic},id=nic_p{port_idx},netdev=p{port_idx},mac={mac}"));
+            needs_udp_relay.push(false);
+        } else {
+            let vm_p = vm_udp_port(node.id, port_idx);
+            let fab_p = fabric_udp_port(node.id, port_idx);
+            net_args.push("-netdev".into());
+            net_args.push(format!(
+                "socket,id=p{port_idx},udp=127.0.0.1:{fab_p},localaddr=127.0.0.1:{vm_p}"
+            ));
+            net_args.push("-device".into());
+            net_args.push(format!("{effective_nic},id=nic_p{port_idx},netdev=p{port_idx},mac={mac}"));
+            needs_udp_relay.push(true);
+        }
+    }
+
+    if node.qemu_oob_mgmt {
+        net_args.push("-netdev".into());
+        net_args.push(build_mgmt_netdev_arg(node));
+        net_args.push("-device".into());
+        net_args.push(format!(
+            "{effective_nic},id=nic_mgmt,netdev=mgmt,mac=02:4c:ab:{:02x}:{:02x}:00",
+            (node.id >> 8) & 0xFF,
+            node.id & 0xFF
+        ));
+    }
+
+    (machine_arg, net_args, needs_udp_relay)
+}
+
+/// Parses an Ethernet frame's optional IEEE 802.1Q VLAN header (`0x8100`).
+/// Returns `(vlan_id_if_tagged, ethernet_header_len)`.
+pub fn parse_frame_vlan(frame: &[u8]) -> (Option<u16>, usize) {
+    if frame.len() >= 18 && frame[12] == 0x81 && frame[13] == 0x00 {
+        let vid = u16::from_be_bytes([frame[14], frame[15]]) & 0x0FFF;
+        (Some(vid), 18)
+    } else {
+        (None, 14)
+    }
+}
+
+/// Returns the L3 payload length inside an Ethernet frame (excluding 14B header or 18B 802.1Q header).
+pub fn ethernet_l3_payload_len(frame: &[u8]) -> usize {
+    let (_, hdr_len) = parse_frame_vlan(frame);
+    frame.len().saturating_sub(hdr_len)
+}
+
+/// Strips an IEEE 802.1Q VLAN tag (`0x8100`) if present.
+pub fn strip_vlan_tag(frame: &[u8]) -> Vec<u8> {
+    if frame.len() >= 18 && frame[12] == 0x81 && frame[13] == 0x00 {
+        let mut out = Vec::with_capacity(frame.len() - 4);
+        out.extend_from_slice(&frame[0..12]);
+        out.extend_from_slice(&frame[16..]);
+        out
+    } else {
+        frame.to_vec()
+    }
+}
+
+/// Inserts or updates an IEEE 802.1Q VLAN tag (`0x8100`) preserving PCP/DEI bits when already tagged.
+pub fn set_or_insert_vlan_tag(frame: &[u8], vid: u16) -> Vec<u8> {
+    let v = vid & 0x0FFF;
+    if frame.len() >= 18 && frame[12] == 0x81 && frame[13] == 0x00 {
+        let mut out = frame.to_vec();
+        out[14] = (out[14] & 0xF0) | ((v >> 8) as u8 & 0x0F);
+        out[15] = (v & 0xFF) as u8;
+        out
+    } else if frame.len() >= 14 {
+        let mut out = Vec::with_capacity(frame.len() + 4);
+        out.extend_from_slice(&frame[0..12]);
+        out.extend_from_slice(&[0x81, 0x00, ((v >> 8) as u8) & 0x0F, (v & 0xFF) as u8]);
+        out.extend_from_slice(&frame[12..]);
+        out
+    } else {
+        frame.to_vec()
+    }
+}
+
+/// Evaluates one ingress Ethernet frame across the L2Fabric topology:
+/// - Managed Virtual Switches perform MAC learning (CAM/FDB with aging), unicast filtering, and
+///   real IEEE 802.1Q Access/Trunk tagging & stripping.
+/// - Dumb bridges (Hub / Splitter / ONU) flood unchanged frames.
+/// - Per-VLAN loop guard eliminates broadcast storms across cyclic switch triangles.
+/// - Per-link L3 MTU drops oversized frames (with baby-giant allowance for 802.1Q 4-byte headers).
+///
+/// Returns `(egress_deliveries, traversed_wire_frames)` where each traversed item is `(link_id, wire_bytes)`.
+pub fn forward_l2_fabric_frame(
+    shared: &mut FabricShared,
+    src_node: u32,
+    src_port_idx: usize,
+    raw_frame: &[u8],
+    now_s: f32,
+) -> (Vec<ResolvedFabricEgress>, Vec<(u32, Vec<u8>)>) {
+    if raw_frame.len() < 14 {
+        return (Vec::new(), Vec::new());
+    }
+    let mut dst_mac = [0u8; 6];
+    let mut src_mac = [0u8; 6];
+    dst_mac.copy_from_slice(&raw_frame[0..6]);
+    src_mac.copy_from_slice(&raw_frame[6..12]);
+    let is_unicast_src = (src_mac[0] & 0x01) == 0;
+    let is_group_dst = (dst_mac[0] & 0x01) != 0;
+
+    let links_snap = Arc::clone(&shared.links);
+    let l2_snap = Arc::clone(&shared.l2_nodes);
+    let mut dests: Vec<ResolvedFabricEgress> = Vec::new();
+    let mut traversed_links: Vec<(u32, Vec<u8>)> = Vec::new();
+
+    #[derive(Clone)]
+    struct HopState {
+        node_id: u32,
+        in_port: usize,
+        delay_ms: u32,
+        jitter_ms: f32,
+        loss_pct: f32,
+        bw_mbps: f32,
+        frame: Vec<u8>,
+    }
+
+    let mut queue: VecDeque<HopState> = VecDeque::new();
+    let raw_l3_len = ethernet_l3_payload_len(raw_frame);
+
+    for l in links_snap.iter() {
+        if !l.up {
+            continue;
+        }
+        let peer = if l.a_node == src_node && l.a_port_idx == src_port_idx {
+            Some((l.b_node, l.b_port_idx))
+        } else if l.b_node == src_node && l.b_port_idx == src_port_idx {
+            Some((l.a_node, l.a_port_idx))
+        } else {
+            None
+        };
+        let Some((pn, pp)) = peer else {
+            continue;
+        };
+        if raw_l3_len > l.mtu as usize {
+            continue;
+        }
+        traversed_links.push((l.link_id, raw_frame.to_vec()));
+        if l2_snap.contains_key(&pn) {
+            queue.push_back(HopState {
+                node_id: pn,
+                in_port: pp,
+                delay_ms: l.delay_ms,
+                jitter_ms: l.jitter_ms,
+                loss_pct: l.loss_pct,
+                bw_mbps: l.bandwidth_mbps,
+                frame: raw_frame.to_vec(),
+            });
+        } else {
+            dests.push(ResolvedFabricEgress {
+                dst_node: pn,
+                dst_port_idx: pp,
+                delay_ms: l.delay_ms,
+                jitter_ms: l.jitter_ms,
+                loss_pct: l.loss_pct,
+                bandwidth_mbps: l.bandwidth_mbps,
+                payload: raw_frame.to_vec(),
+            });
+        }
+    }
+
+    let mut visited_dumb: HashSet<u32> = HashSet::new();
+    let mut visited_sw_vlan: HashSet<(u32, u16)> = HashSet::new();
+
+    while let Some(hop) = queue.pop_front() {
+        let Some(l2_node) = l2_snap.get(&hop.node_id) else {
+            continue;
+        };
+
+        if !l2_node.is_managed_switch {
+            if !visited_dumb.insert(hop.node_id) {
+                continue;
+            }
+            let cur_l3_len = ethernet_l3_payload_len(&hop.frame);
+            for l in links_snap.iter() {
+                if !l.up || cur_l3_len > l.mtu as usize {
+                    continue;
+                }
+                let out = if l.a_node == hop.node_id && l.a_port_idx != hop.in_port {
+                    Some((l.b_node, l.b_port_idx))
+                } else if l.b_node == hop.node_id && l.b_port_idx != hop.in_port {
+                    Some((l.a_node, l.a_port_idx))
+                } else {
+                    None
+                };
+                let Some((pn, pp)) = out else {
+                    continue;
+                };
+                if pn == src_node && pp == src_port_idx {
+                    continue;
+                }
+                let combined_loss = 100.0
+                    * (1.0
+                        - (1.0 - (hop.loss_pct / 100.0).clamp(0.0, 1.0))
+                            * (1.0 - (l.loss_pct / 100.0).clamp(0.0, 1.0)));
+                let next_dly = hop.delay_ms.saturating_add(l.delay_ms);
+                let next_jit = hop.jitter_ms + l.jitter_ms;
+                let next_bw = hop.bw_mbps.min(l.bandwidth_mbps);
+                traversed_links.push((l.link_id, hop.frame.clone()));
+                if l2_snap.contains_key(&pn) {
+                    queue.push_back(HopState {
+                        node_id: pn,
+                        in_port: pp,
+                        delay_ms: next_dly,
+                        jitter_ms: next_jit,
+                        loss_pct: combined_loss,
+                        bw_mbps: next_bw,
+                        frame: hop.frame.clone(),
+                    });
+                } else {
+                    dests.push(ResolvedFabricEgress {
+                        dst_node: pn,
+                        dst_port_idx: pp,
+                        delay_ms: next_dly,
+                        jitter_ms: next_jit,
+                        loss_pct: combined_loss,
+                        bandwidth_mbps: next_bw,
+                        payload: hop.frame.clone(),
+                    });
+                }
+            }
+            continue;
+        }
+
+        // Managed IEEE 802.1Q Virtual Switch pipeline
+        let in_cfg = l2_node.ports.get(hop.in_port);
+        if in_cfg.is_some_and(|c| !c.enabled) {
+            continue;
+        }
+        let (frame_vid, _) = parse_frame_vlan(&hop.frame);
+        let vlan: u16 = if in_cfg.is_some_and(|c| c.tagged) {
+            match in_cfg.and_then(|c| c.vlan_id) {
+                None => frame_vid.unwrap_or(1),
+                Some(allowed) => {
+                    if frame_vid == Some(allowed) {
+                        allowed
+                    } else {
+                        continue;
+                    }
+                }
+            }
+        } else {
+            let pvid = in_cfg.and_then(|c| c.vlan_id).unwrap_or(1);
+            if frame_vid.is_none() || frame_vid == Some(pvid) {
+                pvid
+            } else {
+                continue;
+            }
+        };
+
+        if !visited_sw_vlan.insert((hop.node_id, vlan)) {
+            continue;
+        }
+
+        // Learn unicast source MAC into this switch's CAM/FDB table
+        if is_unicast_src {
+            let table = shared.switch_mac_tables.entry(hop.node_id).or_default();
+            if table.len() > 64 {
+                table.retain(|_, e| now_s - e.last_seen_s <= MAC_AGING_SECS);
+            }
+            if table.len() < MAC_TABLE_MAX_ENTRIES || table.contains_key(&(vlan, src_mac)) {
+                let port_name = in_cfg
+                    .map(|c| c.name.clone())
+                    .unwrap_or_else(|| format!("swp{}", hop.in_port + 1));
+                table.insert(
+                    (vlan, src_mac),
+                    FabricMacEntry {
+                        mac: src_mac,
+                        port_idx: hop.in_port,
+                        port_name,
+                        vlan_id: vlan,
+                        last_seen_s: now_s,
+                    },
+                );
+            }
+        }
+
+        let learned_port = if !is_group_dst {
+            shared
+                .switch_mac_tables
+                .get(&hop.node_id)
+                .and_then(|t| t.get(&(vlan, dst_mac)))
+                .filter(|e| now_s - e.last_seen_s <= MAC_AGING_SECS)
+                .map(|e| e.port_idx)
+        } else {
+            None
+        };
+        if learned_port == Some(hop.in_port) {
+            continue;
+        }
+
+        for l in links_snap.iter() {
+            if !l.up {
+                continue;
+            }
+            let out = if l.a_node == hop.node_id && l.a_port_idx != hop.in_port {
+                Some((l.a_port_idx, l.b_node, l.b_port_idx))
+            } else if l.b_node == hop.node_id && l.b_port_idx != hop.in_port {
+                Some((l.b_port_idx, l.a_node, l.a_port_idx))
+            } else {
+                None
+            };
+            let Some((out_port, pn, pp)) = out else {
+                continue;
+            };
+            if learned_port.is_some_and(|lp| lp != out_port) {
+                continue;
+            }
+            if pn == src_node && pp == src_port_idx {
+                continue;
+            }
+            let out_cfg = l2_node.ports.get(out_port);
+            if out_cfg.is_some_and(|c| !c.enabled) {
+                continue;
+            }
+            let out_frame = if out_cfg.is_some_and(|c| c.tagged) {
+                let allowed = match out_cfg.and_then(|c| c.vlan_id) {
+                    None => true,
+                    Some(v) => v == vlan,
+                };
+                if !allowed {
+                    continue;
+                }
+                set_or_insert_vlan_tag(&hop.frame, vlan)
+            } else {
+                let pvid = out_cfg.and_then(|c| c.vlan_id).unwrap_or(1);
+                if pvid != vlan {
+                    continue;
+                }
+                strip_vlan_tag(&hop.frame)
+            };
+            if ethernet_l3_payload_len(&out_frame) > l.mtu as usize {
+                continue;
+            }
+            let combined_loss = 100.0
+                * (1.0
+                    - (1.0 - (hop.loss_pct / 100.0).clamp(0.0, 1.0))
+                        * (1.0 - (l.loss_pct / 100.0).clamp(0.0, 1.0)));
+            let next_dly = hop.delay_ms.saturating_add(l.delay_ms);
+            let next_jit = hop.jitter_ms + l.jitter_ms;
+            let next_bw = hop.bw_mbps.min(l.bandwidth_mbps);
+            traversed_links.push((l.link_id, out_frame.clone()));
+            if l2_snap.contains_key(&pn) {
+                queue.push_back(HopState {
+                    node_id: pn,
+                    in_port: pp,
+                    delay_ms: next_dly,
+                    jitter_ms: next_jit,
+                    loss_pct: combined_loss,
+                    bw_mbps: next_bw,
+                    frame: out_frame,
+                });
+            } else {
+                dests.push(ResolvedFabricEgress {
+                    dst_node: pn,
+                    dst_port_idx: pp,
+                    delay_ms: next_dly,
+                    jitter_ms: next_jit,
+                    loss_pct: combined_loss,
+                    bandwidth_mbps: next_bw,
+                    payload: out_frame,
+                });
+            }
+        }
+    }
+
+    (dests, traversed_links)
+}
+
+fn next_xorshift64(state: &mut u64) -> u64 {
+    let mut x = *state;
+    if x == 0 {
+        x = 0x9E37_79B9_7F4A_7C15;
+    }
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    x
 }
 
 fn read_proc_rss_mb(pid: u32) -> u32 {
@@ -1781,12 +2448,13 @@ pub fn spawn_fabric_port_relay(
     let _ = sock.set_read_timeout(Some(Duration::from_millis(40)));
 
     let handle = thread::spawn(move || {
-        let mut buf = [0u8; 4096];
+        let mut buf = [0u8; 9600];
         let mut delayed_queue: BinaryHeap<Reverse<ScheduledFrame>> = BinaryHeap::new();
         let mut loss_accum: HashMap<(u32, usize), f32> = HashMap::new();
         // Per-destination token bucket: (available_bytes, last_refill_instant)
         let mut rate_buckets: HashMap<(u32, usize), (f64, Instant)> = HashMap::new();
         let mut sched_seq: u64 = 0;
+        let mut rng_state: u64 = 0x9E37_79B9_7F4A_7C15 ^ ((src_node as u64) << 16) ^ (src_port_idx as u64);
 
         while !stop.load(Ordering::Relaxed) {
             // Drain any due delayed/shaped frames without blocking the socket receive loop
@@ -1811,96 +2479,29 @@ pub fn spawn_fabric_port_relay(
                 continue;
             }
 
-            let targets: Vec<(u32, usize, u32, f32, f32)> = {
+            let targets: Vec<ResolvedFabricEgress> = {
                 let Ok(mut shared) = fabric.lock() else {
                     continue;
                 };
-                let mut dests = Vec::new();
-                let mut visited_l2 = Vec::new();
-                // O(1) Arc refcount clones — zero Vec/HashSet allocation per Ethernet frame!
-                let links_snap = Arc::clone(&shared.links);
-                let bridges_snap = Arc::clone(&shared.l2_bridge_nodes);
-                let mut traversed_link_ids: Vec<u32> = Vec::new();
-
-                for l in links_snap.iter() {
-                    if !l.up {
-                        continue;
-                    }
-                    let peer = if l.a_node == src_node && l.a_port_idx == src_port_idx {
-                        Some((l.b_node, l.b_port_idx, l.link_id, l.delay_ms, l.loss_pct, l.bandwidth_mbps))
-                    } else if l.b_node == src_node && l.b_port_idx == src_port_idx {
-                        Some((l.a_node, l.a_port_idx, l.link_id, l.delay_ms, l.loss_pct, l.bandwidth_mbps))
-                    } else {
-                        None
-                    };
-                    if let Some((pn, pp, lid, dly, loss, bw)) = peer {
-                        traversed_link_ids.push(lid);
-                        if bridges_snap.contains(&pn) {
-                            visited_l2.push((pn, pp, dly, loss, bw));
-                        } else {
-                            dests.push((pn, pp, dly, loss, bw));
-                        }
-                    }
-                }
-
-                // Multi-hop BFS through chained Virtual Switches / Hubs
-                let mut seen_switches = HashSet::new();
-                let mut queue = VecDeque::new();
-                for item in visited_l2 {
-                    if seen_switches.insert(item.0) {
-                        queue.push_back(item);
-                    }
-                }
-                while let Some((sw_id, in_port, d0, l0, bw0)) = queue.pop_front() {
-                    for l in links_snap.iter() {
-                        if !l.up {
-                            continue;
-                        }
-                        let combined_loss =
-                            100.0 * (1.0 - (1.0 - (l0 / 100.0).clamp(0.0, 1.0)) * (1.0 - (l.loss_pct / 100.0).clamp(0.0, 1.0)));
-                        let min_bw = bw0.min(l.bandwidth_mbps);
-                        let out = if l.a_node == sw_id && l.a_port_idx != in_port {
-                            Some((l.b_node, l.b_port_idx, l.link_id, d0.saturating_add(l.delay_ms), combined_loss, min_bw))
-                        } else if l.b_node == sw_id && l.b_port_idx != in_port {
-                            Some((l.a_node, l.a_port_idx, l.link_id, d0.saturating_add(l.delay_ms), combined_loss, min_bw))
-                        } else {
-                            None
-                        };
-                        if let Some((pn, pp, lid, dly, loss, bw)) = out {
-                            // Allow hairpinning between two different ports of the same node, block self-port loop
-                            if pn == src_node && pp == src_port_idx {
-                                continue;
-                            }
-                            traversed_link_ids.push(lid);
-                            if bridges_snap.contains(&pn) {
-                                if seen_switches.insert(pn) {
-                                    queue.push_back((pn, pp, dly, loss, bw));
-                                }
-                            } else {
-                                dests.push((pn, pp, dly, loss, bw));
-                            }
-                        }
-                    }
-                }
+                let now_s = started_at.elapsed().as_secs_f32();
+                let (dests, traversed_links) =
+                    forward_l2_fabric_frame(&mut shared, src_node, src_port_idx, &buf[..len], now_s);
 
                 // Update traffic counters, in-app sniffer, & live Wireshark capture sinks
+                // using the exact wire bytes present on each cable (e.g. 0x8100 tagged on trunks).
                 let mut sent_live_targets: HashSet<CaptureTarget> = HashSet::new();
-                for lid in traversed_link_ids {
-                    *shared.link_bytes.entry(lid).or_insert(0) += len as u64;
+                for (lid, wire_bytes) in traversed_links {
+                    *shared.link_bytes.entry(lid).or_insert(0) += wire_bytes.len() as u64;
                     if shared.capture_link_id == Some(lid) {
                         shared.frame_counter = shared.frame_counter.wrapping_add(1);
-                        let frame = decode_ethernet_frame(
-                            shared.frame_counter,
-                            started_at.elapsed().as_secs_f32(),
-                            &buf[..len],
-                        );
+                        let frame = decode_ethernet_frame(shared.frame_counter, now_s, &wire_bytes);
                         shared.captured_frames.push_back(frame);
                         while shared.captured_frames.len() > 120 {
                             shared.captured_frames.pop_front();
                         }
                         shared
                             .captured_raw_packets
-                            .push_back(RawCapturedPacket::now(buf[..len].to_vec()));
+                            .push_back(RawCapturedPacket::now(wire_bytes.clone()));
                         while shared.captured_raw_packets.len() > 2048 {
                             shared.captured_raw_packets.pop_front();
                         }
@@ -1921,9 +2522,9 @@ pub fn spawn_fabric_port_relay(
                             shared.wifi_seq_counter = shared.wifi_seq_counter.wrapping_add(1);
                             if let Some(sink) = shared.live_captures.get(&target) {
                                 let payload = match sink.encapsulation {
-                                    CaptureEncapsulation::Ethernet => Some(buf[..len].to_vec()),
+                                    CaptureEncapsulation::Ethernet => Some(wire_bytes.clone()),
                                     CaptureEncapsulation::WifiRadiotap => wrap_ethernet_as_wifi_radiotap(
-                                        &buf[..len],
+                                        &wire_bytes,
                                         sink.ap_bssid,
                                         sink.ap_channel,
                                         sink.ap_rssi_dbm,
@@ -1943,13 +2544,13 @@ pub fn spawn_fabric_port_relay(
             };
 
             let recv_now = Instant::now();
-            for (dst_node, dst_port_idx, delay_ms, loss_pct, bandwidth_mbps) in targets {
-                if bandwidth_mbps <= 0.05 || loss_pct >= 99.9 {
+            for target in targets {
+                if target.bandwidth_mbps <= 0.05 || target.loss_pct >= 99.9 {
                     continue;
                 }
-                if loss_pct > 0.0 {
-                    let acc = loss_accum.entry((dst_node, dst_port_idx)).or_insert(0.0);
-                    *acc += (loss_pct / 100.0).clamp(0.0, 1.0);
+                if target.loss_pct > 0.0 {
+                    let acc = loss_accum.entry((target.dst_node, target.dst_port_idx)).or_insert(0.0);
+                    *acc += (target.loss_pct / 100.0).clamp(0.0, 1.0);
                     if *acc >= 1.0 - 1e-4 {
                         *acc -= 1.0;
                         continue;
@@ -1958,16 +2559,16 @@ pub fn spawn_fabric_port_relay(
 
                 // Token-bucket bandwidth shaper (activates when link is capped < 999 Mbps or Wi-Fi RF-shaped)
                 let mut pacing_delay_ms: u64 = 0;
-                if bandwidth_mbps > 0.05 && bandwidth_mbps < 999.0 {
-                    let rate_bps = (bandwidth_mbps as f64 * 1_000_000.0) / 8.0;
+                if target.bandwidth_mbps > 0.05 && target.bandwidth_mbps < 999.0 {
+                    let rate_bps = (target.bandwidth_mbps as f64 * 1_000_000.0) / 8.0;
                     let burst_bytes = (rate_bps * 0.045).clamp(8.0 * 1518.0, 512.0 * 1024.0);
                     let entry = rate_buckets
-                        .entry((dst_node, dst_port_idx))
+                        .entry((target.dst_node, target.dst_port_idx))
                         .or_insert((burst_bytes, recv_now));
                     let elapsed = recv_now.saturating_duration_since(entry.1).as_secs_f64();
                     entry.0 = (entry.0 + elapsed * rate_bps).min(burst_bytes);
                     entry.1 = recv_now;
-                    let frame_bytes = len as f64;
+                    let frame_bytes = target.payload.len() as f64;
                     if entry.0 >= frame_bytes {
                         entry.0 -= frame_bytes;
                     } else {
@@ -1982,8 +2583,17 @@ pub fn spawn_fabric_port_relay(
                     }
                 }
 
-                let total_delay_ms = (delay_ms.min(2000) as u64).saturating_add(pacing_delay_ms);
-                let dst_udp = vm_udp_port(dst_node, dst_port_idx);
+                // Apply signed jitter (`delay_ms ± jitter_ms`) when configured.
+                let jitter_offset_ms: i64 = if target.jitter_ms >= 0.5 {
+                    let j_max = target.jitter_ms.round().clamp(1.0, 500.0) as i64;
+                    let span = (j_max * 2 + 1) as u64;
+                    ((next_xorshift64(&mut rng_state) % span) as i64) - j_max
+                } else {
+                    0
+                };
+                let base_delay_ms = ((target.delay_ms.min(2000) as i64) + jitter_offset_ms).max(0) as u64;
+                let total_delay_ms = base_delay_ms.saturating_add(pacing_delay_ms);
+                let dst_udp = vm_udp_port(target.dst_node, target.dst_port_idx);
                 if total_delay_ms > 0 {
                     // Bound queue size to prevent unbounded memory growth under saturation
                     if delayed_queue.len() < 1024 {
@@ -1992,11 +2602,11 @@ pub fn spawn_fabric_port_relay(
                             deliver_at: recv_now + Duration::from_millis(total_delay_ms),
                             seq: sched_seq,
                             dst_udp,
-                            payload: buf[..len].to_vec(),
+                            payload: target.payload,
                         }));
                     }
                 } else {
-                    let _ = sock.send_to(&buf[..len], ("127.0.0.1", dst_udp));
+                    let _ = sock.send_to(&target.payload, ("127.0.0.1", dst_udp));
                 }
             }
         }
@@ -2174,6 +2784,14 @@ fn decode_ethernet_frame(seq: u32, time_s: f32, data: &[u8]) -> PacketFrame {
             length: data.len() as u16,
             info: "Link Layer Discovery Protocol".to_string(),
         },
+        0x8100 if data.len() >= 18 => {
+            let vid = u16::from_be_bytes([data[14], data[15]]) & 0x0FFF;
+            let untagged = strip_vlan_tag(data);
+            let mut inner = decode_ethernet_frame(seq, time_s, &untagged);
+            inner.length = data.len() as u16;
+            inner.info = format!("[VLAN {vid}] {}", inner.info);
+            inner
+        }
         0x8100 => PacketFrame {
             seq,
             time_s,
@@ -2241,30 +2859,28 @@ pub(crate) fn launch_terminal_emulator(
     Ok(())
 }
 
-/// Builds the QEMU `-netdev user,id=mgmt,...` host-forwarding argument for `node`.
-/// Real-VM Printer & NAS nodes forward their dedicated service ports (CUPS/JetDirect or SMB/NFS)
-/// alongside SSH and Web UI using `node.office_vm_ports()`.
-pub fn build_mgmt_netdev_arg(node: &Node) -> String {
+/// Builds the host-forwarding list suffix for QEMU SLIRP `user` netdev.
+fn build_hostfwd_suffix(node: &Node) -> String {
     if let Some(op) = node.office_vm_ports() {
         match node.kind {
             NodeKind::Printer => format!(
-                "user,id=mgmt,hostfwd=tcp:127.0.0.1:{}-:22,hostfwd=tcp:127.0.0.1:{}-:631,hostfwd=tcp:127.0.0.1:{}-:9100,hostfwd=tcp:127.0.0.1:{}-:80",
+                "hostfwd=tcp:127.0.0.1:{}-:22,hostfwd=tcp:127.0.0.1:{}-:631,hostfwd=tcp:127.0.0.1:{}-:9100,hostfwd=tcp:127.0.0.1:{}-:80",
                 op.ssh, op.web, op.service_primary, op.service_secondary
             ),
             NodeKind::Nas => format!(
-                "user,id=mgmt,hostfwd=tcp:127.0.0.1:{}-:22,hostfwd=tcp:127.0.0.1:{}-:80,hostfwd=tcp:127.0.0.1:{}-:445,hostfwd=tcp:127.0.0.1:{}-:2049",
+                "hostfwd=tcp:127.0.0.1:{}-:22,hostfwd=tcp:127.0.0.1:{}-:80,hostfwd=tcp:127.0.0.1:{}-:445,hostfwd=tcp:127.0.0.1:{}-:2049",
                 op.ssh, op.web, op.service_primary, op.service_secondary
             ),
             NodeKind::IpCamera => format!(
-                "user,id=mgmt,hostfwd=tcp:127.0.0.1:{}-:22,hostfwd=tcp:127.0.0.1:{}-:80,hostfwd=tcp:127.0.0.1:{}-:554,hostfwd=tcp:127.0.0.1:{}-:8080",
+                "hostfwd=tcp:127.0.0.1:{}-:22,hostfwd=tcp:127.0.0.1:{}-:80,hostfwd=tcp:127.0.0.1:{}-:554,hostfwd=tcp:127.0.0.1:{}-:8080",
                 op.ssh, op.web, op.service_primary, op.service_secondary
             ),
             NodeKind::IpPhone => format!(
-                "user,id=mgmt,hostfwd=tcp:127.0.0.1:{}-:22,hostfwd=tcp:127.0.0.1:{}-:80,hostfwd=tcp:127.0.0.1:{}-:5060,hostfwd=udp:127.0.0.1:{}-:5060,hostfwd=tcp:127.0.0.1:{}-:5061",
+                "hostfwd=tcp:127.0.0.1:{}-:22,hostfwd=tcp:127.0.0.1:{}-:80,hostfwd=tcp:127.0.0.1:{}-:5060,hostfwd=udp:127.0.0.1:{}-:5060,hostfwd=tcp:127.0.0.1:{}-:5061",
                 op.ssh, op.web, op.service_primary, op.service_primary, op.service_secondary
             ),
             NodeKind::Fingerprint => format!(
-                "user,id=mgmt,hostfwd=tcp:127.0.0.1:{}-:22,hostfwd=tcp:127.0.0.1:{}-:80,hostfwd=tcp:127.0.0.1:{}-:4370,hostfwd=tcp:127.0.0.1:{}-:8080",
+                "hostfwd=tcp:127.0.0.1:{}-:22,hostfwd=tcp:127.0.0.1:{}-:80,hostfwd=tcp:127.0.0.1:{}-:4370,hostfwd=tcp:127.0.0.1:{}-:8080",
                 op.ssh, op.web, op.service_primary, op.service_secondary
             ),
             _ => unreachable!("office_vm_ports only returns Some for Office devices"),
@@ -2274,16 +2890,55 @@ pub fn build_mgmt_netdev_arg(node: &Node) -> String {
         let ssh_port = winbox_port + 1;
         let web_port = winbox_port + 2;
         format!(
-            "user,id=mgmt,hostfwd=tcp:127.0.0.1:{winbox_port}-:8291,hostfwd=tcp:127.0.0.1:{ssh_port}-:22,hostfwd=tcp:127.0.0.1:{web_port}-:80"
+            "hostfwd=tcp:127.0.0.1:{winbox_port}-:8291,hostfwd=tcp:127.0.0.1:{ssh_port}-:22,hostfwd=tcp:127.0.0.1:{web_port}-:80"
         )
     }
+}
+
+/// Builds the QEMU `-netdev user,id=mgmt,...` host-forwarding argument for `node`.
+/// Real-VM Printer & NAS nodes forward their dedicated service ports (CUPS/JetDirect or SMB/NFS)
+/// alongside SSH and Web UI using `node.office_vm_ports()`.
+pub fn build_mgmt_netdev_arg(node: &Node) -> String {
+    format!("user,id=mgmt,{}", build_hostfwd_suffix(node))
+}
+
+/// Builds a SLIRP WAN `-netdev` when a QEMU data port is directly cabled to `NodeKind::Internet`.
+/// Hands out DHCP `203.0.113.10/24` with gateway `203.0.113.2` and DNS `203.0.113.3`.
+pub fn build_wan_slirp_netdev_arg(node: &Node, port_idx: usize, include_hostfwd: bool) -> String {
+    let base = format!("user,id=p{port_idx},net=203.0.113.0/24,dhcpstart=203.0.113.10");
+    if include_hostfwd {
+        format!("{base},{}", build_hostfwd_suffix(node))
+    } else {
+        base
+    }
+}
+
+/// Shell snippet ensuring multi-NIC Office VMs bring up the trailing OOB management NIC (`02:4c:ab:*:*:00`).
+fn ensure_all_nics_dhcp_sh() -> &'static str {
+    r#"# Ensure trailing OOB management NIC (MAC ending :00) requests DHCP even when it is not eth0
+for iface_path in /sys/class/net/*; do
+    iface="$(basename "$iface_path")"
+    [ "$iface" = "lo" ] && continue
+    ip link set "$iface" up 2>/dev/null || true
+    mac="$(cat "$iface_path/address" 2>/dev/null || true)"
+    case "$mac" in
+        02:4c:ab:*:00)
+            if ! ip -4 addr show "$iface" 2>/dev/null | grep -q "inet "; then
+                (command -v dhclient >/dev/null 2>&1 && dhclient -1 "$iface" >/dev/null 2>&1) || \
+                (command -v udhcpc >/dev/null 2>&1 && udhcpc -n -q -i "$iface" >/dev/null 2>&1) || true
+            fi
+            ;;
+    esac
+done
+"#
 }
 
 /// Generates an idempotent POSIX shell provisioning script for a Real-VM Printer or NAS guest.
 /// Supports both Debian/Ubuntu (`apt-get`) and Alpine (`apk`) base images.
 pub fn build_office_vm_provision_script(kind: NodeKind, node_name: &str) -> String {
     let host = sanitize_path_component(node_name).to_lowercase();
-    match kind {
+    let nic_dhcp = ensure_all_nics_dhcp_sh();
+    let body = match kind {
         NodeKind::Printer => format!(
             r#"#!/bin/sh
 # Lab-ing Real-VM Network Printer Provisioning Script ({host})
@@ -2494,6 +3149,11 @@ echo "[Lab-ing] Fingerprint terminal '{host}' ready: Biometric (:4370), API (:80
 "#
         ),
         _ => format!("#!/bin/sh\necho 'Lab-ing Office VM ({host})'\n"),
+    };
+    if let Some(rest) = body.strip_prefix("#!/bin/sh\n") {
+        format!("#!/bin/sh\n{nic_dhcp}{rest}")
+    } else {
+        format!("#!/bin/sh\n{nic_dhcp}{body}")
     }
 }
 
@@ -2552,8 +3212,11 @@ fn ensure_office_seed_iso(vm_dir: &Path, node: &Node) -> Option<PathBuf> {
     let (meta_data, user_data) = build_office_cloud_init_files(node.kind, &node.name, node.id);
     let meta_file = seed_dir.join("meta-data");
     let user_file = seed_dir.join("user-data");
+    let network_file = seed_dir.join("network-config");
+    let network_cfg = "version: 2\nethernets:\n  all-en:\n    match:\n      name: \"en*\"\n    dhcp4: true\n    optional: true\n  all-eth:\n    match:\n      name: \"eth*\"\n    dhcp4: true\n    optional: true\n";
     fs::write(&meta_file, meta_data).ok()?;
     fs::write(&user_file, user_data).ok()?;
+    fs::write(&network_file, network_cfg).ok()?;
 
     let status = if let Some(bin) = find_binary("xorriso", &[]) {
         Command::new(bin)
@@ -2590,6 +3253,8 @@ fn ensure_office_seed_iso(vm_dir: &Path, node: &Node) -> Option<PathBuf> {
     } else if let Some(bin) = find_binary("cloud-localds", &[]) {
         Command::new(bin)
             .args([
+                "-N".as_ref(),
+                network_file.as_os_str(),
                 iso_path.as_os_str(),
                 user_file.as_os_str(),
                 meta_file.as_os_str(),
@@ -2889,5 +3554,192 @@ mod tests {
         let far_rule = mgr.fabric.lock().unwrap().links[0].clone();
         assert!(!far_rule.up, "Out-of-range Wi-Fi client should drop in L2Fabric");
         assert_eq!(far_rule.bandwidth_mbps, 0.0);
+    }
+
+    #[test]
+    fn l2_managed_switch_8021q_tagging_mac_learning_and_loop_guard() {
+        fn make_eth_frame(dst: [u8; 6], src: [u8; 6], ethertype: u16, payload_len: usize) -> Vec<u8> {
+            let mut f = vec![0u8; 14 + payload_len];
+            f[0..6].copy_from_slice(&dst);
+            f[6..12].copy_from_slice(&src);
+            f[12..14].copy_from_slice(&ethertype.to_be_bytes());
+            f
+        }
+
+        let mut shared = FabricShared::default();
+        // Topology: 3 Managed Switches wired in a triangle (10, 11, 12)
+        //   SW1(10): p0=HostA(VLAN 10 access), p1=HostB(VLAN 10 access), p2=HostC(VLAN 20 access), p3=Trunk->SW2, p4=Trunk->SW3
+        //   SW2(11): p0=Trunk->SW1, p1=Trunk->SW3, p2=Trunk->Router(20)
+        //   SW3(12): p0=Trunk->SW1, p1=Trunk->SW2
+        let sw_ports = |extra_access: bool| -> Vec<FabricPortVlan> {
+            if extra_access {
+                vec![
+                    FabricPortVlan { name: "swp1".into(), enabled: true, vlan_id: Some(10), tagged: false },
+                    FabricPortVlan { name: "swp2".into(), enabled: true, vlan_id: Some(10), tagged: false },
+                    FabricPortVlan { name: "swp3".into(), enabled: true, vlan_id: Some(20), tagged: false },
+                    FabricPortVlan { name: "swp4".into(), enabled: true, vlan_id: None, tagged: true },
+                    FabricPortVlan { name: "swp5".into(), enabled: true, vlan_id: None, tagged: true },
+                ]
+            } else {
+                vec![
+                    FabricPortVlan { name: "swp1".into(), enabled: true, vlan_id: None, tagged: true },
+                    FabricPortVlan { name: "swp2".into(), enabled: true, vlan_id: None, tagged: true },
+                    FabricPortVlan { name: "swp3".into(), enabled: true, vlan_id: None, tagged: true },
+                ]
+            }
+        };
+        let mut l2_nodes = HashMap::new();
+        l2_nodes.insert(10, FabricL2Node { is_managed_switch: true, ports: sw_ports(true) });
+        l2_nodes.insert(11, FabricL2Node { is_managed_switch: true, ports: sw_ports(false) });
+        l2_nodes.insert(12, FabricL2Node { is_managed_switch: true, ports: sw_ports(false) });
+        shared.l2_nodes = Arc::new(l2_nodes);
+
+        shared.links = Arc::new(vec![
+            FabricLinkRule { link_id: 1, a_node: 1, a_port_idx: 0, b_node: 10, b_port_idx: 0, up: true, ..Default::default() }, // HostA
+            FabricLinkRule { link_id: 2, a_node: 2, a_port_idx: 0, b_node: 10, b_port_idx: 1, up: true, ..Default::default() }, // HostB
+            FabricLinkRule { link_id: 3, a_node: 3, a_port_idx: 0, b_node: 10, b_port_idx: 2, up: true, ..Default::default() }, // HostC (VLAN 20)
+            FabricLinkRule { link_id: 4, a_node: 10, a_port_idx: 3, b_node: 11, b_port_idx: 0, up: true, ..Default::default() }, // SW1-SW2
+            FabricLinkRule { link_id: 5, a_node: 10, a_port_idx: 4, b_node: 12, b_port_idx: 0, up: true, ..Default::default() }, // SW1-SW3
+            FabricLinkRule { link_id: 6, a_node: 11, a_port_idx: 1, b_node: 12, b_port_idx: 1, up: true, ..Default::default() }, // SW2-SW3 (loop!)
+            FabricLinkRule { link_id: 7, a_node: 11, a_port_idx: 2, b_node: 20, b_port_idx: 0, up: true, ..Default::default() }, // Router
+        ]);
+
+        let mac_a = [0x02, 0x00, 0x00, 0x00, 0x00, 0x0A];
+        let mac_r = [0x02, 0x00, 0x00, 0x00, 0x00, 0xFE];
+        let bcast = [0xFF; 6];
+
+        // 1. Untagged broadcast from HostA (Access VLAN 10)
+        let frame_bcast = make_eth_frame(bcast, mac_a, 0x0806, 28);
+        let (deliveries, _) = forward_l2_fabric_frame(&mut shared, 1, 0, &frame_bcast, 10.0);
+
+        // Must reach HostB (untagged) and Router (tagged VLAN 10) EXACTLY once (loop guard), and NEVER HostC (VLAN 20)!
+        let to_b: Vec<_> = deliveries.iter().filter(|d| d.dst_node == 2).collect();
+        let to_c: Vec<_> = deliveries.iter().filter(|d| d.dst_node == 3).collect();
+        let to_r: Vec<_> = deliveries.iter().filter(|d| d.dst_node == 20).collect();
+        assert_eq!(to_b.len(), 1, "HostB on VLAN 10 must receive broadcast once");
+        assert_eq!(parse_frame_vlan(&to_b[0].payload).0, None, "Access port must strip 802.1Q tag");
+        assert!(to_c.is_empty(), "HostC on VLAN 20 must NOT receive VLAN 10 broadcast");
+        assert_eq!(to_r.len(), 1, "Loop guard must prevent duplicate frames to Router");
+        assert_eq!(parse_frame_vlan(&to_r[0].payload).0, Some(10), "Trunk port must emit 0x8100 VLAN 10 tag");
+
+        // 2. MAC learning check: SW1 learned HostA on VLAN 10 port 0
+        let learned = shared.switch_mac_tables.get(&10).unwrap().get(&(10, mac_a)).unwrap();
+        assert_eq!(learned.port_idx, 0);
+        assert_eq!(learned.port_name, "swp1");
+
+        // 3. Tagged unicast reply from Router (VLAN 10) to HostA -> ONLY HostA receives it (untagged), NOT HostB!
+        let reply_tagged = set_or_insert_vlan_tag(&make_eth_frame(mac_a, mac_r, 0x0800, 46), 10);
+        let (reply_deliv, _) = forward_l2_fabric_frame(&mut shared, 20, 0, &reply_tagged, 11.0);
+        assert_eq!(reply_deliv.len(), 1, "Known unicast must NOT flood to HostB");
+        assert_eq!(reply_deliv[0].dst_node, 1);
+        assert_eq!(parse_frame_vlan(&reply_deliv[0].payload).0, None, "Egress to HostA Access port must be untagged");
+    }
+
+    #[test]
+    fn l2_fabric_enforces_per_link_mtu() {
+        let mut shared = FabricShared {
+            links: Arc::new(vec![FabricLinkRule {
+                link_id: 1,
+                a_node: 1,
+                a_port_idx: 0,
+                b_node: 2,
+                b_port_idx: 0,
+                up: true,
+                mtu: 1500,
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+
+        let frame_1500 = vec![0x02u8; 14 + 1500];
+        let (d_ok, _) = forward_l2_fabric_frame(&mut shared, 1, 0, &frame_1500, 1.0);
+        assert_eq!(d_ok.len(), 1, "1500B L3 frame must pass 1500 MTU");
+
+        let frame_1501 = vec![0x02u8; 14 + 1501];
+        let (d_drop, _) = forward_l2_fabric_frame(&mut shared, 1, 0, &frame_1501, 1.0);
+        assert!(d_drop.is_empty(), "1501B L3 frame must be dropped at 1500 MTU");
+
+        let tagged_1500 = set_or_insert_vlan_tag(&frame_1500, 100);
+        assert_eq!(tagged_1500.len(), 1518);
+        let (d_vlan_ok, _) = forward_l2_fabric_frame(&mut shared, 1, 0, &tagged_1500, 1.0);
+        assert_eq!(d_vlan_ok.len(), 1, "1518B 802.1Q-tagged frame (1500B L3) must pass 1500 MTU");
+
+        shared.links = Arc::new(vec![FabricLinkRule {
+            link_id: 1,
+            a_node: 1,
+            a_port_idx: 0,
+            b_node: 2,
+            b_port_idx: 0,
+            up: true,
+            mtu: 9000,
+            ..Default::default()
+        }]);
+        let jumbo_4000 = vec![0x02u8; 14 + 4000];
+        let (d_jumbo, _) = forward_l2_fabric_frame(&mut shared, 1, 0, &jumbo_4000, 1.0);
+        assert_eq!(d_jumbo.len(), 1, "4000B Jumbo frame must pass 9000 MTU");
+    }
+
+    #[test]
+    fn qemu_args_place_canvas_ports_before_mgmt_and_promote_q35() {
+        let mut lab = Lab::empty("qemu-args".into(), "QEMU Args Test".into(), String::new());
+        let r1 = lab.add_node("R1".into(), NodeKind::Router, 0.0, 0.0, 4, 256, 1);
+        let inet = lab.add_node("Internet".into(), NodeKind::Internet, 200.0, 0.0, 1, 0, 1);
+        lab.add_link(r1, "ether1".into(), inet, "eth1".into()).unwrap();
+
+        let node = lab.node(r1).unwrap();
+        let (machine, args, relays) = build_qemu_network_and_machine_args(&lab, node, "virtio-net-pci", true);
+        assert_eq!(machine, "pc,accel=kvm:tcg");
+        assert_eq!(relays, vec![false, true, true, true], "Direct Internet port uses SLIRP, not UDP relay");
+
+        let devices: Vec<&String> = args
+            .windows(2)
+            .filter_map(|w| if w[0] == "-device" { Some(&w[1]) } else { None })
+            .collect();
+        assert_eq!(devices.len(), 5, "4 canvas ports + 1 trailing OOB mgmt NIC");
+        assert!(devices[0].contains("id=nic_p0"));
+        assert!(devices[3].contains("id=nic_p3"));
+        assert!(devices[4].contains("id=nic_mgmt"));
+
+        let netdevs: Vec<&String> = args
+            .windows(2)
+            .filter_map(|w| if w[0] == "-netdev" { Some(&w[1]) } else { None })
+            .collect();
+        assert!(netdevs[0].starts_with("user,id=p0,net=203.0.113.0/24"));
+
+        // Air-gapped mode (no OOB mgmt NIC) + >6 ports -> q35 auto-promotion!
+        let sw = lab.add_node("CoreSW".into(), NodeKind::Switch, 0.0, 150.0, 10, 512, 1);
+        lab.node_mut(sw).unwrap().qemu_oob_mgmt = false;
+        lab.node_mut(sw).unwrap().qemu_nic_model = Some("e1000".into());
+        let sw_node = lab.node(sw).unwrap();
+        let (sw_machine, sw_args, sw_relays) =
+            build_qemu_network_and_machine_args(&lab, sw_node, "virtio-net-pci", false);
+        assert_eq!(sw_machine, "q35,accel=tcg");
+        assert_eq!(sw_relays.len(), 10);
+        assert!(!sw_args.iter().any(|a| a.contains("nic_mgmt")));
+        assert!(sw_args.iter().any(|a| a.starts_with("e1000,id=nic_p0")));
+    }
+
+    #[test]
+    fn decode_8021q_unwraps_inner_protocol_info() {
+        let mut arp = vec![0u8; 42];
+        arp[0..6].copy_from_slice(&[0xFF; 6]);
+        arp[6..12].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+        arp[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+        arp[20..22].copy_from_slice(&1u16.to_be_bytes()); // ARP request
+        arp[28..32].copy_from_slice(&[10, 20, 0, 10]);
+        arp[38..42].copy_from_slice(&[10, 20, 0, 1]);
+        let tagged = set_or_insert_vlan_tag(&arp, 20);
+        let frame = decode_ethernet_frame(1, 0.5, &tagged);
+        assert_eq!(frame.proto, "ARP");
+        assert_eq!(frame.length, 46);
+        assert!(frame.info.starts_with("[VLAN 20] Who has 10.20.0.1"), "got: {}", frame.info);
+    }
+
+    #[test]
+    fn infer_kind_recognizes_vyos_frr_veos_and_alpine() {
+        assert_eq!(infer_kind_from_filename(Path::new("vyos-1.4-rolling.qcow2")), NodeKind::Router);
+        assert_eq!(infer_kind_from_filename(Path::new("frr-router.qcow2")), NodeKind::Router);
+        assert_eq!(infer_kind_from_filename(Path::new("vEOS-lab-4.31.qcow2")), NodeKind::Switch);
+        assert_eq!(infer_kind_from_filename(Path::new("alpine-3.20.qcow2")), NodeKind::Server);
     }
 }

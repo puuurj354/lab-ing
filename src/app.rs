@@ -912,6 +912,10 @@ impl LabingApp {
                         };
                     }
                 }
+                CanvasAction::ClearSwitchMacTable(nid) => {
+                    self.qemu.clear_switch_mac_table(nid);
+                    self.set_toast("Cleared Switch MAC address table".to_string(), now);
+                }
                 CanvasAction::OpenRenameNode(nid) => {
                     if let Some(n) = self.active_lab().and_then(|l| l.node(nid)) {
                         self.rename_modal = RenameModalState {
@@ -1450,6 +1454,7 @@ impl LabingApp {
                             jitter_ms: l.impairment.jitter_ms,
                             loss_pct: l.impairment.loss_pct,
                             bandwidth_mbps: l.impairment.bandwidth_mbps,
+                            mtu: l.impairment.mtu,
                         };
                     }
                 }
@@ -4677,6 +4682,9 @@ impl eframe::App for LabingApp {
                     n.os_version = change.os_version;
                     n.ram_mb = change.ram_mb;
                     n.cpus = change.cpus;
+                    n.qemu_nic_model = change.qemu_nic_model;
+                    n.qemu_machine = change.qemu_machine;
+                    n.qemu_oob_mgmt = change.qemu_oob_mgmt;
                 }
                 self.qemu.sync_fabric(&self.saved_labs[idx]);
                 let any_rt = self.qemu.running_count() > 0 || self.docker.running_count() > 0;
@@ -4747,6 +4755,9 @@ impl eframe::App for LabingApp {
                     }
                 }
                 self.workspace_dirty = true;
+                if self.saved_labs[idx].mode == LabMode::RealQemu {
+                    self.qemu.sync_fabric(&self.saved_labs[idx]);
+                }
             }
             let cap_ws_active = self
                 .wireshark

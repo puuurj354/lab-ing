@@ -286,6 +286,12 @@ fn render_node_inspector(
         render_runtime(ui, p, c, node, engine, running, actions);
     }
 
+    // ---- Live CAM / MAC Address Table for Managed Virtual Switch ----
+    if engine == NodeEngine::VirtualFabric && node.kind == NodeKind::Switch {
+        section_heading(ui, p, "MAC ADDRESS TABLE (FDB)");
+        render_switch_mac_table(ui, p, c, nid, actions);
+    }
+
     // ---- Tools ----
     section_heading(ui, p, "TOOLS");
     render_node_tools(ui, p, c, node, engine, actions);
@@ -422,6 +428,17 @@ fn render_interfaces(
                     let (dr, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
                     ui.painter().circle_filled(dr.center(), 3.3, dot_col);
                     ui.label(RichText::new(&iface.name).monospace().strong().size(12.0).color(p.fg));
+                    if !iface.enabled {
+                        soft_badge(ui, p, "DOWN", p.danger);
+                    } else if iface.vlan_tagged {
+                        let lbl = match iface.vlan_id {
+                            Some(v) => format!("Trunk {v}"),
+                            None => "Trunk".to_string(),
+                        };
+                        soft_badge(ui, p, &lbl, p.violet);
+                    } else if let Some(v) = iface.vlan_id {
+                        soft_badge(ui, p, &format!("VLAN {v}"), p.info);
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         match iface.ip_cidr.as_deref() {
                             Some(ip) => ui.label(RichText::new(ip).monospace().size(11.5).color(p.readable_accent(p.primary))),
@@ -512,23 +529,104 @@ fn render_runtime(
                 }
             }
         }
+        if engine == NodeEngine::RealQemu {
+            let nic_lbl = node.qemu_nic_model.as_deref().unwrap_or("Auto");
+            let chip_lbl = match node.qemu_machine.as_deref() {
+                Some("q35") => "Q35",
+                Some("pc") => "PC (i440FX)",
+                _ if node.interfaces.len() > 6 => "Auto (Q35)",
+                _ => "Auto (PC)",
+            };
+            kv_row(
+                ui,
+                p,
+                "Hardware",
+                RichText::new(format!("{nic_lbl} \u{00b7} {chip_lbl}")).monospace().size(11.5).color(p.fg),
+            );
+        }
     });
 
     // Host access ports (only for engines that expose localhost ports)
     if matches!(engine, NodeEngine::RealQemu | NodeEngine::Docker) {
         ui.add_space(SP_S);
-        let (ssh, web) = match node.office_vm_ports() {
-            Some(op) => (op.ssh, op.web),
-            None => (node.management_port() + 1, node.management_port() + 2),
-        };
-        ui.label(RichText::new("HOST ACCESS").size(10.0).strong().color(p.fg_dim));
-        ui.add_space(2.0);
-        if copy_chip(ui, p, &format!("ssh -p {ssh} 127.0.0.1"), p.primary) {
-            actions.push(CanvasAction::ShowToast("Copied SSH command".to_string()));
+        if engine == NodeEngine::RealQemu && !node.qemu_oob_mgmt {
+            caption(ui, p, "OOB Mgmt NIC disabled (air-gapped topology).");
+        } else {
+            let (ssh, web) = match node.office_vm_ports() {
+                Some(op) => (op.ssh, op.web),
+                None => (node.management_port() + 1, node.management_port() + 2),
+            };
+            ui.label(RichText::new("HOST ACCESS").size(10.0).strong().color(p.fg_dim));
+            ui.add_space(2.0);
+            if copy_chip(ui, p, &format!("ssh -p {ssh} 127.0.0.1"), p.primary) {
+                actions.push(CanvasAction::ShowToast("Copied SSH command".to_string()));
+            }
+            if copy_chip(ui, p, &format!("http://127.0.0.1:{web}"), p.info) {
+                actions.push(CanvasAction::ShowToast("Copied Web URL".to_string()));
+            }
+            if engine == NodeEngine::RealQemu {
+                caption(
+                    ui,
+                    p,
+                    &format!(
+                        "Canvas ports = 1..{} \u{00b7} OOB Mgmt = last NIC",
+                        node.interfaces.len().min(16)
+                    ),
+                );
+            }
         }
-        if copy_chip(ui, p, &format!("http://127.0.0.1:{web}"), p.info) {
-            actions.push(CanvasAction::ShowToast("Copied Web URL".to_string()));
-        }
+    }
+}
+
+fn render_switch_mac_table(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    c: &InspectorCtx,
+    switch_id: u32,
+    actions: &mut Vec<CanvasAction>,
+) {
+    let entries = c.qemu.switch_mac_table(switch_id);
+    if entries.is_empty() {
+        caption(ui, p, "No MAC addresses learned yet.");
+        return;
+    }
+    caption(ui, p, &format!("{} dynamic entry(ies) (300s aging)", entries.len()));
+    ui.add_space(2.0);
+    egui::Frame::new()
+        .fill(p.bg_elev_2)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(CornerRadius::same(7))
+        .inner_margin(Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            egui::Grid::new(format!("insp_fdb_{switch_id}"))
+                .num_columns(4)
+                .spacing([8.0, 3.0])
+                .show(ui, |ui| {
+                    ui.label(RichText::new("VLAN").size(9.5).strong().color(p.fg_dim));
+                    ui.label(RichText::new("MAC").size(9.5).strong().color(p.fg_dim));
+                    ui.label(RichText::new("PORT").size(9.5).strong().color(p.fg_dim));
+                    ui.label(RichText::new("AGE").size(9.5).strong().color(p.fg_dim));
+                    ui.end_row();
+                    for (entry, age_s) in entries.iter().take(24) {
+                        let mac_s = format!(
+                            "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+                            entry.mac[0], entry.mac[1], entry.mac[2],
+                            entry.mac[3], entry.mac[4], entry.mac[5]
+                        );
+                        ui.label(RichText::new(entry.vlan_id.to_string()).monospace().size(11.0).color(p.readable_accent(p.info)));
+                        ui.label(RichText::new(mac_s).monospace().size(10.5).color(p.fg));
+                        ui.label(RichText::new(&entry.port_name).monospace().size(11.0).color(p.fg));
+                        ui.label(RichText::new(format!("{:.0}s", age_s)).monospace().size(10.5).color(p.fg_dim));
+                        ui.end_row();
+                    }
+                });
+        });
+    if entries.len() > 24 {
+        caption(ui, p, &format!("+{} more learned MAC(s)", entries.len() - 24));
+    }
+    ui.add_space(SP_XS);
+    if action_button(ui, p, "Flush MAC Table", BtnKind::Ghost, true).clicked() {
+        actions.push(CanvasAction::ClearSwitchMacTable(switch_id));
     }
 }
 
@@ -550,6 +648,9 @@ fn render_node_tools(
         && !node.kind.is_fiber_device()
     {
         tools.push(("Change Engine".to_string(), CanvasAction::OpenEditEngine(nid)));
+    }
+    if is_real && node.kind == NodeKind::Switch && node.vm_image_path.is_none() {
+        tools.push(("Configure VLAN / Ports".to_string(), CanvasAction::OpenQuickConfig(nid)));
     }
     if !is_real {
         tools.push(("Configure IP / OSPF".to_string(), CanvasAction::OpenQuickConfig(nid)));
@@ -681,6 +782,17 @@ fn render_link_inspector(
         kv_row(ui, p, "Jitter", RichText::new(format!("{} ms", imp.jitter_ms)).monospace().color(p.fg));
         kv_row(ui, p, "Loss", RichText::new(format!("{:.1} %", imp.loss_pct)).monospace().color(p.fg));
         kv_row(ui, p, "Bandwidth", RichText::new(format!("{} Mbps", imp.bandwidth_mbps)).monospace().color(p.fg));
+        let mtu_col = if imp.mtu != 1500 {
+            p.readable_accent(p.warn)
+        } else {
+            p.fg
+        };
+        let mtu_lbl = if imp.mtu >= 9000 {
+            format!("{} B (Jumbo)", imp.mtu)
+        } else {
+            format!("{} B", imp.mtu)
+        };
+        kv_row(ui, p, "MTU", RichText::new(mtu_lbl).monospace().color(mtu_col));
         if link.traffic_kbps > 0.0 {
             kv_row(ui, p, "Traffic", RichText::new(format!("{:.0} kbps", link.traffic_kbps)).monospace().color(p.fg));
         }

@@ -69,6 +69,7 @@ pub enum CanvasAction {
     ShowLoginInfo(u32),
     InspectNode(u32),
     OpenQuickConfig(u32),
+    ClearSwitchMacTable(u32),
     OpenRenameNode(u32),
     OpenEditEngine(u32),
     NodePowerToggle(u32),
@@ -1871,6 +1872,13 @@ pub fn render_topology_canvas(
                                             && ctx_menu_item(ui, p, CtxIcon::Sliders, "Change Engine / Image…", false)
                                         {
                                             actions.push(CanvasAction::OpenEditEngine(node_id));
+                                            close_menu = true;
+                                        }
+                                        if node.kind == NodeKind::Switch
+                                            && node.vm_image_path.is_none()
+                                            && ctx_menu_item(ui, p, CtxIcon::Sliders, "Configure VLAN / Ports…", false)
+                                        {
+                                            actions.push(CanvasAction::OpenQuickConfig(node_id));
                                             close_menu = true;
                                         }
                                         if is_office || is_fiber {

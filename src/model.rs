@@ -695,6 +695,20 @@ pub struct Node {
     pub rf: RfNodeConfig,
     #[serde(default)]
     pub pon: PonNodeConfig,
+    #[serde(default)]
+    pub qemu_nic_model: Option<String>,
+    #[serde(default)]
+    pub qemu_machine: Option<String>,
+    #[serde(default = "default_true")]
+    pub qemu_oob_mgmt: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_link_mtu() -> u16 {
+    1500
 }
 
 impl Node {
@@ -775,6 +789,9 @@ impl Node {
             office_data: None,
             rf,
             pon,
+            qemu_nic_model: None,
+            qemu_machine: None,
+            qemu_oob_mgmt: true,
         }
     }
 
@@ -861,6 +878,8 @@ pub struct LinkImpairment {
     pub jitter_ms: u32,
     pub loss_pct: f32,
     pub bandwidth_mbps: u32,
+    #[serde(default = "default_link_mtu")]
+    pub mtu: u16,
 }
 
 impl Default for LinkImpairment {
@@ -870,13 +889,18 @@ impl Default for LinkImpairment {
             jitter_ms: 0,
             loss_pct: 0.0,
             bandwidth_mbps: 1000,
+            mtu: 1500,
         }
     }
 }
 
 impl LinkImpairment {
     pub fn is_impaired(&self) -> bool {
-        self.delay_ms > 0 || self.jitter_ms > 0 || self.loss_pct > 0.0 || self.bandwidth_mbps < 1000
+        self.delay_ms > 0
+            || self.jitter_ms > 0
+            || self.loss_pct > 0.0
+            || self.bandwidth_mbps < 1000
+            || self.mtu != 1500
     }
 
     pub fn summary(&self) -> String {
@@ -893,6 +917,9 @@ impl LinkImpairment {
         }
         if self.bandwidth_mbps < 1000 {
             parts.push(format!("{}M", self.bandwidth_mbps));
+        }
+        if self.mtu != 1500 {
+            parts.push(format!("MTU {}", self.mtu));
         }
         parts.join(" · ")
     }

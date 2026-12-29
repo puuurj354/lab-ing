@@ -113,6 +113,9 @@ pub struct AddNodeModalState {
     pub engine_mode: DeviceEngineMode,
     pub selected_docker_image: String,
     pub docker_pull_input: String,
+    pub qemu_nic_model: Option<String>,
+    pub qemu_machine: Option<String>,
+    pub qemu_oob_mgmt: bool,
 }
 
 impl Default for AddNodeModalState {
@@ -130,6 +133,9 @@ impl Default for AddNodeModalState {
             engine_mode: DeviceEngineMode::RealQemu,
             selected_docker_image: String::new(),
             docker_pull_input: String::new(),
+            qemu_nic_model: None,
+            qemu_machine: None,
+            qemu_oob_mgmt: true,
         }
     }
 }
@@ -146,6 +152,9 @@ pub struct EditEngineModalState {
     pub docker_pull_input: String,
     pub ram_mb: u32,
     pub cpus: u8,
+    pub qemu_nic_model: Option<String>,
+    pub qemu_machine: Option<String>,
+    pub qemu_oob_mgmt: bool,
 }
 
 impl Default for EditEngineModalState {
@@ -162,6 +171,9 @@ impl Default for EditEngineModalState {
             docker_pull_input: String::new(),
             ram_mb: 256,
             cpus: 1,
+            qemu_nic_model: None,
+            qemu_machine: None,
+            qemu_oob_mgmt: true,
         }
     }
 }
@@ -194,6 +206,9 @@ impl EditEngineModalState {
             docker_pull_input: String::new(),
             ram_mb: node.ram_mb,
             cpus: node.cpus.max(1),
+            qemu_nic_model: node.qemu_nic_model.clone(),
+            qemu_machine: node.qemu_machine.clone(),
+            qemu_oob_mgmt: node.qemu_oob_mgmt,
         }
     }
 }
@@ -208,6 +223,9 @@ pub struct AppliedEngineChange {
     pub os_version: String,
     pub ram_mb: u32,
     pub cpus: u8,
+    pub qemu_nic_model: Option<String>,
+    pub qemu_machine: Option<String>,
+    pub qemu_oob_mgmt: bool,
 }
 
 pub struct NewLabModalState {
@@ -293,6 +311,7 @@ pub struct LinkImpairModalState {
     pub jitter_ms: u32,
     pub loss_pct: f32,
     pub bandwidth_mbps: u32,
+    pub mtu: u16,
 }
 
 impl Default for LinkImpairModalState {
@@ -304,6 +323,7 @@ impl Default for LinkImpairModalState {
             jitter_ms: 0,
             loss_pct: 0.0,
             bandwidth_mbps: 1000,
+            mtu: 1500,
         }
     }
 }
@@ -3383,6 +3403,16 @@ pub fn render_add_node_modal(
                     ui.add(egui::DragValue::new(&mut modal.cpus).range(1..=8));
                     ui.end_row();
                 }
+
+                if is_real_vm && !is_pure_fabric && !is_docker_mode {
+                    render_qemu_hw_profile_rows(
+                        ui,
+                        "add_node",
+                        &mut modal.qemu_nic_model,
+                        &mut modal.qemu_machine,
+                        &mut modal.qemu_oob_mgmt,
+                    );
+                }
             });
 
             ui.add_space(12.0);
@@ -3440,6 +3470,9 @@ pub fn render_add_node_modal(
                                         n.vm_image_label = Some(img.label.clone());
                                         n.os_version = img.version.clone();
                                     }
+                                    n.qemu_nic_model = modal.qemu_nic_model.clone();
+                                    n.qemu_machine = modal.qemu_machine.clone();
+                                    n.qemu_oob_mgmt = modal.qemu_oob_mgmt;
                                 }
                             }
                         }
@@ -3822,6 +3855,16 @@ pub fn render_edit_engine_modal(
                     ui.add(egui::DragValue::new(&mut modal.cpus).range(1..=8));
                     ui.end_row();
                 }
+
+                if !is_builtin_mode && !is_docker_mode {
+                    render_qemu_hw_profile_rows(
+                        ui,
+                        "edit_eng",
+                        &mut modal.qemu_nic_model,
+                        &mut modal.qemu_machine,
+                        &mut modal.qemu_oob_mgmt,
+                    );
+                }
             });
 
             ui.add_space(12.0);
@@ -3852,6 +3895,9 @@ pub fn render_edit_engine_modal(
                             os_version: modal.kind.label().to_string(),
                             ram_mb: 0,
                             cpus: 1,
+                            qemu_nic_model: None,
+                            qemu_machine: None,
+                            qemu_oob_mgmt: true,
                         });
                     } else if is_docker_mode {
                         if let Ok(dk) = validate_docker_image_ref(&modal.selected_docker_image) {
@@ -3864,6 +3910,9 @@ pub fn render_edit_engine_modal(
                                 os_version: dk,
                                 ram_mb: modal.ram_mb.max(64),
                                 cpus: modal.cpus.max(1),
+                                qemu_nic_model: None,
+                                qemu_machine: None,
+                                qemu_oob_mgmt: true,
                             });
                         }
                     } else if let Some(pstr) = &modal.selected_image_path {
@@ -3883,6 +3932,9 @@ pub fn render_edit_engine_modal(
                                 .unwrap_or_else(|| "QEMU".to_string()),
                             ram_mb: modal.ram_mb.max(128),
                             cpus: modal.cpus.max(1),
+                            qemu_nic_model: modal.qemu_nic_model.clone(),
+                            qemu_machine: modal.qemu_machine.clone(),
+                            qemu_oob_mgmt: modal.qemu_oob_mgmt,
                         });
                     }
                     modal.open = false;
@@ -3899,6 +3951,55 @@ pub fn render_edit_engine_modal(
     applied
 }
 
+/// Shared QEMU hardware profile rows (NIC Driver, PCI Chipset, OOB Management NIC) for Add/Edit modals.
+fn render_qemu_hw_profile_rows(
+    ui: &mut egui::Ui,
+    id_prefix: &str,
+    nic_model: &mut Option<String>,
+    machine: &mut Option<String>,
+    oob_mgmt: &mut bool,
+) {
+    ui.label("NIC Driver:");
+    let nic_lbl = match nic_model.as_deref() {
+        Some("virtio-net-pci") => "virtio-net-pci (Fast)",
+        Some("e1000") => "e1000 (Intel GbE)",
+        Some("vmxnet3") => "vmxnet3 (VMware)",
+        Some("rtl8139") => "rtl8139 (Legacy)",
+        _ => "Auto (Image Default)",
+    };
+    egui::ComboBox::from_id_salt(format!("{id_prefix}_qemu_nic"))
+        .selected_text(nic_lbl)
+        .width(240.0)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(nic_model, None, "Auto (Image Default)");
+            ui.selectable_value(nic_model, Some("virtio-net-pci".to_string()), "virtio-net-pci (Fast)");
+            ui.selectable_value(nic_model, Some("e1000".to_string()), "e1000 (Intel GbE)");
+            ui.selectable_value(nic_model, Some("vmxnet3".to_string()), "vmxnet3 (VMware)");
+            ui.selectable_value(nic_model, Some("rtl8139".to_string()), "rtl8139 (Legacy)");
+        });
+    ui.end_row();
+
+    ui.label("Chipset / PCI:");
+    let mach_lbl = match machine.as_deref() {
+        Some("pc") => "pc (i440FX Legacy)",
+        Some("q35") => "q35 (PCIe, up to 16 NICs)",
+        _ => "Auto (pc <=6p, q35 >6p)",
+    };
+    egui::ComboBox::from_id_salt(format!("{id_prefix}_qemu_mach"))
+        .selected_text(mach_lbl)
+        .width(240.0)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(machine, None, "Auto (pc <=6p, q35 >6p)");
+            ui.selectable_value(machine, Some("pc".to_string()), "pc (i440FX Legacy)");
+            ui.selectable_value(machine, Some("q35".to_string()), "q35 (PCIe, up to 16 NICs)");
+        });
+    ui.end_row();
+
+    ui.label("OOB Mgmt:");
+    ui.checkbox(oob_mgmt, "Attach OOB Mgmt NIC (last port, SSH/Winbox/Web)");
+    ui.end_row();
+}
+
 /// Renders Link Quality (Impairment) modal.
 pub fn render_impair_modal(
     ctx: &egui::Context,
@@ -3911,14 +4012,14 @@ pub fn render_impair_modal(
         return;
     }
     let mut is_open = modal.open;
-    egui::Window::new("Link Quality (Delay / Jitter / Loss)")
+    egui::Window::new("Link Quality (Delay / Jitter / Loss / MTU)")
         .id(egui::Id::new("impair_modal"))
         .open(&mut is_open)
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
-            ui.set_min_width(340.0);
+            ui.set_min_width(370.0);
             egui::Grid::new("impair_grid").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
                 ui.label("Latency Delay (ms):");
                 ui.add(egui::Slider::new(&mut modal.delay_ms, 0..=500));
@@ -3932,6 +4033,18 @@ pub fn render_impair_modal(
                 ui.label("Bandwidth Cap (Mbps):");
                 ui.add(egui::Slider::new(&mut modal.bandwidth_mbps, 1..=1000));
                 ui.end_row();
+                ui.label("Link MTU (bytes):");
+                ui.add(egui::Slider::new(&mut modal.mtu, 576..=9000));
+                ui.end_row();
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("MTU Presets:").size(11.0).color(p.fg_dim));
+                for (lbl, val) in [("1400 VPN", 1400u16), ("1492 PPPoE", 1492), ("1500 Std", 1500), ("9000 Jumbo", 9000)] {
+                    if subtle_button(ui, p, lbl, modal.mtu == val).clicked() {
+                        modal.mtu = val;
+                    }
+                }
             });
             ui.add_space(10.0);
             ui.horizontal(|ui| {
@@ -3942,6 +4055,7 @@ pub fn render_impair_modal(
                             jitter_ms: modal.jitter_ms,
                             loss_pct: modal.loss_pct,
                             bandwidth_mbps: modal.bandwidth_mbps,
+                            mtu: modal.mtu.clamp(576, 9216),
                         };
                     }
                     *toast = Some("Link impairment updated".to_string());
@@ -3974,37 +4088,51 @@ pub fn render_quick_config_modal(
     }
     let node_name = lab.node(modal.node_id).map(|n| n.name.clone()).unwrap_or_else(|| "Device".into());
     let is_router = lab.node(modal.node_id).map(|n| n.kind.is_l3_router()).unwrap_or(false);
+    let is_virtual_switch_real = lab.mode == LabMode::RealQemu
+        && lab
+            .node(modal.node_id)
+            .is_some_and(|n| n.kind == NodeKind::Switch && n.vm_image_path.is_none());
     let mut is_open = modal.open;
+    let win_title = if is_virtual_switch_real {
+        format!("Configure {} — 802.1Q VLAN & Ports", node_name)
+    } else {
+        format!("Configure {} — IP & Routing", node_name)
+    };
 
-    egui::Window::new(format!("Configure {} — IP & Routing", node_name))
+    egui::Window::new(win_title)
         .id(egui::Id::new("quick_cfg_modal"))
         .open(&mut is_open)
         .collapsible(false)
         .resizable(true)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
-            ui.set_min_width(540.0);
+            ui.set_min_width(if is_virtual_switch_real { 360.0 } else { 540.0 });
             ui.label(RichText::new("INTERFACES").size(11.0).strong().color(p.fg_dim));
             ui.separator();
-            egui::Grid::new("qcfg_ifs").num_columns(5).spacing([10.0, 6.0]).show(ui, |ui| {
+            let cols = if is_virtual_switch_real { 4 } else { 5 };
+            egui::Grid::new("qcfg_ifs").num_columns(cols).spacing([10.0, 6.0]).show(ui, |ui| {
                 ui.label(RichText::new("PORT").size(10.0).strong().color(p.fg_dim));
-                ui.label(RichText::new("IP / CIDR").size(10.0).strong().color(p.fg_dim));
+                if !is_virtual_switch_real {
+                    ui.label(RichText::new("IP / CIDR").size(10.0).strong().color(p.fg_dim));
+                }
                 ui.label(RichText::new("VLAN").size(10.0).strong().color(p.fg_dim));
                 ui.label(RichText::new("MODE").size(10.0).strong().color(p.fg_dim));
                 ui.label(RichText::new("LINK").size(10.0).strong().color(p.fg_dim));
                 ui.end_row();
                 for row in &mut modal.port_ips {
                     ui.label(RichText::new(row.port.as_str()).monospace().strong());
-                    ui.add(
-                        egui::TextEdit::singleline(&mut row.ip)
-                            .font(egui::TextStyle::Monospace)
-                            .hint_text("e.g. 10.10.0.1/30")
-                            .desired_width(170.0),
-                    );
+                    if !is_virtual_switch_real {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut row.ip)
+                                .font(egui::TextStyle::Monospace)
+                                .hint_text("e.g. 10.10.0.1/30")
+                                .desired_width(170.0),
+                        );
+                    }
                     ui.add(
                         egui::TextEdit::singleline(&mut row.vlan)
                             .font(egui::TextStyle::Monospace)
-                            .hint_text("none")
+                            .hint_text("1")
                             .desired_width(56.0),
                     );
                     ui.checkbox(&mut row.tagged, "Trunk")
@@ -4014,39 +4142,41 @@ pub fn render_quick_config_modal(
                 }
             });
 
-            ui.add_space(8.0);
-            ui.label(RichText::new("ROUTING").size(11.0).strong().color(p.fg_dim));
-            ui.separator();
-            egui::Grid::new("qcfg_rt").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-                ui.label("Default Gateway:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut modal.default_gw)
-                        .font(egui::TextStyle::Monospace)
-                        .hint_text("e.g. 192.168.10.1")
-                        .desired_width(190.0),
-                );
-                ui.end_row();
-                if is_router {
-                    ui.label("Loopback (lo0):");
+            if !is_virtual_switch_real {
+                ui.add_space(8.0);
+                ui.label(RichText::new("ROUTING").size(11.0).strong().color(p.fg_dim));
+                ui.separator();
+                egui::Grid::new("qcfg_rt").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                    ui.label("Default Gateway:");
                     ui.add(
-                        egui::TextEdit::singleline(&mut modal.loopback)
+                        egui::TextEdit::singleline(&mut modal.default_gw)
                             .font(egui::TextStyle::Monospace)
-                            .hint_text("e.g. 10.255.255.1/32")
+                            .hint_text("e.g. 192.168.10.1")
                             .desired_width(190.0),
                     );
                     ui.end_row();
-                    ui.label("OSPF Routing:");
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut modal.ospf_enabled, "Enable");
-                        ui.label("Area:");
-                        ui.add(egui::TextEdit::singleline(&mut modal.ospf_area).desired_width(90.0));
-                    });
-                    ui.end_row();
-                    ui.label("NAT Masquerade:");
-                    ui.checkbox(&mut modal.nat_masquerade, "Masquerade outbound traffic");
-                    ui.end_row();
-                }
-            });
+                    if is_router {
+                        ui.label("Loopback (lo0):");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut modal.loopback)
+                                .font(egui::TextStyle::Monospace)
+                                .hint_text("e.g. 10.255.255.1/32")
+                                .desired_width(190.0),
+                        );
+                        ui.end_row();
+                        ui.label("OSPF Routing:");
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut modal.ospf_enabled, "Enable");
+                            ui.label("Area:");
+                            ui.add(egui::TextEdit::singleline(&mut modal.ospf_area).desired_width(90.0));
+                        });
+                        ui.end_row();
+                        ui.label("NAT Masquerade:");
+                        ui.checkbox(&mut modal.nat_masquerade, "Masquerade outbound traffic");
+                        ui.end_row();
+                    }
+                });
+            }
 
             if let Some(err) = &modal.error {
                 ui.add_space(6.0);
