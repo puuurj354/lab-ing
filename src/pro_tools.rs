@@ -25,8 +25,21 @@ pub struct RfLinkBudget {
     pub tx_gain_db: f32,
     pub rx_gain_db: f32,
     pub snr_db: f32,
+    pub mcs_mbps: f32,
     pub mcs_label: Option<String>,
     pub in_range: bool,
+}
+
+/// Effective real-time physical characteristics of a single topology link,
+/// combining manual `link.impairment` with live Wi-Fi RF distance & wall physics.
+#[derive(Debug, Clone)]
+pub struct EffectiveLinkPhysics {
+    pub bandwidth_mbps: f32,
+    pub delay_ms: u32,
+    pub jitter_ms: f32,
+    pub loss_pct: f32,
+    pub is_wireless: bool,
+    pub rf_budget: Option<RfLinkBudget>,
 }
 
 const MCS_TABLE: &[(f32, u8, f32)] = &[
@@ -124,9 +137,11 @@ pub fn compute_rf_signal_at_point(
     let in_range = dbm >= -92.0 && snr >= 5.0;
 
     let mut mcs_label = None;
+    let mut mcs_mbps = 0.0_f32;
     if in_range {
         for &(min_snr, idx, mbps) in MCS_TABLE {
             if snr >= min_snr {
+                mcs_mbps = mbps;
                 mcs_label = Some(format!("MCS {idx} · {mbps:.1} Mbps"));
             }
         }
@@ -141,8 +156,102 @@ pub fn compute_rf_signal_at_point(
         tx_gain_db: tx_gain,
         rx_gain_db: rx_gain,
         snr_db: snr,
+        mcs_mbps,
         mcs_label,
         in_range,
+    }
+}
+
+/// Computes the live effective bandwidth, delay, jitter, and packet loss of `link`,
+/// factoring in real canvas distance & RF obstacle walls whenever a wireless AP/radio is involved.
+pub fn effective_link_physics(lab: &Lab, link: &Link) -> EffectiveLinkPhysics {
+    let manual_bw = link.impairment.bandwidth_mbps.max(1) as f32;
+    let manual_delay = link.impairment.delay_ms;
+    let manual_jitter = link.impairment.jitter_ms as f32;
+    let manual_loss = link.impairment.loss_pct.clamp(0.0, 100.0);
+
+    let (Some(na), Some(nb)) = (lab.node(link.a_node), lab.node(link.b_node)) else {
+        return EffectiveLinkPhysics {
+            bandwidth_mbps: manual_bw,
+            delay_ms: manual_delay,
+            jitter_ms: manual_jitter,
+            loss_pct: manual_loss,
+            is_wireless: false,
+            rf_budget: None,
+        };
+    };
+
+    // Treat links touching a Wi-Fi AP (except wired uplinks to routers/switches/firewalls/hubs)
+    // or links between two explicitly radio-enabled endpoints as live RF wireless hops!
+    let is_wired_uplink = |other: NodeKind| {
+        matches!(
+            other,
+            NodeKind::Router | NodeKind::Switch | NodeKind::Firewall | NodeKind::Hub | NodeKind::Internet
+        )
+    };
+    let wireless_pair: Option<(&Node, &Node)> = if na.kind == NodeKind::WifiAp && !is_wired_uplink(nb.kind) {
+        Some((na, nb))
+    } else if nb.kind == NodeKind::WifiAp && !is_wired_uplink(na.kind) {
+        Some((nb, na))
+    } else if na.rf.radio_enabled && nb.rf.radio_enabled {
+        Some((na, nb))
+    } else {
+        None
+    };
+
+    let Some((tx, rx)) = wireless_pair else {
+        return EffectiveLinkPhysics {
+            bandwidth_mbps: manual_bw,
+            delay_ms: manual_delay,
+            jitter_ms: manual_jitter,
+            loss_pct: manual_loss,
+            is_wireless: false,
+            rf_budget: None,
+        };
+    };
+
+    let tx_pos = Pos2::new(tx.x + NODE_W * 0.5, tx.y + NODE_H * 0.5);
+    let rx_pos = Pos2::new(rx.x + NODE_W * 0.5, rx.y + NODE_H * 0.5);
+    let rx_rf = if rx.rf.radio_enabled { Some(&rx.rf) } else { None };
+    let budget = compute_rf_signal_at_point(&lab.rf_cfg, tx_pos, &tx.rf, rx_pos, rx_rf);
+
+    if !budget.in_range || budget.mcs_mbps <= 0.0 {
+        return EffectiveLinkPhysics {
+            bandwidth_mbps: 0.0,
+            delay_ms: manual_delay.saturating_add(500),
+            jitter_ms: manual_jitter + 80.0,
+            loss_pct: 100.0,
+            is_wireless: true,
+            rf_budget: Some(budget),
+        };
+    }
+
+    // Realistic 802.11 PHY-to-MAC efficiency (~68% of raw MCS PHY rate) + SNR-dependent air jitter/loss
+    let wifi_mac_mbps = (budget.mcs_mbps * 0.72).max(1.0);
+    let eff_bw = manual_bw.min(wifi_mac_mbps);
+
+    let (rf_delay_ms, rf_jitter_ms, rf_loss_pct): (u32, f32, f32) = if budget.snr_db >= 26.0 {
+        (1, 0.4, 0.0)
+    } else if budget.snr_db >= 18.0 {
+        (4, 1.8, 0.4)
+    } else if budget.snr_db >= 12.0 {
+        (14, 5.5, 2.2)
+    } else if budget.snr_db >= 8.0 {
+        (32, 12.0, 6.5)
+    } else {
+        (65, 25.0, 15.0)
+    };
+
+    let combined_loss =
+        100.0 * (1.0 - (1.0 - manual_loss / 100.0) * (1.0 - rf_loss_pct / 100.0));
+
+    EffectiveLinkPhysics {
+        bandwidth_mbps: eff_bw,
+        delay_ms: manual_delay.saturating_add(rf_delay_ms),
+        jitter_ms: manual_jitter + rf_jitter_ms,
+        loss_pct: combined_loss.clamp(0.0, 100.0),
+        is_wireless: true,
+        rf_budget: Some(budget),
     }
 }
 

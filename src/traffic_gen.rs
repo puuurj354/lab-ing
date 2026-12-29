@@ -10,11 +10,12 @@
 use crate::model::*;
 use crate::office_engine::internet_checksum;
 use crate::pcap_capture::parse_mac_bytes;
+use crate::pro_tools::effective_link_physics;
 use crate::qemu_engine::{emit_synthetic_fabric_frames, FabricShared};
 use crate::sim::{parse_ipv4, simulate_ping, simulate_traceroute, Ipv4Cidr};
 use crate::theme::{danger_button, primary_button, soft_badge, subtle_button, ThemePalette};
 use crate::ui_kit::{
-    action_button, empty_hint, notice_banner, section_card, segmented_tabs, stat_tile,
+    action_button, copy_chip, empty_hint, notice_banner, section_card, segmented_tabs, stat_tile,
     status_dot_pill, table_header_row, BtnKind, SP_M, SP_S, SP_XS,
 };
 use egui::{Align2, Color32, CornerRadius, FontId, Margin, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2};
@@ -123,7 +124,53 @@ impl DscpClass {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrafficTab {
     LiveRun,
+    FileDownload,
     History,
+}
+
+/// Interactive zero-disk File Download Experiment state (reacts live to Wi-Fi distance, walls & impairments).
+#[derive(Debug, Clone)]
+pub struct DownloadSimState {
+    pub file_name: String,
+    pub total_size_mb: f32,
+    pub active: bool,
+    pub paused: bool,
+    pub completed: bool,
+    pub downloaded_mb: f32,
+    pub current_mbps: f32,
+    pub peak_mbps: f32,
+    pub elapsed_s: f32,
+    pub stalled_s: f32,
+    pub retransmits: u32,
+    pub last_tick_s: f64,
+    pub last_chart_s: f64,
+    pub active_links: Vec<u32>,
+    /// `(elapsed_s, speed_mbytes_per_sec, stalled)`
+    pub speed_history: VecDeque<(f32, f32, bool)>,
+    pub latest_telemetry: Option<PathTelemetry>,
+}
+
+impl Default for DownloadSimState {
+    fn default() -> Self {
+        Self {
+            file_name: "Ubuntu-24.04-Desktop.iso".to_string(),
+            total_size_mb: 500.0,
+            active: false,
+            paused: false,
+            completed: false,
+            downloaded_mb: 0.0,
+            current_mbps: 0.0,
+            peak_mbps: 0.0,
+            elapsed_s: 0.0,
+            stalled_s: 0.0,
+            retransmits: 0,
+            last_tick_s: 0.0,
+            last_chart_s: 0.0,
+            active_links: Vec::new(),
+            speed_history: VecDeque::new(),
+            latest_telemetry: None,
+        }
+    }
 }
 
 /// Real-time end-to-end physical/logical characteristics along the currently active path.
@@ -137,6 +184,8 @@ pub struct PathTelemetry {
     pub rtt_ms: f32,
     pub jitter_ms: f32,
     pub loss_pct: f32,
+    pub rf_summary: Option<String>,
+    pub rf_dbm: Option<f32>,
     pub reason: Option<String>,
 }
 
@@ -220,6 +269,7 @@ pub struct TrafficGenState {
     pub pkt_seq: u32,
     pub next_run_id: u32,
     pub history: Vec<TrafficRunSummary>,
+    pub download: DownloadSimState,
     pub last_error: Option<String>,
 }
 
@@ -256,12 +306,18 @@ impl Default for TrafficGenState {
             pkt_seq: 1,
             next_run_id: 1,
             history: Vec::new(),
+            download: DownloadSimState::default(),
             last_error: None,
         }
     }
 }
 
 impl TrafficGenState {
+    /// Returns true whenever either `iperf3` or the File Download Simulator is actively running.
+    pub fn is_busy(&self) -> bool {
+        self.running || (self.download.active && !self.download.paused)
+    }
+
     /// Stops any active test cleanly and clears live canvas traffic indicators.
     pub fn reset_for_lab_switch(&mut self) {
         self.running = false;
@@ -272,7 +328,147 @@ impl TrafficGenState {
         self.latest_telemetry = None;
         self.samples.clear();
         self.console_lines.clear();
+        self.download = DownloadSimState::default();
         self.last_error = None;
+    }
+
+    /// Starts (or restarts) a zero-disk visual File Download Experiment between `dst_node_id` (Server)
+    /// and `src_node_id` (Client).
+    pub fn start_download(&mut self, lab: &Lab, now: f64) -> Result<(), String> {
+        let Some(client_id) = self.src_node_id else {
+            return Err("Select a client device first.".to_string());
+        };
+        let Some(server_id) = self.dst_node_id else {
+            return Err("Select a file server device first.".to_string());
+        };
+        if client_id == server_id {
+            return Err("Client and Server devices must be different.".to_string());
+        }
+        if lab.node(client_id).is_none() || lab.node(server_id).is_none() {
+            return Err("Selected client or server device no longer exists.".to_string());
+        }
+        self.download.active = true;
+        self.download.paused = false;
+        self.download.completed = false;
+        self.download.downloaded_mb = 0.0;
+        self.download.current_mbps = 0.0;
+        self.download.peak_mbps = 0.0;
+        self.download.elapsed_s = 0.0;
+        self.download.stalled_s = 0.0;
+        self.download.retransmits = 0;
+        self.download.last_tick_s = now;
+        self.download.last_chart_s = now - 0.5;
+        self.download.speed_history.clear();
+        self.download.latest_telemetry = Some(analyze_lab_path(lab, server_id, client_id));
+        self.last_error = None;
+        Ok(())
+    }
+
+    /// Cancels an active File Download Experiment and clears canvas link traffic.
+    pub fn stop_download(&mut self, lab: &mut Lab) {
+        for &lid in &self.download.active_links {
+            if let Some(l) = lab.link_mut(lid) {
+                l.traffic_kbps = 0.0;
+            }
+        }
+        self.download.active = false;
+        self.download.paused = false;
+        self.download.current_mbps = 0.0;
+        self.download.active_links.clear();
+    }
+
+    /// Smoothly advances the File Download Simulator (at ~8-10 Hz) so dragging a device away
+    /// from a Wi-Fi AP or placing an RF wall immediately slows or stalls the progress bar!
+    pub fn tick_download(
+        &mut self,
+        lab: &mut Lab,
+        now: f64,
+        fabric: &Arc<Mutex<FabricShared>>,
+        fabric_started_at: Instant,
+    ) -> Option<Vec<u32>> {
+        if !self.download.active || self.download.paused {
+            return None;
+        }
+        let (Some(client_id), Some(server_id)) = (self.src_node_id, self.dst_node_id) else {
+            self.stop_download(lab);
+            return None;
+        };
+
+        let dt = (now - self.download.last_tick_s).clamp(0.0, 0.5) as f32;
+        if dt < 0.08 {
+            return Some(self.download.active_links.clone());
+        }
+        self.download.last_tick_s = now;
+
+        // Clear prior path load before recalculating live RF/routing path
+        for &lid in &self.download.active_links {
+            if let Some(l) = lab.link_mut(lid) {
+                l.traffic_kbps = 0.0;
+            }
+        }
+
+        let telem = analyze_lab_path(lab, server_id, client_id);
+        let sample = compute_interval_metrics(self, &telem, (self.download.elapsed_s as u32).max(1) + 2, false);
+        self.download.elapsed_s += dt;
+
+        let mbps = if sample.reachable { sample.tx_mbps } else { 0.0 };
+        let mbytes_per_sec = mbps / 8.0;
+        self.download.current_mbps = mbps;
+        self.download.peak_mbps = self.download.peak_mbps.max(mbps);
+        self.download.active_links = telem.path_links.clone();
+
+        if mbps > 0.01 {
+            self.download.downloaded_mb = (self.download.downloaded_mb + mbytes_per_sec * dt)
+                .min(self.download.total_size_mb);
+            self.download.retransmits = self
+                .download
+                .retransmits
+                .saturating_add(((sample.retransmits as f32) * dt).round() as u32);
+            for &lid in &self.download.active_links {
+                if let Some(l) = lab.link_mut(lid) {
+                    l.traffic_kbps = mbps * 1000.0;
+                }
+            }
+            if self.emit_wireshark_frames && now - self.last_packet_s >= 0.16 {
+                self.last_packet_s = now;
+                if let (Some(srv), Some(cli)) = (lab.node(server_id), lab.node(client_id)) {
+                    let frame = build_iperf_ethernet_frame(
+                        srv,
+                        cli,
+                        TrafficProtocol::Tcp,
+                        80,
+                        self.dscp,
+                        self.pkt_seq,
+                        false,
+                    );
+                    self.pkt_seq = self.pkt_seq.wrapping_add(1);
+                    emit_synthetic_fabric_frames(fabric, fabric_started_at, &self.download.active_links, &frame);
+                }
+            }
+        } else {
+            self.download.stalled_s += dt;
+        }
+
+        if now - self.download.last_chart_s >= 0.45 {
+            self.download.last_chart_s = now;
+            self.download
+                .speed_history
+                .push_back((self.download.elapsed_s, mbytes_per_sec, mbps <= 0.01));
+            while self.download.speed_history.len() > MAX_CHART_SAMPLES {
+                self.download.speed_history.pop_front();
+            }
+        }
+
+        self.download.latest_telemetry = Some(telem);
+        let highlight = self.download.active_links.clone();
+
+        if self.download.downloaded_mb >= self.download.total_size_mb - 1e-4 {
+            self.download.downloaded_mb = self.download.total_size_mb;
+            self.download.completed = true;
+            self.stop_download(lab);
+        }
+
+        Some(highlight)
     }
 
     /// Starts a new `iperf3` benchmark run after validating endpoints.
@@ -597,7 +793,10 @@ pub fn analyze_lab_path(lab: &Lab, src_id: u32, dst_id: u32) -> PathTelemetry {
     let mut bottleneck_mbps = f32::MAX;
     let mut bottleneck_label = String::new();
     let mut total_jitter = 0.15_f32;
+    let mut extra_rf_rtt_ms = 0.0_f32;
     let mut survival_prob = 1.0_f64;
+    let mut worst_rf_dbm: Option<f32> = None;
+    let mut rf_summary: Option<String> = None;
 
     for &lid in &path_links {
         let Some(link) = lab.link(lid) else {
@@ -606,27 +805,59 @@ pub fn analyze_lab_path(lab: &Lab, src_id: u32, dst_id: u32) -> PathTelemetry {
         if !link.up || link.impairment.loss_pct >= 99.9 {
             return unreachable_telemetry("Active link is down or suffering 100% loss");
         }
-        let mut cap = link.impairment.bandwidth_mbps.max(1) as f32;
-        // Realistic WiFi AP air-interface cap if either side is a wireless AP
-        let involves_wifi = lab
-            .node(link.a_node)
-            .map(|n| n.kind == NodeKind::WifiAp)
-            .unwrap_or(false)
-            || lab
-                .node(link.b_node)
-                .map(|n| n.kind == NodeKind::WifiAp)
-                .unwrap_or(false);
-        if involves_wifi {
-            cap = cap.min(300.0);
+        let eff = effective_link_physics(lab, link);
+        if let Some(rf) = &eff.rf_budget {
+            let is_worse = worst_rf_dbm.map(|d| rf.dbm < d).unwrap_or(true);
+            if is_worse {
+                worst_rf_dbm = Some(rf.dbm);
+                let wall_note = if rf.walls_crossed == 0 {
+                    "LOS".to_string()
+                } else {
+                    format!("{} wall(s)", rf.walls_crossed)
+                };
+                rf_summary = Some(if rf.in_range {
+                    format!(
+                        "Wi-Fi {:.0} dBm · {} · {:.1}m ({wall_note})",
+                        rf.dbm,
+                        rf.mcs_label.as_deref().unwrap_or("Weak"),
+                        rf.distance_m
+                    )
+                } else {
+                    format!(
+                        "Wi-Fi OUT OF RANGE ({:.0} dBm · {:.1}m · {wall_note})",
+                        rf.dbm, rf.distance_m
+                    )
+                });
+            }
         }
+        if eff.bandwidth_mbps <= 0.05 || eff.loss_pct >= 99.9 {
+            let mut out = unreachable_telemetry(
+                rf_summary
+                    .as_deref()
+                    .unwrap_or("Wireless signal out of range — move client closer to Wi-Fi AP"),
+            );
+            out.rf_summary = rf_summary;
+            out.rf_dbm = worst_rf_dbm;
+            return out;
+        }
+
+        // Add any wireless air-interface extra delay above manual impairment delay
+        if eff.delay_ms > link.impairment.delay_ms {
+            extra_rf_rtt_ms += ((eff.delay_ms - link.impairment.delay_ms) as f32) * 2.0;
+        }
+        let cap = eff.bandwidth_mbps;
         if cap < bottleneck_mbps {
             bottleneck_mbps = cap;
             let a_n = lab.node(link.a_node).map(|n| n.name.as_str()).unwrap_or("?");
             let b_n = lab.node(link.b_node).map(|n| n.name.as_str()).unwrap_or("?");
-            bottleneck_label = format!("{a_n}:{} <-> {b_n}:{} ({cap:.0} Mbps)", link.a_port, link.b_port);
+            let medium = if eff.is_wireless { "Wi-Fi" } else { "Link" };
+            bottleneck_label = format!(
+                "{medium} {a_n}:{} <-> {b_n}:{} ({cap:.1} Mbps)",
+                link.a_port, link.b_port
+            );
         }
-        total_jitter += link.impairment.jitter_ms as f32 + 0.08;
-        let loss_frac = (link.impairment.loss_pct / 100.0).clamp(0.0, 1.0) as f64;
+        total_jitter += eff.jitter_ms + 0.08;
+        let loss_frac = (eff.loss_pct / 100.0).clamp(0.0, 1.0) as f64;
         survival_prob *= 1.0 - loss_frac;
     }
 
@@ -643,9 +874,11 @@ pub fn analyze_lab_path(lab: &Lab, src_id: u32, dst_id: u32) -> PathTelemetry {
         path_summary,
         bottleneck_mbps,
         bottleneck_label,
-        rtt_ms: base_rtt_ms,
+        rtt_ms: base_rtt_ms + extra_rf_rtt_ms,
         jitter_ms: total_jitter,
         loss_pct: compound_loss_pct,
+        rf_summary,
+        rf_dbm: worst_rf_dbm,
         reason: None,
     }
 }
@@ -660,6 +893,8 @@ fn unreachable_telemetry(reason: &str) -> PathTelemetry {
         rtt_ms: 0.0,
         jitter_ms: 0.0,
         loss_pct: 100.0,
+        rf_summary: None,
+        rf_dbm: None,
         reason: Some(reason.to_string()),
     }
 }
@@ -1116,8 +1351,10 @@ pub fn render_traffic_gen_window(
     let mut open = st.open;
     let mut start_clicked = false;
     let mut stop_clicked = false;
+    let mut dl_start_clicked = false;
+    let mut dl_stop_clicked = false;
 
-    egui::Window::new("Traffic Generator & Throughput Benchmark (iperf3)")
+    egui::Window::new("Traffic Generator & Download Lab (iperf3)")
         .id(egui::Id::new("labing_traffic_gen_win"))
         .open(&mut open)
         .collapsible(false)
@@ -1132,12 +1369,33 @@ pub fn render_traffic_gen_window(
                     p,
                     &mut st.tab,
                     &[
-                        (TrafficTab::LiveRun, "Benchmark"),
-                        (TrafficTab::History, &format!("Run History ({})", st.history.len())),
+                        (TrafficTab::LiveRun, "iperf3 Benchmark"),
+                        (TrafficTab::FileDownload, "File Download Lab"),
+                        (TrafficTab::History, &format!("History ({})", st.history.len())),
                     ],
                 );
                 ui.add_space(SP_S);
-                if st.running {
+                if st.tab == TrafficTab::FileDownload {
+                    if st.download.active {
+                        if st.download.paused {
+                            status_dot_pill(ui, p, "Paused", p.warn, false);
+                        } else if st.download.current_mbps <= 0.01 {
+                            status_dot_pill(ui, p, "Stalled (0 KB/s)", p.danger, true);
+                        } else {
+                            status_dot_pill(
+                                ui,
+                                p,
+                                &format!("Downloading · {:.1} MB/s", st.download.current_mbps / 8.0),
+                                p.accent,
+                                true,
+                            );
+                        }
+                    } else if st.download.completed {
+                        status_dot_pill(ui, p, "Completed", p.accent, true);
+                    } else {
+                        status_dot_pill(ui, p, "Ready", p.fg_dim, false);
+                    }
+                } else if st.running {
                     let dur_lbl = if st.duration_secs == 0 {
                         format!("Running · {}s", st.elapsed_secs)
                     } else {
@@ -1149,20 +1407,35 @@ pub fn render_traffic_gen_window(
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if st.running {
-                        if danger_button(ui, p, "Stop Test").clicked() {
-                            stop_clicked = true;
+                    if st.tab == TrafficTab::FileDownload {
+                        if st.download.active {
+                            if danger_button(ui, p, "Cancel").clicked() {
+                                dl_stop_clicked = true;
+                            }
+                            let pause_lbl = if st.download.paused { "Resume" } else { "Pause" };
+                            if subtle_button(ui, p, pause_lbl, st.download.paused).clicked() {
+                                st.download.paused = !st.download.paused;
+                                st.download.last_tick_s = now;
+                            }
+                        } else if primary_button(ui, p, "Start Download").clicked() {
+                            dl_start_clicked = true;
                         }
-                    } else if primary_button(ui, p, "Start Benchmark").clicked() {
-                        start_clicked = true;
-                    }
-                    let cli_cmd = format_iperf3_cli(st, lab);
-                    if subtle_button(ui, p, "Copy CLI", false)
-                        .on_hover_text(&cli_cmd)
-                        .clicked()
-                    {
-                        ctx.copy_text(cli_cmd);
-                        *toast = Some("Copied iperf3 CLI command".to_string());
+                    } else {
+                        if st.running {
+                            if danger_button(ui, p, "Stop Test").clicked() {
+                                stop_clicked = true;
+                            }
+                        } else if primary_button(ui, p, "Start Benchmark").clicked() {
+                            start_clicked = true;
+                        }
+                        let cli_cmd = format_iperf3_cli(st, lab);
+                        if subtle_button(ui, p, "Copy CLI", false)
+                            .on_hover_text(&cli_cmd)
+                            .clicked()
+                        {
+                            ctx.copy_text(cli_cmd);
+                            *toast = Some("Copied iperf3 CLI command".to_string());
+                        }
                     }
                 });
             });
@@ -1180,6 +1453,7 @@ pub fn render_traffic_gen_window(
                     ui.set_max_width(ui.available_width() - 6.0);
                     match st.tab {
                         TrafficTab::LiveRun => render_live_benchmark_tab(ui, ctx, p, lab, st, &candidates, toast),
+                        TrafficTab::FileDownload => render_file_download_tab(ui, p, lab, st, &candidates, toast),
                         TrafficTab::History => render_history_tab(ui, p, st),
                     }
                 });
@@ -1194,6 +1468,16 @@ pub fn render_traffic_gen_window(
     if stop_clicked {
         st.stop_run(lab);
         *toast = Some("Stopped iperf3 benchmark".to_string());
+    }
+    if dl_start_clicked {
+        match st.start_download(lab, now) {
+            Ok(()) => *toast = Some(format!("Downloading {} ({:.0} MB)...", st.download.file_name, st.download.total_size_mb)),
+            Err(e) => st.last_error = Some(e),
+        }
+    }
+    if dl_stop_clicked {
+        st.stop_download(lab);
+        *toast = Some("Cancelled file download".to_string());
     }
     if !open {
         st.open = false;
@@ -1818,6 +2102,401 @@ fn render_throughput_chart(
     );
 }
 
+fn render_file_download_tab(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    lab: &Lab,
+    st: &mut TrafficGenState,
+    candidates: &[(u32, String)],
+    toast: &mut Option<String>,
+) {
+    // Live path telemetry (recalculated continuously so dragging a device updates RF/speed preview even while idle!)
+    let live_telem = if st.download.active {
+        st.download.latest_telemetry.clone()
+    } else {
+        match (st.dst_node_id, st.src_node_id) {
+            (Some(srv), Some(cli)) if srv != cli => Some(analyze_lab_path(lab, srv, cli)),
+            _ => None,
+        }
+    };
+
+    // 1. Download Target & Virtual File Setup
+    section_card(
+        ui,
+        p,
+        "VIRTUAL FILE DOWNLOAD EXPERIMENT (ZERO-DISK)",
+        Some(("TCP / HTTP", p.primary)),
+        |ui| {
+            if candidates.len() < 2 {
+                notice_banner(
+                    ui,
+                    p,
+                    "Add at least two devices (e.g. Server/NAS + Wi-Fi AP + PC) and connect them to experiment with live downloads.",
+                    p.warn,
+                );
+                return;
+            }
+
+            ui.horizontal_wrapped(|ui| {
+                let srv_lbl = st
+                    .dst_node_id
+                    .and_then(|id| candidates.iter().find(|(cid, _)| *cid == id).map(|(_, l)| l.clone()))
+                    .unwrap_or_else(|| "Select file server".to_string());
+                ui.label(RichText::new("File Server:").size(12.0).color(p.fg_muted));
+                egui::ComboBox::from_id_salt("dl_srv_sel")
+                    .selected_text(srv_lbl)
+                    .width(175.0)
+                    .show_ui(ui, |ui| {
+                        for (cid, lbl) in candidates {
+                            ui.selectable_value(&mut st.dst_node_id, Some(*cid), lbl);
+                        }
+                    });
+
+                if subtle_button(ui, p, "<->", false).on_hover_text("Swap server and client").clicked() {
+                    std::mem::swap(&mut st.src_node_id, &mut st.dst_node_id);
+                }
+
+                let cli_lbl = st
+                    .src_node_id
+                    .and_then(|id| candidates.iter().find(|(cid, _)| *cid == id).map(|(_, l)| l.clone()))
+                    .unwrap_or_else(|| "Select client".to_string());
+                ui.label(RichText::new("Client:").size(12.0).color(p.fg_muted));
+                egui::ComboBox::from_id_salt("dl_cli_sel")
+                    .selected_text(cli_lbl)
+                    .width(175.0)
+                    .show_ui(ui, |ui| {
+                        for (cid, lbl) in candidates {
+                            ui.selectable_value(&mut st.src_node_id, Some(*cid), lbl);
+                        }
+                    });
+            });
+
+            ui.add_space(SP_S);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Virtual File:").size(12.0).color(p.fg_muted));
+                ui.add(
+                    egui::TextEdit::singleline(&mut st.download.file_name)
+                        .desired_width(210.0),
+                );
+                ui.label(RichText::new("Size:").size(12.0).color(p.fg_muted));
+                ui.add(
+                    egui::DragValue::new(&mut st.download.total_size_mb)
+                        .range(10.0..=10000.0)
+                        .speed(10.0)
+                        .suffix(" MB"),
+                );
+
+                for (fname, sz) in [
+                    ("Patch-50MB.tar.gz", 50.0_f32),
+                    ("Ubuntu-24.04-Desktop.iso", 500.0),
+                    ("4K-Raw-Footage.mkv", 1024.0),
+                    ("NAS-Backup-4GB.bin", 4096.0),
+                ] {
+                    if ui.small_button(format!("{sz:.0} MB")).clicked() {
+                        st.download.file_name = fname.to_string();
+                        st.download.total_size_mb = sz;
+                    }
+                }
+            });
+
+            ui.add_space(SP_XS);
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut st.highlight_path_on_canvas, "Highlight download path on canvas");
+                ui.checkbox(&mut st.emit_wireshark_frames, "Emit live HTTP TCP:80 packets to Wireshark");
+            });
+        },
+    );
+
+    ui.add_space(SP_M);
+
+    // 2. Progress Bar + Live Speed & RF Signal Telemetry
+    let frac = (st.download.downloaded_mb / st.download.total_size_mb.max(1.0)).clamp(0.0, 1.0);
+    let cur_mbps = if st.download.active {
+        st.download.current_mbps
+    } else {
+        live_telem.as_ref().map(|t| t.bottleneck_mbps).unwrap_or(0.0)
+    };
+    let cur_mbytes_s = cur_mbps / 8.0;
+    let remaining_mb = (st.download.total_size_mb - st.download.downloaded_mb).max(0.0);
+    let eta_str = if st.download.completed {
+        "Done".to_string()
+    } else if !st.download.active {
+        if cur_mbytes_s > 0.01 {
+            format!("~{:.0}s est", st.download.total_size_mb / cur_mbytes_s)
+        } else {
+            "Unreachable".to_string()
+        }
+    } else if cur_mbytes_s <= 0.005 {
+        "STALLED".to_string()
+    } else {
+        let secs = (remaining_mb / cur_mbytes_s).ceil() as u32;
+        if secs >= 60 {
+            format!("{}m {:02}s", secs / 60, secs % 60)
+        } else {
+            format!("{secs}s")
+        }
+    };
+
+    let bar_col = if st.download.completed {
+        p.accent
+    } else if st.download.active && cur_mbps <= 0.01 {
+        p.danger
+    } else if cur_mbps < 15.0 {
+        p.warn
+    } else {
+        p.primary
+    };
+
+    section_card(
+        ui,
+        p,
+        &format!("DOWNLOAD PROGRESS — {}", st.download.file_name),
+        live_telem
+            .as_ref()
+            .and_then(|t| t.rf_summary.as_deref())
+            .map(|s| {
+                let c = live_telem
+                    .as_ref()
+                    .and_then(|t| t.rf_dbm)
+                    .map(|dbm| {
+                        if dbm >= -67.0 {
+                            p.accent
+                        } else if dbm >= -82.0 {
+                            p.warn
+                        } else {
+                            p.danger
+                        }
+                    })
+                    .unwrap_or(p.info);
+                (s, c)
+            }),
+        |ui| {
+            // Custom crisp progress bar with embedded percentage & transferred MB
+            let bar_h = 26.0;
+            let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(260.0), bar_h), Sense::hover());
+            let painter = ui.painter_at(bar_rect);
+            painter.rect_filled(bar_rect, CornerRadius::same(7), p.bg_elev_2);
+            if frac > 0.0 {
+                let fill_w = (bar_rect.width() * frac).max(6.0);
+                let fill_rect = Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_rect.height()));
+                painter.rect_filled(fill_rect, CornerRadius::same(7), bar_col);
+            }
+            painter.rect_stroke(
+                bar_rect,
+                CornerRadius::same(7),
+                Stroke::new(1.0_f32, p.border_strong),
+                egui::StrokeKind::Inside,
+            );
+            let bar_txt = format!(
+                "{:.1} / {:.0} MB  ({:.1}%)",
+                st.download.downloaded_mb,
+                st.download.total_size_mb,
+                frac * 100.0
+            );
+            painter.text(
+                bar_rect.center(),
+                Align2::CENTER_CENTER,
+                bar_txt,
+                FontId::monospace(12.0),
+                if frac > 0.48 { Color32::WHITE } else { p.fg },
+            );
+
+            ui.add_space(SP_M);
+
+            let avg_mbs = if st.download.elapsed_s > 0.2 {
+                st.download.downloaded_mb / st.download.elapsed_s
+            } else {
+                0.0
+            };
+            let rf_or_cap = live_telem
+                .as_ref()
+                .map(|t| {
+                    if let Some(rf) = &t.rf_summary {
+                        rf.clone()
+                    } else if t.reachable {
+                        t.bottleneck_label.clone()
+                    } else {
+                        t.reason.clone().unwrap_or_else(|| "Unreachable".to_string())
+                    }
+                })
+                .unwrap_or_else(|| "Select endpoints".to_string());
+
+            ui.columns(4, |cols| {
+                stat_tile(
+                    &mut cols[0],
+                    p,
+                    "DOWNLOAD SPEED",
+                    &format!("{cur_mbytes_s:.2} MB/s"),
+                    Some(&format!("{cur_mbps:.1} Mbps · Avg {avg_mbs:.2} MB/s")),
+                    if cur_mbps > 0.1 { p.accent } else { p.danger },
+                );
+                stat_tile(
+                    &mut cols[1],
+                    p,
+                    "ESTIMATED TIME (ETA)",
+                    &eta_str,
+                    Some(&format!("Elapsed {:.1}s · Stalled {:.1}s", st.download.elapsed_s, st.download.stalled_s)),
+                    if eta_str == "STALLED" { p.danger } else { p.primary },
+                );
+                stat_tile(
+                    &mut cols[2],
+                    p,
+                    "LINK / WI-FI SIGNAL",
+                    &live_telem
+                        .as_ref()
+                        .and_then(|t| t.rf_dbm.map(|d| format!("{d:.0} dBm")))
+                        .unwrap_or_else(|| {
+                            live_telem
+                                .as_ref()
+                                .map(|t| format!("{:.0} Mbps", t.bottleneck_mbps))
+                                .unwrap_or_else(|| "—".to_string())
+                        }),
+                    Some(&rf_or_cap),
+                    live_telem
+                        .as_ref()
+                        .map(|t| if t.reachable { p.info } else { p.danger })
+                        .unwrap_or(p.fg_dim),
+                );
+                stat_tile(
+                    &mut cols[3],
+                    p,
+                    "LOSS / RETRANSMITS",
+                    &format!("{} retr", st.download.retransmits),
+                    Some(&format!(
+                        "Loss {:.1}% · RTT {:.1} ms",
+                        live_telem.as_ref().map(|t| t.loss_pct).unwrap_or(0.0),
+                        live_telem.as_ref().map(|t| t.rtt_ms).unwrap_or(0.0)
+                    )),
+                    if st.download.retransmits > 0 { p.warn } else { p.violet },
+                );
+            });
+        },
+    );
+
+    ui.add_space(SP_M);
+
+    // 3. Live Download Speed Curve (MB/s)
+    section_card(ui, p, "LIVE DOWNLOAD SPEED CURVE (MB/S)", None, |ui| {
+        render_download_speed_chart(ui, p, &st.download);
+    });
+
+    ui.add_space(SP_S);
+    notice_banner(
+        ui,
+        p,
+        "Experiment Tip: While downloading, drag the Client further away from the Wi-Fi AP on the canvas, draw a Concrete/Metal wall in Tools -> RF Radio World, or add Delay/Loss in Link Quality — watch the speed curve plunge & recover live!",
+        p.info,
+    );
+
+    ui.add_space(SP_M);
+
+    // 4. Real Network Terminal Command (Docker / Real QEMU genuine TCP stream over L2Fabric!)
+    let srv_ip = st
+        .dst_node_id
+        .and_then(|id| lab.node(id))
+        .and_then(|n| n.first_ip())
+        .map(|s| s.split('/').next().unwrap_or(&s).to_string())
+        .unwrap_or_else(|| "<server-ip>".to_string());
+    let mb_int = st.download.total_size_mb.round().clamp(1.0, 4096.0) as u32;
+    let curl_cmd = format!("curl --progress-bar http://{srv_ip}/test-download?mb={mb_int} -o /dev/null");
+    section_card(
+        ui,
+        p,
+        "REAL NETWORK TEST (DOCKER / REAL QEMU TERMINAL)",
+        Some(("Real TCP + Zero Disk", p.violet)),
+        |ui| {
+            ui.label(
+                RichText::new(
+                    "Run this command inside a real Docker PC (labing/pc) or QEMU VM terminal targeting a Docker Server/NAS (labing/server or labing/nas). Moving devices or drawing RF walls shapes the real L2Fabric TCP stream via token-bucket rate limiting!",
+                )
+                .size(11.5)
+                .color(p.fg_muted),
+            );
+            ui.add_space(SP_XS);
+            if copy_chip(ui, p, &curl_cmd, p.accent) {
+                *toast = Some("Copied zero-disk curl download command".to_string());
+            }
+        },
+    );
+}
+
+fn render_download_speed_chart(ui: &mut egui::Ui, p: &ThemePalette, dl: &DownloadSimState) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(300.0), 125.0), Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(0x09, 0x10, 0x1D));
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0_f32, p.border_strong),
+        egui::StrokeKind::Inside,
+    );
+
+    let inner = Rect::from_min_max(
+        Pos2::new(rect.min.x + 52.0, rect.min.y + 12.0),
+        Pos2::new(rect.max.x - 14.0, rect.max.y - 20.0),
+    );
+    let max_mbs = dl
+        .speed_history
+        .iter()
+        .map(|(_, spd, _)| *spd)
+        .fold(dl.peak_mbps / 8.0, f32::max)
+        .max(2.0)
+        * 1.15;
+
+    let grid_col = Color32::from_rgba_unmultiplied(148, 163, 184, 34);
+    for i in 0..=3 {
+        let frac = i as f32 / 3.0;
+        let y = inner.min.y + inner.height() * frac;
+        painter.line_segment([Pos2::new(inner.min.x, y), Pos2::new(inner.max.x, y)], Stroke::new(0.8_f32, grid_col));
+        let val = max_mbs * (1.0 - frac);
+        painter.text(
+            Pos2::new(inner.min.x - 5.0, y),
+            Align2::RIGHT_CENTER,
+            format!("{val:.1}M/s"),
+            FontId::monospace(9.0),
+            Color32::from_rgb(0x94, 0xA3, 0xB8),
+        );
+    }
+
+    if dl.speed_history.is_empty() {
+        painter.text(
+            inner.center(),
+            Align2::CENTER_CENTER,
+            "Press 'Start Download' to watch live download speed (MB/s)",
+            FontId::proportional(11.5),
+            Color32::from_rgb(0x64, 0x74, 0x8B),
+        );
+        return;
+    }
+
+    let n = dl.speed_history.len();
+    let x_span = (n.max(12) - 1).max(1) as f32;
+    let line_col = Color32::from_rgb(0x38, 0xBD, 0xF8);
+    let mut pts = Vec::with_capacity(n);
+    for (i, &(_, spd, stalled)) in dl.speed_history.iter().enumerate() {
+        let x = inner.min.x + (i as f32 / x_span) * inner.width();
+        let y = inner.max.y - (spd.clamp(0.0, max_mbs) / max_mbs) * inner.height();
+        let pt = Pos2::new(x, y);
+        pts.push(pt);
+        painter.line_segment(
+            [Pos2::new(x, inner.max.y), pt],
+            Stroke::new(
+                (inner.width() / x_span * 0.45).clamp(1.5, 8.0),
+                Color32::from_rgba_unmultiplied(56, 189, 248, 30),
+            ),
+        );
+        if stalled {
+            painter.circle_filled(Pos2::new(x, inner.max.y - 3.5), 3.4, Color32::from_rgb(0xF8, 0x71, 0x71));
+        }
+    }
+    if pts.len() >= 2 {
+        painter.add(Shape::line(pts.clone(), Stroke::new(2.1_f32, line_col)));
+    }
+    if let Some(&last) = pts.last() {
+        painter.circle_filled(last, 3.6, line_col);
+    }
+}
+
 fn render_history_tab(ui: &mut egui::Ui, p: &ThemePalette, st: &mut TrafficGenState) {
     let mut clear_history = false;
     section_card(ui, p, "BENCHMARK RUN HISTORY", None, |ui| {
@@ -2038,5 +2717,77 @@ mod tests {
         assert_eq!(internet_checksum(&frame[14..34]), 0); // Valid IPv4 header checksum
         let dst_port = u16::from_be_bytes([frame[36], frame[37]]);
         assert_eq!(dst_port, 5201);
+    }
+
+    #[test]
+    fn wifi_distance_and_concrete_wall_throttle_file_download_live() {
+        let mut lab = Lab::empty("rf-dl-test".into(), "RF Download Test".into(), String::new());
+        lab.mode = LabMode::Simulation;
+        lab.rf_cfg.enabled = true;
+        lab.rf_cfg.scale_m_per_100px = 5.0; // 100px = 5m
+
+        let srv = lab.add_node("SRV1".into(), NodeKind::Server, 0.0, 0.0, 1, 256, 1);
+        let ap = lab.add_node("AP1".into(), NodeKind::WifiAp, 100.0, 0.0, 2, 128, 1);
+        let pc = lab.add_node("PC1".into(), NodeKind::Pc, 160.0, 0.0, 1, 128, 1);
+
+        if let Some(n) = lab.node_mut(srv) {
+            n.interfaces[0].ip_cidr = Some("10.5.0.10/24".into());
+            n.default_gateway = Some("10.5.0.1".into());
+        }
+        if let Some(n) = lab.node_mut(ap) {
+            n.interfaces[0].ip_cidr = Some("10.5.0.1/24".into());
+            n.interfaces[1].ip_cidr = Some("10.6.0.1/24".into());
+            n.rf.radio_enabled = true;
+            n.rf.band = RfBand::Band5;
+            n.rf.tx_power_dbm = 20.0;
+        }
+        if let Some(n) = lab.node_mut(pc) {
+            n.interfaces[0].ip_cidr = Some("10.6.0.20/24".into());
+            n.default_gateway = Some("10.6.0.1".into());
+            n.rf.radio_enabled = true;
+            n.rf.band = RfBand::Band5;
+        }
+        let _l1 = lab.add_link(srv, "eth1".into(), ap, "ether1".into()).unwrap();
+        let _l2 = lab.add_link(ap, "ether2".into(), pc, "eth1".into()).unwrap();
+        lab.start_all();
+
+        let fabric = Arc::new(Mutex::new(FabricShared::default()));
+        let started = Instant::now();
+        let mut tg = TrafficGenState {
+            src_node_id: Some(pc),
+            dst_node_id: Some(srv),
+            ..Default::default()
+        };
+        tg.download.total_size_mb = 500.0;
+        tg.start_download(&lab, 1.0).expect("start download");
+
+        // Close range (3m, LOS): fast download speed
+        tg.tick_download(&mut lab, 1.25, &fabric, started);
+        let fast_mbps = tg.download.current_mbps;
+        assert!(fast_mbps > 60.0, "Close LOS Wi-Fi should be fast, got {fast_mbps} Mbps");
+
+        // Drag PC far away (55m) AND add two Concrete walls -> speed drops drastically!
+        if let Some(n) = lab.node_mut(pc) {
+            n.x = 1200.0;
+        }
+        lab.rf_cfg.walls.push(RfWall {
+            id: 1,
+            x1: 500.0,
+            y1: -100.0,
+            x2: 500.0,
+            y2: 100.0,
+            material: RfWallMaterial::Concrete,
+        });
+        lab.rf_cfg.walls.push(RfWall {
+            id: 2,
+            x1: 700.0,
+            y1: -100.0,
+            x2: 700.0,
+            y2: 100.0,
+            material: RfWallMaterial::Concrete,
+        });
+        tg.tick_download(&mut lab, 1.5, &fabric, started);
+        let far_mbps = tg.download.current_mbps;
+        assert!(far_mbps < fast_mbps * 0.25, "Far walled Wi-Fi ({far_mbps}) should plunge vs close ({fast_mbps})");
     }
 }

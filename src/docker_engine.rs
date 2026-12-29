@@ -363,6 +363,33 @@ class NasHandler(BaseHTTPRequestHandler):
         return
 
     def do_GET(self):
+        # Zero-disk virtual file stream for real TCP download speed experiments:
+        # e.g. curl --progress-bar http://<ip>/test-download?mb=500 -o /dev/null
+        if self.path.startswith("/test-download"):
+            mb = 100
+            if "mb=" in self.path:
+                try:
+                    raw = self.path.split("mb=", 1)[1].split("&", 1)[0]
+                    mb = max(1, min(4096, int(raw)))
+                except Exception:
+                    mb = 100
+            total_bytes = mb * 1024 * 1024
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(total_bytes))
+            self.send_header("Content-Disposition", f'attachment; filename="labing-virtual-{mb}MB.bin"')
+            self.end_headers()
+            chunk = b"\x00" * 65536
+            remaining = total_bytes
+            try:
+                while remaining > 0:
+                    n = min(remaining, len(chunk))
+                    self.wfile.write(chunk[:n])
+                    remaining -= n
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            return
+
         if self.path.startswith("/file/"):
             fname = safe_name(self.path[len("/file/"):])
             fpath = os.path.join(PUBLIC_DIR, fname)
@@ -425,7 +452,8 @@ a{{color:#38bdf8}}code{{background:#0b1220;padding:2px 6px;border-radius:4px;col
 
 
 if __name__ == "__main__":
-    HTTPServer(("0.0.0.0", 80), NasHandler).serve_forever()
+    from http.server import ThreadingHTTPServer
+    ThreadingHTTPServer(("0.0.0.0", 80), NasHandler).serve_forever()
 "#;
 
 /// Type alias for async `docker logs` result handoff between background worker and UI.
@@ -567,6 +595,43 @@ ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
         }
         NodeKind::Server => {
             extras.push((
+                "stream-server.py",
+                r#"#!/usr/bin/env python3
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+class StreamHandler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        return
+    def do_GET(self):
+        mb = 100
+        if "mb=" in self.path:
+            try:
+                raw = self.path.split("mb=", 1)[1].split("&", 1)[0]
+                mb = max(1, min(4096, int(raw)))
+            except Exception:
+                mb = 100
+        total = mb * 1024 * 1024
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(total))
+        self.send_header("Content-Disposition", f'attachment; filename="labing-virtual-{mb}MB.bin"')
+        self.end_headers()
+        chunk = b"\x00" * 65536
+        rem = total
+        try:
+            while rem > 0:
+                n = min(rem, len(chunk))
+                self.wfile.write(chunk[:n])
+                rem -= n
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
+if __name__ == "__main__":
+    ThreadingHTTPServer(("127.0.0.1", 8081), StreamHandler).serve_forever()
+"#
+                .to_string(),
+            ));
+            extras.push((
                 "entrypoint.sh",
                 r#"#!/bin/sh
 set -eu
@@ -575,6 +640,7 @@ ssh-keygen -A >/dev/null 2>&1 || true
 /usr/sbin/sshd || true
 
 python3 /usr/local/bin/labing-tap-bridge.py >/var/log/labing-bridge.log 2>&1 &
+python3 /usr/local/bin/stream-server.py >/var/log/labing-stream.log 2>&1 &
 sleep 0.4
 if ip link show eth1 >/dev/null 2>&1; then
     udhcpc -i eth1 -b -q >/var/log/udhcpc-eth1.log 2>&1 || true
@@ -586,7 +652,7 @@ cat > /var/www/localhost/htdocs/index.html <<EOF
 <style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;padding:32px;max-width:760px;margin:auto}
 .card{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:20px}code{color:#38bdf8}</style></head>
 <body><div class="card"><h2>Lab-ing Docker Server: ${HOST}</h2>
-<p>Nginx (:80) and OpenSSH (:22) are online. Lab interfaces (<code>eth1+</code>) are bridged to the Lab-ing L2 Fabric.</p></div></body></html>
+<p>Nginx (:80), OpenSSH (:22), and Virtual Download Stream (<code>/test-download?mb=500</code>) are online. Lab interfaces (<code>eth1+</code>) are bridged to the Lab-ing L2 Fabric.</p></div></body></html>
 EOF
 
 exec nginx -g "daemon off;"
@@ -599,10 +665,11 @@ RUN apk add --no-cache \
       tcpdump nmap iperf3 bind-tools netcat-openbsd bash \
  && echo "root:server" | chpasswd \
  && sed -i 's/#PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config \
- && printf 'server { listen 80 default_server; root /var/www/localhost/htdocs; index index.html; }\n' > /etc/nginx/http.d/default.conf
+ && printf 'server { listen 80 default_server; root /var/www/localhost/htdocs; index index.html; location /test-download { proxy_pass http://127.0.0.1:8081; proxy_buffering off; proxy_read_timeout 600s; } }\n' > /etc/nginx/http.d/default.conf
 COPY labing-tap-bridge.py /usr/local/bin/labing-tap-bridge.py
+COPY stream-server.py /usr/local/bin/stream-server.py
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN chmod +x /usr/local/bin/labing-tap-bridge.py /usr/local/bin/entrypoint.sh
+RUN chmod +x /usr/local/bin/labing-tap-bridge.py /usr/local/bin/stream-server.py /usr/local/bin/entrypoint.sh
 EXPOSE 22 80
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 "#;
@@ -624,7 +691,7 @@ exec tail -f /dev/null
             ));
             let dockerfile = r#"FROM alpine:3.20
 RUN apk add --no-cache \
-      bash python3 iproute2 iputils traceroute mtr curl wget \
+      bash python3 iproute2 iputils traceroute mtr curl wget iperf3 \
       openssh-client bind-tools nmap tcpdump samba-client cups-client \
       netcat-openbsd nano jq \
  && echo "root:pc" | chpasswd \

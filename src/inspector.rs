@@ -527,6 +527,7 @@ fn render_node_tools(
     tools.push(("Rename".to_string(), CanvasAction::OpenRenameNode(nid)));
     if !node.kind.is_l2_transparent() && node.kind != NodeKind::Internet {
         tools.push(("Traffic Test (iperf3)".to_string(), CanvasAction::OpenTrafficGen(Some(nid))));
+        tools.push(("File Download Test".to_string(), CanvasAction::OpenDownloadSim(Some(nid))));
         tools.push(("Nmap Scan".to_string(), CanvasAction::OpenNmap(Some(nid))));
     }
     if node.kind == NodeKind::WifiAp {

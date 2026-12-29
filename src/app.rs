@@ -21,7 +21,7 @@ use crate::qemu_engine::{
 };
 use crate::sim::{compute_routing_summary, generate_capture_frames, simulate_ping, simulate_traceroute};
 use crate::theme::{apply_theme, badge, primary_button, subtle_button, ThemeMode, ThemePalette};
-use crate::traffic_gen::{render_traffic_gen_window, TrafficGenState};
+use crate::traffic_gen::{render_traffic_gen_window, TrafficGenState, TrafficTab};
 use crate::ui_kit::{notice_banner, segmented_tabs, status_dot_pill};
 use egui::{Align2, Color32, CornerRadius, Margin, Pos2, Rect, RichText, Stroke, Vec2};
 use std::collections::HashMap;
@@ -595,7 +595,15 @@ impl LabingApp {
                 }
                 CanvasAction::OpenTrafficGen(src_opt) => {
                     self.traffic_gen.open = true;
+                    self.traffic_gen.tab = TrafficTab::LiveRun;
                     if let Some(nid) = src_opt {
+                        self.traffic_gen.src_node_id = Some(nid);
+                    }
+                }
+                CanvasAction::OpenDownloadSim(cli_opt) => {
+                    self.traffic_gen.open = true;
+                    self.traffic_gen.tab = TrafficTab::FileDownload;
+                    if let Some(nid) = cli_opt {
                         self.traffic_gen.src_node_id = Some(nid);
                     }
                 }
@@ -1310,7 +1318,14 @@ impl LabingApp {
                     }
                 }
                 CanvasAction::TakeSnapshot => self.take_snapshot(now),
-                CanvasAction::MarkWorkspaceDirty => self.workspace_dirty = true,
+                CanvasAction::MarkWorkspaceDirty => {
+                    self.workspace_dirty = true;
+                    if let Some(lab) = self.active_lab() {
+                        if lab.mode == LabMode::RealQemu {
+                            self.qemu.sync_fabric(lab);
+                        }
+                    }
+                }
                 CanvasAction::ShowToast(msg) => self.set_toast(msg, now),
             }
         }
@@ -3289,8 +3304,24 @@ impl eframe::App for LabingApp {
                     self.workspace_dirty = true;
                 }
             }
+            if self.saved_labs[idx].mode == LabMode::RealQemu && self.canvas_view.dragging_node.is_some() {
+                // Keep L2Fabric wireless RF distance/wall shaping live while dragging a device!
+                self.qemu.sync_fabric(&self.saved_labs[idx]);
+            }
             if self.traffic_gen.running {
                 if let Some(path_links) = self.traffic_gen.tick(
+                    &mut self.saved_labs[idx],
+                    now,
+                    &self.qemu.fabric,
+                    self.qemu.fabric_started_at(),
+                ) {
+                    if self.traffic_gen.highlight_path_on_canvas {
+                        self.canvas_view.highlighted_links = path_links;
+                    }
+                }
+            }
+            if self.traffic_gen.download.active && !self.traffic_gen.download.paused {
+                if let Some(path_links) = self.traffic_gen.tick_download(
                     &mut self.saved_labs[idx],
                     now,
                     &self.qemu.fabric,
@@ -3318,7 +3349,7 @@ impl eframe::App for LabingApp {
                 || !active_captures.is_empty()
                 || !chaos_badges.is_empty()
                 || self.chaos_failover.probe_running
-                || self.traffic_gen.running
+                || self.traffic_gen.is_busy()
             {
                 ctx.request_repaint_after(std::time::Duration::from_millis(60));
             }
@@ -3585,6 +3616,7 @@ impl eframe::App for LabingApp {
                     .collect();
                 self.handle_canvas_actions(pwr_actions, now);
             }
+            let dirty_before_pro = self.workspace_dirty;
             render_pro_tool_windows(
                 ctx,
                 &p,
@@ -3593,6 +3625,9 @@ impl eframe::App for LabingApp {
                 &mut self.workspace_dirty,
                 &mut page_toast,
             );
+            if self.workspace_dirty != dirty_before_pro && self.saved_labs[idx].mode == LabMode::RealQemu {
+                self.qemu.sync_fabric(&self.saved_labs[idx]);
+            }
             render_subnet_planner_window(
                 ctx,
                 &p,

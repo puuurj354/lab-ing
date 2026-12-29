@@ -600,6 +600,8 @@ pub struct FabricLinkRule {
     pub up: bool,
     pub delay_ms: u32,
     pub loss_pct: f32,
+    /// Effective link bandwidth in Mbps (incorporates both manual Link Quality cap and live Wi-Fi RF MCS).
+    pub bandwidth_mbps: f32,
 }
 
 #[derive(Default)]
@@ -874,15 +876,17 @@ impl QemuRuntimeManager {
                 let nb = lab.node(l.b_node)?;
                 let a_idx = na.interfaces.iter().position(|i| i.name == l.a_port)?;
                 let b_idx = nb.interfaces.iter().position(|i| i.name == l.b_port)?;
+                let eff = crate::pro_tools::effective_link_physics(lab, l);
                 Some(FabricLinkRule {
                     link_id: l.id,
                     a_node: l.a_node,
                     a_port_idx: a_idx,
                     b_node: l.b_node,
                     b_port_idx: b_idx,
-                    up: l.up,
-                    delay_ms: l.impairment.delay_ms,
-                    loss_pct: l.impairment.loss_pct,
+                    up: l.up && eff.bandwidth_mbps > 0.05 && eff.loss_pct < 99.9,
+                    delay_ms: eff.delay_ms,
+                    loss_pct: eff.loss_pct,
+                    bandwidth_mbps: eff.bandwidth_mbps,
                 })
             })
             .collect();
@@ -1761,10 +1765,12 @@ pub fn spawn_fabric_port_relay(
         let mut buf = [0u8; 4096];
         let mut delayed_queue: BinaryHeap<Reverse<ScheduledFrame>> = BinaryHeap::new();
         let mut loss_accum: HashMap<(u32, usize), f32> = HashMap::new();
+        // Per-destination token bucket: (available_bytes, last_refill_instant)
+        let mut rate_buckets: HashMap<(u32, usize), (f64, Instant)> = HashMap::new();
         let mut sched_seq: u64 = 0;
 
         while !stop.load(Ordering::Relaxed) {
-            // Drain any due delayed frames without blocking the socket receive loop
+            // Drain any due delayed/shaped frames without blocking the socket receive loop
             let now = Instant::now();
             while let Some(Reverse(top)) = delayed_queue.peek() {
                 if top.deliver_at <= now {
@@ -1776,7 +1782,7 @@ pub fn spawn_fabric_port_relay(
                 }
             }
 
-            let timeout_ms = if delayed_queue.is_empty() { 40 } else { 8 };
+            let timeout_ms = if delayed_queue.is_empty() { 40 } else { 4 };
             let _ = sock.set_read_timeout(Some(Duration::from_millis(timeout_ms)));
 
             let Ok((len, _addr)) = sock.recv_from(&mut buf) else {
@@ -1786,7 +1792,7 @@ pub fn spawn_fabric_port_relay(
                 continue;
             }
 
-            let targets: Vec<(u32, usize, u32, f32)> = {
+            let targets: Vec<(u32, usize, u32, f32, f32)> = {
                 let Ok(mut shared) = fabric.lock() else {
                     continue;
                 };
@@ -1802,18 +1808,18 @@ pub fn spawn_fabric_port_relay(
                         continue;
                     }
                     let peer = if l.a_node == src_node && l.a_port_idx == src_port_idx {
-                        Some((l.b_node, l.b_port_idx, l.link_id, l.delay_ms, l.loss_pct))
+                        Some((l.b_node, l.b_port_idx, l.link_id, l.delay_ms, l.loss_pct, l.bandwidth_mbps))
                     } else if l.b_node == src_node && l.b_port_idx == src_port_idx {
-                        Some((l.a_node, l.a_port_idx, l.link_id, l.delay_ms, l.loss_pct))
+                        Some((l.a_node, l.a_port_idx, l.link_id, l.delay_ms, l.loss_pct, l.bandwidth_mbps))
                     } else {
                         None
                     };
-                    if let Some((pn, pp, lid, dly, loss)) = peer {
+                    if let Some((pn, pp, lid, dly, loss, bw)) = peer {
                         traversed_link_ids.push(lid);
                         if bridges_snap.contains(&pn) {
-                            visited_l2.push((pn, pp, dly, loss));
+                            visited_l2.push((pn, pp, dly, loss, bw));
                         } else {
-                            dests.push((pn, pp, dly, loss));
+                            dests.push((pn, pp, dly, loss, bw));
                         }
                     }
                 }
@@ -1826,21 +1832,22 @@ pub fn spawn_fabric_port_relay(
                         queue.push_back(item);
                     }
                 }
-                while let Some((sw_id, in_port, d0, l0)) = queue.pop_front() {
+                while let Some((sw_id, in_port, d0, l0, bw0)) = queue.pop_front() {
                     for l in links_snap.iter() {
                         if !l.up {
                             continue;
                         }
                         let combined_loss =
                             100.0 * (1.0 - (1.0 - (l0 / 100.0).clamp(0.0, 1.0)) * (1.0 - (l.loss_pct / 100.0).clamp(0.0, 1.0)));
+                        let min_bw = bw0.min(l.bandwidth_mbps);
                         let out = if l.a_node == sw_id && l.a_port_idx != in_port {
-                            Some((l.b_node, l.b_port_idx, l.link_id, d0.saturating_add(l.delay_ms), combined_loss))
+                            Some((l.b_node, l.b_port_idx, l.link_id, d0.saturating_add(l.delay_ms), combined_loss, min_bw))
                         } else if l.b_node == sw_id && l.b_port_idx != in_port {
-                            Some((l.a_node, l.a_port_idx, l.link_id, d0.saturating_add(l.delay_ms), combined_loss))
+                            Some((l.a_node, l.a_port_idx, l.link_id, d0.saturating_add(l.delay_ms), combined_loss, min_bw))
                         } else {
                             None
                         };
-                        if let Some((pn, pp, lid, dly, loss)) = out {
+                        if let Some((pn, pp, lid, dly, loss, bw)) = out {
                             // Allow hairpinning between two different ports of the same node, block self-port loop
                             if pn == src_node && pp == src_port_idx {
                                 continue;
@@ -1848,10 +1855,10 @@ pub fn spawn_fabric_port_relay(
                             traversed_link_ids.push(lid);
                             if bridges_snap.contains(&pn) {
                                 if seen_switches.insert(pn) {
-                                    queue.push_back((pn, pp, dly, loss));
+                                    queue.push_back((pn, pp, dly, loss, bw));
                                 }
                             } else {
-                                dests.push((pn, pp, dly, loss));
+                                dests.push((pn, pp, dly, loss, bw));
                             }
                         }
                     }
@@ -1917,7 +1924,10 @@ pub fn spawn_fabric_port_relay(
             };
 
             let recv_now = Instant::now();
-            for (dst_node, dst_port_idx, delay_ms, loss_pct) in targets {
+            for (dst_node, dst_port_idx, delay_ms, loss_pct, bandwidth_mbps) in targets {
+                if bandwidth_mbps <= 0.05 || loss_pct >= 99.9 {
+                    continue;
+                }
                 if loss_pct > 0.0 {
                     let acc = loss_accum.entry((dst_node, dst_port_idx)).or_insert(0.0);
                     *acc += (loss_pct / 100.0).clamp(0.0, 1.0);
@@ -1926,13 +1936,41 @@ pub fn spawn_fabric_port_relay(
                         continue;
                     }
                 }
+
+                // Token-bucket bandwidth shaper (activates when link is capped < 999 Mbps or Wi-Fi RF-shaped)
+                let mut pacing_delay_ms: u64 = 0;
+                if bandwidth_mbps > 0.05 && bandwidth_mbps < 999.0 {
+                    let rate_bps = (bandwidth_mbps as f64 * 1_000_000.0) / 8.0;
+                    let burst_bytes = (rate_bps * 0.045).clamp(8.0 * 1518.0, 512.0 * 1024.0);
+                    let entry = rate_buckets
+                        .entry((dst_node, dst_port_idx))
+                        .or_insert((burst_bytes, recv_now));
+                    let elapsed = recv_now.saturating_duration_since(entry.1).as_secs_f64();
+                    entry.0 = (entry.0 + elapsed * rate_bps).min(burst_bytes);
+                    entry.1 = recv_now;
+                    let frame_bytes = len as f64;
+                    if entry.0 >= frame_bytes {
+                        entry.0 -= frame_bytes;
+                    } else {
+                        let deficit = frame_bytes - entry.0;
+                        let wait_s = deficit / rate_bps;
+                        if wait_s > 0.35 {
+                            // Tail-drop when virtual router queue exceeds 350ms -> authentic TCP congestion control!
+                            continue;
+                        }
+                        entry.0 -= frame_bytes;
+                        pacing_delay_ms = (wait_s * 1000.0).ceil() as u64;
+                    }
+                }
+
+                let total_delay_ms = (delay_ms.min(2000) as u64).saturating_add(pacing_delay_ms);
                 let dst_udp = vm_udp_port(dst_node, dst_port_idx);
-                if delay_ms > 0 {
+                if total_delay_ms > 0 {
                     // Bound queue size to prevent unbounded memory growth under saturation
                     if delayed_queue.len() < 1024 {
                         sched_seq = sched_seq.wrapping_add(1);
                         delayed_queue.push(Reverse(ScheduledFrame {
-                            deliver_at: recv_now + Duration::from_millis(delay_ms.min(2000) as u64),
+                            deliver_at: recv_now + Duration::from_millis(total_delay_ms),
                             seq: sched_seq,
                             dst_udp,
                             payload: buf[..len].to_vec(),
@@ -2787,5 +2825,49 @@ mod tests {
         // Dedicated NAS image must come first, followed by Linux Server base image (Firewall excluded)
         assert_eq!(nas_imgs[0].id, "nas-1");
         assert_eq!(nas_imgs[1].id, "srv-1");
+    }
+
+    #[test]
+    fn l2_fabric_sync_applies_rf_distance_shaping_to_wireless_links() {
+        use crate::model::{LabMode, RfBand, RfWall, RfWallMaterial};
+        let mgr = QemuRuntimeManager::new();
+        let mut lab = Lab::empty("rf-fab".into(), "RF Fabric Test".into(), String::new());
+        lab.mode = LabMode::RealQemu;
+        lab.rf_cfg.enabled = true;
+        lab.rf_cfg.scale_m_per_100px = 5.0;
+
+        let ap = lab.add_node("AP1".into(), NodeKind::WifiAp, 0.0, 0.0, 2, 128, 1);
+        let pc = lab.add_node("PC1".into(), NodeKind::Pc, 80.0, 0.0, 1, 256, 1);
+        if let Some(n) = lab.node_mut(ap) {
+            n.rf.radio_enabled = true;
+            n.rf.band = RfBand::Band5;
+            n.rf.tx_power_dbm = 20.0;
+        }
+        if let Some(n) = lab.node_mut(pc) {
+            n.rf.radio_enabled = true;
+            n.rf.band = RfBand::Band5;
+        }
+        let _lid = lab.add_link(ap, "ether1".into(), pc, "eth1".into()).unwrap();
+
+        // Close range: high MCS bandwidth, UP
+        mgr.sync_fabric(&lab);
+        let close_rule = mgr.fabric.lock().unwrap().links[0].clone();
+        assert!(close_rule.up);
+        assert!(close_rule.bandwidth_mbps > 60.0);
+
+        // Move PC far out of Wi-Fi range + Concrete walls -> link drops in L2Fabric!
+        lab.node_mut(pc).unwrap().x = 3000.0;
+        lab.rf_cfg.walls.push(RfWall {
+            id: 1,
+            x1: 500.0,
+            y1: -100.0,
+            x2: 500.0,
+            y2: 100.0,
+            material: RfWallMaterial::Concrete,
+        });
+        mgr.sync_fabric(&lab);
+        let far_rule = mgr.fabric.lock().unwrap().links[0].clone();
+        assert!(!far_rule.up, "Out-of-range Wi-Fi client should drop in L2Fabric");
+        assert_eq!(far_rule.bandwidth_mbps, 0.0);
     }
 }
