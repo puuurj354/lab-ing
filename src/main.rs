@@ -3,6 +3,7 @@ mod app;
 mod canvas;
 mod catalog_data;
 mod docker_engine;
+mod inspector;
 mod model;
 mod net_tools;
 mod office_engine;
@@ -13,6 +14,7 @@ mod pro_tools;
 mod qemu_engine;
 mod sim;
 mod theme;
+mod ui_kit;
 
 use app::LabingApp;
 use std::path::PathBuf;

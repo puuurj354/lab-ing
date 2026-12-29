@@ -4,6 +4,7 @@ use crate::canvas::{
     CanvasViewState,
 };
 use crate::docker_engine::{default_docker_profile_for, DockerRuntimeManager};
+use crate::inspector::{render_inspector_panel, InspectorCtx};
 use crate::model::*;
 use crate::net_tools::{
     render_chaos_failover_window, render_subnet_planner_window, ChaosFailoverState,
@@ -20,6 +21,7 @@ use crate::qemu_engine::{
 };
 use crate::sim::{compute_routing_summary, generate_capture_frames, simulate_ping, simulate_traceroute};
 use crate::theme::{apply_theme, badge, primary_button, subtle_button, ThemeMode, ThemePalette};
+use crate::ui_kit::{notice_banner, segmented_tabs, status_dot_pill};
 use egui::{Align2, Color32, CornerRadius, Margin, Pos2, Rect, RichText, Stroke, Vec2};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -99,6 +101,7 @@ pub struct LabingApp {
     pub theme: ThemeMode,
     pub page: Page,
     pub sidebar_collapsed: bool,
+    pub inspector_open: bool,
 
     // Per-account authentication & isolated storage
     pub account_store: AccountStore,
@@ -128,6 +131,7 @@ pub struct LabingApp {
 
     pub canvas_view: CanvasViewState,
     pub bulk_state: BulkPageState,
+    pub labs_state: LabsPageState,
 
     // Floating windows & modals
     pub consoles: Vec<ConsoleWindowState>,
@@ -179,6 +183,7 @@ impl LabingApp {
             theme: ThemeMode::Day,
             page: Page::Topology,
             sidebar_collapsed: false,
+            inspector_open: true,
             account_store,
             signed_in_user: None,
             auth_ui: AuthScreenState::default(),
@@ -206,6 +211,7 @@ impl LabingApp {
             custom_img_input: CustomImageInputState::default(),
             canvas_view: CanvasViewState::default(),
             bulk_state: BulkPageState::default(),
+            labs_state: LabsPageState::default(),
             consoles: Vec::new(),
             office_panels: HashMap::new(),
             sim_desktop: None,
@@ -1154,10 +1160,20 @@ impl LabingApp {
                             self.wireshark.sync_wifi_links(lab, &self.qemu.fabric);
                         }
                         self.workspace_dirty = true;
-                        self.set_toast(format!("Connected {a_port} ↔ {b_port}"), now);
+                        self.set_toast(format!("Connected {a_port} <-> {b_port}"), now);
                     } else {
                         self.set_toast("Port is already connected".to_string(), now);
                     }
+                }
+                CanvasAction::SelectNode(nid) => {
+                    self.canvas_view.selected_node = Some(nid);
+                    self.canvas_view.selected_link = None;
+                    self.inspector_open = true;
+                }
+                CanvasAction::SelectLink(lid) => {
+                    self.canvas_view.selected_link = Some(lid);
+                    self.canvas_view.selected_node = None;
+                    self.inspector_open = true;
                 }
                 CanvasAction::RunPing(src, dst) => {
                     if let Some(lab) = self.active_lab() {
@@ -1165,7 +1181,7 @@ impl LabingApp {
                         let res = simulate_ping(lab, src, &dst_name, 5);
                         self.canvas_view.highlighted_links = res.path_links.clone();
                         self.canvas_view.highlight_label = Some(format!(
-                            "Ping {} → {}: {} ({:.1}ms)",
+                            "Ping {} -> {}: {} ({:.1}ms)",
                             res.from_name,
                             res.to_name,
                             if res.success { "OK" } else { "FAILED" },
@@ -1180,7 +1196,7 @@ impl LabingApp {
                         let res = simulate_traceroute(lab, src, &dst_name);
                         self.canvas_view.highlighted_links = res.path_links.clone();
                         self.canvas_view.highlight_label = Some(format!(
-                            "Traceroute {} → {}: {} hop(s)",
+                            "Traceroute {} -> {}: {} hop(s)",
                             res.from_name,
                             res.to_name,
                             res.hops.len()
@@ -1577,7 +1593,7 @@ impl LabingApp {
 
                                     if let Some(err) = &self.auth_ui.error {
                                         ui.add_space(8.0);
-                                        ui.label(RichText::new(err).size(12.0).color(p.danger));
+                                        notice_banner(ui, &p, err, p.danger);
                                     }
 
                                     ui.add_space(16.0);
@@ -1707,7 +1723,7 @@ impl LabingApp {
 
                 // Bottom footer: collapse toggle & version label
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    let col_lbl = if self.sidebar_collapsed { "»" } else { "« Collapse" };
+                    let col_lbl = if self.sidebar_collapsed { ">" } else { "< Collapse" };
                     if subtle_button(ui, p, col_lbl, false).clicked() {
                         self.sidebar_collapsed = !self.sidebar_collapsed;
                     }
@@ -1721,35 +1737,49 @@ impl LabingApp {
 
     fn sidebar_nav_item(&mut self, ui: &mut egui::Ui, p: &ThemePalette, target: Page, label: &str) {
         let active = self.page == target;
-        let desired = Vec2::new(ui.available_width(), 33.0);
+        let desired = Vec2::new(ui.available_width(), 35.0);
         let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
         let hovered = resp.hovered();
 
         let fill = if active {
-            p.tint(p.primary, 30)
+            p.tint(p.primary, if p.is_dark() { 44 } else { 26 })
         } else if hovered {
             p.bg_hover
         } else {
             Color32::TRANSPARENT
         };
         let stroke = if active {
-            Stroke::new(1.0_f32, p.tint(p.primary, 95))
+            Stroke::new(1.0_f32, p.tint(p.primary, 110))
         } else {
             Stroke::NONE
         };
         ui.painter().rect(rect, CornerRadius::same(8), fill, stroke, egui::StrokeKind::Inside);
 
-        let fg = if active { p.primary } else { p.fg_muted };
+        if active {
+            let pill = Rect::from_min_max(
+                Pos2::new(rect.min.x + 2.5, rect.center().y - 8.5),
+                Pos2::new(rect.min.x + 5.5, rect.center().y + 8.5),
+            );
+            ui.painter().rect_filled(pill, CornerRadius::same(2), p.primary);
+        }
+
+        let fg = if active {
+            p.readable_accent(p.primary)
+        } else if hovered {
+            p.fg
+        } else {
+            p.fg_muted
+        };
         let icon_center = if self.sidebar_collapsed {
             rect.center()
         } else {
-            Pos2::new(rect.min.x + 17.0, rect.center().y)
+            Pos2::new(rect.min.x + 19.0, rect.center().y)
         };
         draw_nav_icon(ui.painter(), target, icon_center, fg);
 
         if !self.sidebar_collapsed {
             ui.painter().text(
-                Pos2::new(rect.min.x + 34.0, rect.center().y),
+                Pos2::new(rect.min.x + 36.0, rect.center().y),
                 Align2::LEFT_CENTER,
                 label,
                 egui::FontId::proportional(13.0),
@@ -1836,25 +1866,15 @@ impl LabingApp {
                         if let Some(lab) = self.active_lab() {
                             ui.add_space(6.0);
                             if lab.running {
-                                egui::Frame::new()
-                                    .fill(p.tint(p.accent, 28))
-                                    .stroke(Stroke::new(1.0_f32, p.tint(p.accent, 80)))
-                                    .corner_radius(CornerRadius::same(99))
-                                    .inner_margin(Margin::symmetric(9, 3))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            let (dr, _) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
-                                            ui.painter().circle_filled(dr.center(), 3.6, p.accent);
-                                            ui.label(
-                                                RichText::new(format!("Running · {}/{} up", lab.running_count(), lab.nodes.len()))
-                                                    .size(11.0)
-                                                    .strong()
-                                                    .color(p.accent),
-                                            );
-                                        });
-                                    });
+                                status_dot_pill(
+                                    ui,
+                                    p,
+                                    &format!("Running · {}/{} up", lab.running_count(), lab.nodes.len()),
+                                    p.accent,
+                                    true,
+                                );
                             } else {
-                                badge(ui, "Stopped", p.fg_dim, p.bg_elev_2);
+                                status_dot_pill(ui, p, "Stopped", p.fg_dim, false);
                             }
                         }
                     }
@@ -1877,8 +1897,8 @@ impl LabingApp {
 
                         // Theme toggle
                         let theme_lbl = match self.theme {
-                            ThemeMode::Day => "🌙 Night",
-                            ThemeMode::Night => "☀ Day",
+                            ThemeMode::Day => "Night Mode",
+                            ThemeMode::Night => "Day Mode",
                         };
                         if subtle_button(ui, p, theme_lbl, false)
                             .on_hover_text("Switch between Day and Night theme")
@@ -1967,16 +1987,17 @@ impl LabingApp {
         let mut close_ping = false;
         if let Some(ping) = &self.ping_popup {
             let mut open = true;
-            egui::Window::new(format!("Ping: {} → {}", ping.from_name, ping.to_name))
+            egui::Window::new(format!("Ping: {} -> {}", ping.from_name, ping.to_name))
                 .id(egui::Id::new("ping_result_win"))
                 .open(&mut open)
+                .collapsible(false)
                 .default_size([480.0, 230.0])
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         let (lbl, col) = if ping.success {
-                            (format!("✓ {}/{} replies · avg {:.1}ms", ping.received, ping.sent, ping.avg_rtt_ms), p.accent)
+                            (format!("OK · {}/{} replies · avg {:.1}ms", ping.received, ping.sent, ping.avg_rtt_ms), p.accent)
                         } else {
-                            ("✗ Unreachable (100% loss)".to_string(), p.danger)
+                            ("FAILED · Unreachable (100% loss)".to_string(), p.danger)
                         };
                         badge(ui, &lbl, col, p.tint(col, 28));
                         ui.label(RichText::new(&ping.target_ip).monospace().color(p.fg_dim));
@@ -2005,15 +2026,16 @@ impl LabingApp {
         let mut close_trace = false;
         if let Some(tr) = &self.trace_popup {
             let mut open = true;
-            egui::Window::new(format!("Traceroute: {} → {}", tr.from_name, tr.to_name))
+            egui::Window::new(format!("Traceroute: {} -> {}", tr.from_name, tr.to_name))
                 .id(egui::Id::new("trace_result_win"))
                 .open(&mut open)
+                .collapsible(false)
                 .default_size([460.0, 230.0])
                 .show(ctx, |ui| {
                     let (lbl, col) = if tr.reached {
-                        (format!("✓ Reached in {} hop(s)", tr.hops.len()), p.accent)
+                        (format!("OK · Reached in {} hop(s)", tr.hops.len()), p.accent)
                     } else {
-                        ("✗ Destination unreachable".to_string(), p.danger)
+                        ("FAILED · Destination unreachable".to_string(), p.danger)
                     };
                     badge(ui, &lbl, col, p.tint(col, 28));
                     ui.add_space(6.0);
@@ -2025,7 +2047,7 @@ impl LabingApp {
                         for (i, hop) in tr.hops.iter().enumerate() {
                             ui.label(RichText::new(format!("{}", i + 1)).monospace());
                             ui.label(RichText::new(&hop.node_name).strong());
-                            ui.label(RichText::new(&hop.ip).monospace().color(p.primary));
+                            ui.label(RichText::new(&hop.ip).monospace().color(p.readable_accent(p.primary)));
                             ui.label(RichText::new(format!("{:.1} ms", hop.rtt_ms)).monospace());
                             ui.end_row();
                         }
@@ -2045,9 +2067,10 @@ impl LabingApp {
             if let Some(lab) = self.active_lab() {
                 let summary = compute_routing_summary(lab);
                 if let Some(node) = lab.node(nid).cloned() {
-                    egui::Window::new(format!("Inspect — {} ({})", node.name, node.kind.label()))
+                    egui::Window::new(format!("Routes & Addresses — {} ({})", node.name, node.kind.label()))
                         .id(egui::Id::new(("inspect_node", nid)))
                         .open(&mut open)
+                        .collapsible(false)
                         .default_size([490.0, 340.0])
                         .show(ctx, |ui| {
                             ui.horizontal(|ui| {
@@ -2057,10 +2080,14 @@ impl LabingApp {
                             ui.add_space(8.0);
                             ui.label(RichText::new("INTERFACES").size(11.0).strong().color(p.fg_dim));
                             ui.separator();
-                            egui::Grid::new("insp_ifs").striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
+                            egui::Grid::new("insp_ifs").striped(true).spacing([14.0, 5.0]).show(ui, |ui| {
                                 for iface in &node.interfaces {
                                     ui.label(RichText::new(&iface.name).monospace().strong());
-                                    ui.label(RichText::new(iface.ip_cidr.as_deref().unwrap_or("—")).monospace().color(p.primary));
+                                    ui.label(
+                                        RichText::new(iface.ip_cidr.as_deref().unwrap_or("—"))
+                                            .monospace()
+                                            .color(p.readable_accent(p.primary)),
+                                    );
                                     ui.label(RichText::new(&iface.mac).monospace().size(11.0).color(p.fg_dim));
                                     ui.end_row();
                                 }
@@ -2069,9 +2096,9 @@ impl LabingApp {
                             ui.label(RichText::new("ROUTING TABLE").size(11.0).strong().color(p.fg_dim));
                             ui.separator();
                             if let Some(routes) = summary.routes_by_node.get(&nid) {
-                                egui::Grid::new("insp_rt").striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
+                                egui::Grid::new("insp_rt").striped(true).spacing([14.0, 5.0]).show(ui, |ui| {
                                     for r in routes {
-                                        ui.label(RichText::new(r.protocol).strong().color(p.violet));
+                                        ui.label(RichText::new(r.protocol).strong().color(p.readable_accent(p.violet)));
                                         ui.label(RichText::new(&r.dst_cidr).monospace());
                                         ui.label(RichText::new(&r.gateway).monospace());
                                         ui.label(RichText::new(&r.interface).monospace().color(p.fg_dim));
@@ -2173,7 +2200,7 @@ impl LabingApp {
                         ui.separator();
                         egui::Grid::new("creds_grid").striped(true).spacing([14.0, 6.0]).show(ui, |ui| {
                             ui.label(RichText::new("Username").strong());
-                            ui.label(RichText::new(&creds.username).monospace().strong().color(p.primary));
+                            ui.label(RichText::new(&creds.username).monospace().strong().color(p.readable_accent(p.primary)));
                             if !creds.username.starts_with('(') && ui.small_button("Copy").clicked() {
                                 ctx.copy_text(creds.username.clone());
                                 copied_msg = Some("Copied username".to_string());
@@ -2181,7 +2208,7 @@ impl LabingApp {
                             ui.end_row();
 
                             ui.label(RichText::new("Password").strong());
-                            ui.label(RichText::new(&creds.password).monospace().strong().color(p.accent));
+                            ui.label(RichText::new(&creds.password).monospace().strong().color(p.readable_accent(p.accent)));
                             if !creds.password.starts_with('(') && ui.small_button("Copy").clicked() {
                                 ctx.copy_text(creds.password.clone());
                                 copied_msg = Some("Copied password".to_string());
@@ -2190,7 +2217,7 @@ impl LabingApp {
 
                             if let Some(en) = &creds.enable_or_sudo {
                                 ui.label(RichText::new("Admin / Root").strong());
-                                ui.label(RichText::new(en).monospace().color(p.warn));
+                                ui.label(RichText::new(en).monospace().color(p.readable_accent(p.warn)));
                                 ui.label("");
                                 ui.end_row();
                             }
@@ -2215,7 +2242,7 @@ impl LabingApp {
                                     let ssh_user = creds.username.split_whitespace().next().unwrap_or("ubuntu");
                                     let ssh_cmd = format!("ssh -p {} {}@127.0.0.1", op.ssh, ssh_user);
                                     ui.label(RichText::new("SSH").strong());
-                                    ui.label(RichText::new(&ssh_cmd).monospace().color(p.primary));
+                                    ui.label(RichText::new(&ssh_cmd).monospace().color(p.readable_accent(p.primary)));
                                     if ui.small_button("Copy").clicked() {
                                         ctx.copy_text(ssh_cmd);
                                         copied_msg = Some("Copied SSH command".to_string());
@@ -2226,7 +2253,7 @@ impl LabingApp {
                                         NodeKind::Printer => {
                                             let cups_url = format!("http://127.0.0.1:{}", op.web);
                                             ui.label(RichText::new("CUPS / IPP").strong());
-                                            ui.label(RichText::new(&cups_url).monospace().color(p.primary));
+                                            ui.label(RichText::new(&cups_url).monospace().color(p.readable_accent(p.primary)));
                                             if ui.small_button("Copy").clicked() {
                                                 ctx.copy_text(cups_url);
                                                 copied_msg = Some("Copied CUPS Web URL".to_string());
@@ -2235,7 +2262,7 @@ impl LabingApp {
 
                                             let raw_cmd = format!("echo 'Lab-ing Test Print' | nc 127.0.0.1 {}", op.service_primary);
                                             ui.label(RichText::new("JetDirect 9100").strong());
-                                            ui.label(RichText::new(&raw_cmd).monospace().color(p.accent));
+                                            ui.label(RichText::new(&raw_cmd).monospace().color(p.readable_accent(p.accent)));
                                             if ui.small_button("Copy").clicked() {
                                                 ctx.copy_text(raw_cmd);
                                                 copied_msg = Some("Copied JetDirect print command".to_string());
@@ -2244,7 +2271,7 @@ impl LabingApp {
 
                                             let http_url = format!("http://127.0.0.1:{}", op.service_secondary);
                                             ui.label(RichText::new("Spool HTTP").strong());
-                                            ui.label(RichText::new(&http_url).monospace().color(p.info));
+                                            ui.label(RichText::new(&http_url).monospace().color(p.readable_accent(p.info)));
                                             if ui.small_button("Copy").clicked() {
                                                 ctx.copy_text(http_url);
                                                 copied_msg = Some("Copied HTTP Spool URL".to_string());
@@ -2254,7 +2281,7 @@ impl LabingApp {
                                         NodeKind::Nas => {
                                             let web_url = format!("http://127.0.0.1:{}", op.web);
                                             ui.label(RichText::new("NAS Web / HTTP").strong());
-                                            ui.label(RichText::new(&web_url).monospace().color(p.primary));
+                                            ui.label(RichText::new(&web_url).monospace().color(p.readable_accent(p.primary)));
                                             if ui.small_button("Copy").clicked() {
                                                 ctx.copy_text(web_url);
                                                 copied_msg = Some("Copied NAS Web URL".to_string());
@@ -2263,7 +2290,7 @@ impl LabingApp {
 
                                             let smb_url = format!("smb://127.0.0.1:{}/public", op.service_primary);
                                             ui.label(RichText::new("Samba SMB").strong());
-                                            ui.label(RichText::new(&smb_url).monospace().color(p.accent));
+                                            ui.label(RichText::new(&smb_url).monospace().color(p.readable_accent(p.accent)));
                                             if ui.small_button("Copy").clicked() {
                                                 ctx.copy_text(smb_url);
                                                 copied_msg = Some("Copied SMB share URI".to_string());
@@ -2272,7 +2299,7 @@ impl LabingApp {
 
                                             let nfs_addr = format!("127.0.0.1:{}", op.service_secondary);
                                             ui.label(RichText::new("NFS").strong());
-                                            ui.label(RichText::new(&nfs_addr).monospace().color(p.info));
+                                            ui.label(RichText::new(&nfs_addr).monospace().color(p.readable_accent(p.info)));
                                             if ui.small_button("Copy").clicked() {
                                                 ctx.copy_text(nfs_addr);
                                                 copied_msg = Some("Copied NFS address".to_string());
@@ -2282,7 +2309,7 @@ impl LabingApp {
                                         NodeKind::IpCamera => {
                                             let web_url = format!("http://127.0.0.1:{}", op.web);
                                             ui.label(RichText::new("Camera Web UI").strong());
-                                            ui.label(RichText::new(&web_url).monospace().color(p.primary));
+                                            ui.label(RichText::new(&web_url).monospace().color(p.readable_accent(p.primary)));
                                             if ui.small_button("Copy").clicked() {
                                                 ctx.copy_text(web_url);
                                                 copied_msg = Some("Copied Camera Web URL".to_string());
@@ -2291,7 +2318,7 @@ impl LabingApp {
 
                                             let rtsp_url = format!("rtsp://127.0.0.1:{}/live", op.service_primary);
                                             ui.label(RichText::new("RTSP Stream").strong());
-                                            ui.label(RichText::new(&rtsp_url).monospace().color(p.accent));
+                                            ui.label(RichText::new(&rtsp_url).monospace().color(p.readable_accent(p.accent)));
                                             if ui.small_button("Copy").clicked() {
                                                 ctx.copy_text(rtsp_url);
                                                 copied_msg = Some("Copied RTSP stream URL".to_string());
@@ -2300,7 +2327,7 @@ impl LabingApp {
 
                                             let onvif_url = format!("http://127.0.0.1:{}/status.json", op.service_secondary);
                                             ui.label(RichText::new("ONVIF / Status").strong());
-                                            ui.label(RichText::new(&onvif_url).monospace().color(p.info));
+                                            ui.label(RichText::new(&onvif_url).monospace().color(p.readable_accent(p.info)));
                                             if ui.small_button("Copy").clicked() {
                                                 ctx.copy_text(onvif_url);
                                                 copied_msg = Some("Copied ONVIF status URL".to_string());
@@ -2310,7 +2337,7 @@ impl LabingApp {
                                         NodeKind::IpPhone => {
                                             let web_url = format!("http://127.0.0.1:{}", op.web);
                                             ui.label(RichText::new("VoIP Web UI").strong());
-                                            ui.label(RichText::new(&web_url).monospace().color(p.primary));
+                                            ui.label(RichText::new(&web_url).monospace().color(p.readable_accent(p.primary)));
                                             if ui.small_button("Copy").clicked() {
                                                 ctx.copy_text(web_url);
                                                 copied_msg = Some("Copied VoIP Web URL".to_string());
@@ -2319,7 +2346,7 @@ impl LabingApp {
 
                                             let sip_addr = format!("127.0.0.1:{} (TCP/UDP)", op.service_primary);
                                             ui.label(RichText::new("SIP Signaling").strong());
-                                            ui.label(RichText::new(&sip_addr).monospace().color(p.accent));
+                                            ui.label(RichText::new(&sip_addr).monospace().color(p.readable_accent(p.accent)));
                                             if ui.small_button("Copy").clicked() {
                                                 ctx.copy_text(format!("127.0.0.1:{}", op.service_primary));
                                                 copied_msg = Some("Copied SIP endpoint".to_string());
@@ -2328,7 +2355,7 @@ impl LabingApp {
 
                                             let tls_addr = format!("127.0.0.1:{}", op.service_secondary);
                                             ui.label(RichText::new("SIP TLS").strong());
-                                            ui.label(RichText::new(&tls_addr).monospace().color(p.info));
+                                            ui.label(RichText::new(&tls_addr).monospace().color(p.readable_accent(p.info)));
                                             if ui.small_button("Copy").clicked() {
                                                 ctx.copy_text(tls_addr);
                                                 copied_msg = Some("Copied SIP TLS address".to_string());
@@ -2338,7 +2365,7 @@ impl LabingApp {
                                         NodeKind::Fingerprint => {
                                             let web_url = format!("http://127.0.0.1:{}", op.web);
                                             ui.label(RichText::new("Terminal Web").strong());
-                                            ui.label(RichText::new(&web_url).monospace().color(p.primary));
+                                            ui.label(RichText::new(&web_url).monospace().color(p.readable_accent(p.primary)));
                                             if ui.small_button("Copy").clicked() {
                                                 ctx.copy_text(web_url);
                                                 copied_msg = Some("Copied terminal Web URL".to_string());
@@ -2347,7 +2374,7 @@ impl LabingApp {
 
                                             let bio_addr = format!("127.0.0.1:{}", op.service_primary);
                                             ui.label(RichText::new("Biometric 4370").strong());
-                                            ui.label(RichText::new(&bio_addr).monospace().color(p.accent));
+                                            ui.label(RichText::new(&bio_addr).monospace().color(p.readable_accent(p.accent)));
                                             if ui.small_button("Copy").clicked() {
                                                 ctx.copy_text(bio_addr);
                                                 copied_msg = Some("Copied biometric port address".to_string());
@@ -2356,7 +2383,7 @@ impl LabingApp {
 
                                             let unlock_cmd = format!("curl -X POST http://127.0.0.1:{}/unlock", op.service_secondary);
                                             ui.label(RichText::new("Door Relay API").strong());
-                                            ui.label(RichText::new(&unlock_cmd).monospace().color(p.info));
+                                            ui.label(RichText::new(&unlock_cmd).monospace().color(p.readable_accent(p.info)));
                                             if ui.small_button("Copy").clicked() {
                                                 ctx.copy_text(unlock_cmd);
                                                 copied_msg = Some("Copied door relay curl command".to_string());
@@ -2369,7 +2396,7 @@ impl LabingApp {
                                     if show_winbox {
                                         let wb_addr = format!("127.0.0.1:{wb}");
                                         ui.label(RichText::new("WinBox").strong());
-                                        ui.label(RichText::new(&wb_addr).monospace().color(p.primary));
+                                        ui.label(RichText::new(&wb_addr).monospace().color(p.readable_accent(p.primary)));
                                         if ui.small_button("Copy").clicked() {
                                             ctx.copy_text(wb_addr);
                                             copied_msg = Some("Copied WinBox address".to_string());
@@ -2380,7 +2407,7 @@ impl LabingApp {
                                     let ssh_user = creds.username.split_whitespace().next().unwrap_or("admin");
                                     let ssh_cmd = format!("ssh -p {ssh} {ssh_user}@127.0.0.1");
                                     ui.label(RichText::new("SSH").strong());
-                                    ui.label(RichText::new(&ssh_cmd).monospace().color(p.primary));
+                                    ui.label(RichText::new(&ssh_cmd).monospace().color(p.readable_accent(p.primary)));
                                     if ui.small_button("Copy").clicked() {
                                         ctx.copy_text(ssh_cmd);
                                         copied_msg = Some("Copied SSH command".to_string());
@@ -2390,7 +2417,7 @@ impl LabingApp {
                                     if show_web {
                                         let web_url = format!("http://127.0.0.1:{web}");
                                         ui.label(RichText::new("Web UI").strong());
-                                        ui.label(RichText::new(&web_url).monospace().color(p.primary));
+                                        ui.label(RichText::new(&web_url).monospace().color(p.readable_accent(p.primary)));
                                         if ui.small_button("Copy").clicked() {
                                             ctx.copy_text(web_url);
                                             copied_msg = Some("Copied Web URL".to_string());
@@ -2402,7 +2429,7 @@ impl LabingApp {
                                 if let Some(vp) = vm_info.as_ref().and_then(|i| i.vnc_port) {
                                     let vnc_addr = format!("127.0.0.1:{vp}");
                                     ui.label(RichText::new("Desktop (VNC)").strong());
-                                    ui.label(RichText::new(&vnc_addr).monospace().color(p.violet));
+                                    ui.label(RichText::new(&vnc_addr).monospace().color(p.readable_accent(p.violet)));
                                     if ui.small_button("Copy").clicked() {
                                         ctx.copy_text(vnc_addr);
                                         copied_msg = Some("Copied VNC address".to_string());
@@ -2670,25 +2697,31 @@ impl LabingApp {
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.set_min_width(360.0);
-                    ui.label("Canvas Engine Mode:");
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(&mut self.new_lab_modal.mode, LabMode::Simulation, "Simulation Canvas");
-                        ui.selectable_value(&mut self.new_lab_modal.mode, LabMode::RealQemu, "Real VM Canvas (QEMU)");
-                    });
-                    ui.add_space(6.0);
-                    ui.label("Lab Name:");
+                    ui.set_min_width(380.0);
+                    ui.label(RichText::new("Canvas Engine Mode").size(12.0).color(p.fg_muted));
+                    ui.add_space(4.0);
+                    segmented_tabs(
+                        ui,
+                        p,
+                        &mut self.new_lab_modal.mode,
+                        &[
+                            (LabMode::Simulation, "Simulation Canvas"),
+                            (LabMode::RealQemu, "Real VM Canvas (QEMU)"),
+                        ],
+                    );
+                    ui.add_space(10.0);
+                    ui.label(RichText::new("Lab Name").size(12.0).color(p.fg_muted));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.new_lab_modal.name)
                             .hint_text("e.g. My RouterOS OSPF Lab")
-                            .desired_width(340.0),
+                            .desired_width(360.0),
                     );
-                    ui.add_space(6.0);
-                    ui.label("Description (optional):");
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Description (optional)").size(12.0).color(p.fg_muted));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.new_lab_modal.description)
                             .hint_text("What this topology practices")
-                            .desired_width(340.0),
+                            .desired_width(360.0),
                     );
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
@@ -2730,7 +2763,8 @@ impl LabingApp {
             egui::Window::new(&self.yaml_modal.title)
                 .id(egui::Id::new("yaml_modal"))
                 .open(&mut open)
-                .default_size([520.0, 380.0])
+                .collapsible(false)
+                .default_size([540.0, 390.0])
                 .resizable(true)
                 .show(ctx, |ui| {
                     egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
@@ -2742,7 +2776,8 @@ impl LabingApp {
                         );
                     });
                     if let Some(err) = &self.yaml_modal.error {
-                        ui.label(RichText::new(err).color(p.danger).size(12.0));
+                        ui.add_space(6.0);
+                        notice_banner(ui, p, err, p.danger);
                     }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
@@ -3127,6 +3162,28 @@ impl eframe::App for LabingApp {
         let mut open_labs_page = false;
         let mut sign_out_req = false;
 
+        // Docked right-hand Inspector on the Topology workspace (rendered before CentralPanel)
+        if self.page == Page::Topology {
+            if let Some(idx) = self.active_lab_idx {
+                let insp_ctx = InspectorCtx {
+                    lab: &self.saved_labs[idx],
+                    qemu: &self.qemu,
+                    docker: &self.docker,
+                    active_captures: &active_captures,
+                    chaos_badges: &chaos_badges,
+                    selected_node: self.canvas_view.selected_node,
+                    selected_link: self.canvas_view.selected_link,
+                };
+                render_inspector_panel(
+                    ctx,
+                    &p,
+                    &insp_ctx,
+                    &mut self.inspector_open,
+                    &mut canvas_actions,
+                );
+            }
+        }
+
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(p.bg).inner_margin(
                 if self.page == Page::Topology && self.active_lab_idx.is_some() {
@@ -3145,6 +3202,7 @@ impl eframe::App for LabingApp {
                             &mut self.canvas_view,
                             &active_captures,
                             wireshark_available,
+                            &mut self.inspector_open,
                             &mut canvas_actions,
                         );
                         render_topology_canvas(
@@ -3211,6 +3269,7 @@ impl eframe::App for LabingApp {
                         &p,
                         &mut self.saved_labs,
                         &mut self.active_lab_idx,
+                        &mut self.labs_state,
                         &mut self.new_lab_modal,
                         &mut self.yaml_modal,
                         &mut go_topology,
@@ -3285,6 +3344,8 @@ impl eframe::App for LabingApp {
                         &mut self.canvas_view.grid_snap,
                         &mut self.canvas_view.show,
                         &self.qemu,
+                        &self.docker,
+                        &mut page_toast,
                     );
                     if self.theme != prev_theme {
                         apply_theme(ctx, self.theme);

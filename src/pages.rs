@@ -24,6 +24,11 @@ pub fn unique_lab_id(existing: &[Lab], base: &str) -> String {
     format!("{prefix}-{}", existing.len() + 1)
 }
 use crate::theme::{badge, card_frame, danger_button, primary_button, soft_badge, subtle_button, ThemeMode, ThemePalette};
+use crate::ui_kit::{
+    action_button, copy_chip, empty_hint, kv_grid, kv_row, notice_banner, page_header,
+    page_scroll_container, page_section_card, segmented_tabs, stat_tile, status_dot_pill,
+    table_header_row, BtnKind, SP_L, SP_M, SP_S, SP_XS,
+};
 use egui::{Align2, Color32, CornerRadius, Margin, RichText, Stroke};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -234,10 +239,39 @@ impl Default for NewLabModalState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LabsFilter {
+    All,
+    Simulation,
+    RealQemu,
+}
+
+pub struct LabsPageState {
+    pub search: String,
+    pub filter: LabsFilter,
+}
+
+impl Default for LabsPageState {
+    fn default() -> Self {
+        Self {
+            search: String::new(),
+            filter: LabsFilter::All,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImagesTab {
+    VmDisks,
+    Docker,
+    HostRuntime,
+}
+
 pub struct CustomImageInputState {
     pub path: String,
     pub kind: NodeKind,
     pub docker_pull_ref: String,
+    pub tab: ImagesTab,
 }
 
 impl Default for CustomImageInputState {
@@ -246,6 +280,7 @@ impl Default for CustomImageInputState {
             path: String::new(),
             kind: NodeKind::Router,
             docker_pull_ref: String::new(),
+            tab: ImagesTab::VmDisks,
         }
     }
 }
@@ -374,210 +409,250 @@ pub fn render_bulk_page(
         return;
     }
 
-    ui.horizontal(|ui| {
-        if subtle_button(ui, p, "← Back to Topology", false).clicked() {
-            *go_topology = true;
-        }
-        ui.separator();
-        for (tab, label) in [
-            (BulkTab::AutoAddress, "Auto Addressing"),
-            (BulkTab::Routing, "Routing & Services"),
-            (BulkTab::CliBatch, "Batch CLI"),
-            (BulkTab::Tables, "Whole-Lab Tables"),
-        ] {
-            if subtle_button(ui, p, label, state.tab == tab).clicked() {
-                state.tab = tab;
-            }
-        }
-    });
-    ui.add_space(10.0);
+    let summary = compute_routing_summary(lab);
+    let devices_str = lab.nodes.len().to_string();
+    let links_str = lab.links.len().to_string();
+    let ospf_str = summary.ospf_adjacencies.len().to_string();
+    let issue_cnt = summary.address_issues.len();
+    let issue_str = issue_cnt.to_string();
 
-    egui::ScrollArea::vertical().show(ui, |ui| {
+    page_scroll_container(ui, "bulk_sim_page_scroll", |ui| {
+        page_header(
+            ui,
+            p,
+            "Bulk Actions",
+            &format!("Batch addressing, routing automation, and lab-wide tables for '{}'.", lab.name),
+            |ui| {
+                if action_button(ui, p, "< Back to Topology", BtnKind::Neutral, false).clicked() {
+                    *go_topology = true;
+                }
+                soft_badge(ui, p, "Simulation", p.info);
+            },
+        );
+
+        ui.columns(4, |cols| {
+            stat_tile(&mut cols[0], p, "DEVICES", &devices_str, Some("Nodes in topology"), p.primary);
+            stat_tile(&mut cols[1], p, "CABLES", &links_str, Some("Connected links"), p.info);
+            stat_tile(&mut cols[2], p, "OSPF NEIGHBORS", &ospf_str, Some("Active adjacencies"), p.violet);
+            stat_tile(
+                &mut cols[3],
+                p,
+                "IP ISSUES",
+                &issue_str,
+                Some(if issue_cnt == 0 { "All subnets clean" } else { "Check Cabling & IP tab" }),
+                if issue_cnt == 0 { p.accent } else { p.warn },
+            );
+        });
+        ui.add_space(SP_M);
+
+        segmented_tabs(
+            ui,
+            p,
+            &mut state.tab,
+            &[
+                (BulkTab::AutoAddress, "Auto Addressing"),
+                (BulkTab::Routing, "Routing & Services"),
+                (BulkTab::CliBatch, "Batch CLI"),
+                (BulkTab::Tables, "Whole-Lab Tables"),
+            ],
+        );
+        ui.add_space(SP_M);
+
         match state.tab {
             BulkTab::AutoAddress => {
-                card_frame(p).show(ui, |ui| {
-                    ui.label(RichText::new("Auto Addressing Planner").size(15.0).strong().color(p.fg));
-                    ui.label(
-                        RichText::new("Automatically assigns point-to-point subnets to router links and LAN subnets + gateways to connected PCs.")
-                            .size(12.0)
-                            .color(p.fg_dim),
-                    );
-                    ui.add_space(10.0);
+                page_section_card(
+                    ui,
+                    p,
+                    "Auto Addressing Planner",
+                    Some("Assign point-to-point subnets to router links and LAN subnets + gateways to connected PCs."),
+                    |_| {},
+                    |ui| {
+                        egui::Grid::new("auto_addr_grid")
+                            .num_columns(2)
+                            .spacing([20.0, 10.0])
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("Private address range").color(p.fg_muted));
+                                egui::ComboBox::from_id_salt("bulk_base_range")
+                                    .selected_text(&state.base_range)
+                                    .width(190.0)
+                                    .show_ui(ui, |ui| {
+                                        for r in ["10.10.0.0/16", "172.16.0.0/16", "192.168.0.0/16"] {
+                                            ui.selectable_value(&mut state.base_range, r.to_string(), r);
+                                        }
+                                    });
+                                ui.end_row();
 
-                    egui::Grid::new("auto_addr_grid")
-                        .num_columns(2)
-                        .spacing([16.0, 8.0])
-                        .show(ui, |ui| {
-                            ui.label("Private address range:");
-                            egui::ComboBox::from_id_salt("bulk_base_range")
-                                .selected_text(&state.base_range)
-                                .show_ui(ui, |ui| {
-                                    for r in ["10.10.0.0/16", "172.16.0.0/16", "192.168.0.0/16"] {
-                                        ui.selectable_value(&mut state.base_range, r.to_string(), r);
-                                    }
-                                });
-                            ui.end_row();
+                                ui.label(RichText::new("Router-to-router link prefix").color(p.fg_muted));
+                                segmented_tabs(
+                                    ui,
+                                    p,
+                                    &mut state.link_mask,
+                                    &[(30u8, "/30"), (29, "/29"), (28, "/28")],
+                                );
+                                ui.end_row();
 
-                            ui.label("Router-to-router link prefix:");
-                            ui.horizontal(|ui| {
-                                for m in [30u8, 29, 28] {
-                                    ui.selectable_value(&mut state.link_mask, m, format!("/{m}"));
-                                }
+                                ui.label(RichText::new("LAN / PC segment prefix").color(p.fg_muted));
+                                segmented_tabs(
+                                    ui,
+                                    p,
+                                    &mut state.lan_mask,
+                                    &[(24u8, "/24"), (25, "/25"), (26, "/26")],
+                                );
+                                ui.end_row();
+
+                                ui.label(RichText::new("Existing addresses").color(p.fg_muted));
+                                ui.checkbox(&mut state.overwrite_ips, "Overwrite existing port IP addresses");
+                                ui.end_row();
                             });
-                            ui.end_row();
 
-                            ui.label("LAN / PC segment prefix:");
-                            ui.horizontal(|ui| {
-                                for m in [24u8, 25, 26] {
-                                    ui.selectable_value(&mut state.lan_mask, m, format!("/{m}"));
-                                }
-                            });
-                            ui.end_row();
-
-                            ui.label("Existing addresses:");
-                            ui.checkbox(&mut state.overwrite_ips, "Overwrite existing port IP addresses");
-                            ui.end_row();
-                        });
-
-                    ui.add_space(10.0);
-                    if primary_button(ui, p, "Apply Auto Addressing").clicked() {
-                        state.output_log = bulk_auto_address(
-                            lab,
-                            &state.base_range,
-                            state.link_mask,
-                            state.lan_mask,
-                            state.overwrite_ips,
-                        );
-                        *workspace_dirty = true;
-                        *toast = Some("Auto addressing applied to lab".to_string());
-                    }
-                });
+                        ui.add_space(SP_M);
+                        if primary_button(ui, p, "Apply Auto Addressing").clicked() {
+                            state.output_log = bulk_auto_address(
+                                lab,
+                                &state.base_range,
+                                state.link_mask,
+                                state.lan_mask,
+                                state.overwrite_ips,
+                            );
+                            *workspace_dirty = true;
+                            *toast = Some("Auto addressing applied to lab".to_string());
+                        }
+                    },
+                );
             }
             BulkTab::Routing => {
                 ui.columns(2, |cols| {
-                    card_frame(p).show(&mut cols[0], |ui| {
-                        ui.label(RichText::new("OSPF Dynamic Routing").size(14.5).strong().color(p.fg));
-                        ui.label(
-                            RichText::new("Enable or remove OSPF across every router in the open lab.")
-                                .size(12.0)
-                                .color(p.fg_dim),
-                        );
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            ui.label("Area ID:");
-                            ui.add(egui::TextEdit::singleline(&mut state.ospf_area).desired_width(110.0));
-                        });
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            if primary_button(ui, p, "Deploy OSPF").clicked() {
-                                state.output_log = bulk_deploy_ospf(lab, &state.ospf_area, true);
-                                *workspace_dirty = true;
-                                *toast = Some("OSPF deployed across routers".to_string());
-                            }
-                            if danger_button(ui, p, "Remove OSPF").clicked() {
-                                state.output_log = bulk_deploy_ospf(lab, &state.ospf_area, false);
-                                *workspace_dirty = true;
-                                *toast = Some("OSPF removed from routers".to_string());
-                            }
-                        });
-                    });
-
-                    card_frame(p).show(&mut cols[1], |ui| {
-                        ui.label(RichText::new("Loopback Addresses (lo0)").size(14.5).strong().color(p.fg));
-                        ui.label(
-                            RichText::new("Assign /32 router-ID loopbacks sequentially from a /24 pool.")
-                                .size(12.0)
-                                .color(p.fg_dim),
-                        );
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            ui.label("Pool:");
-                            ui.add(egui::TextEdit::singleline(&mut state.loopback_pool).desired_width(140.0));
-                        });
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            if primary_button(ui, p, "Deploy Loopbacks").clicked() {
-                                state.output_log = bulk_deploy_loopbacks(lab, &state.loopback_pool, true);
-                                *workspace_dirty = true;
-                                *toast = Some("Loopback addresses assigned".to_string());
-                            }
-                            if danger_button(ui, p, "Remove").clicked() {
-                                state.output_log = bulk_deploy_loopbacks(lab, &state.loopback_pool, false);
-                                *workspace_dirty = true;
-                                *toast = Some("Loopbacks cleared".to_string());
-                            }
-                        });
-                    });
-                });
-
-                ui.add_space(10.0);
-                card_frame(p).show(ui, |ui| {
-                    ui.label(RichText::new("Internet Gateway & Default Route").size(14.5).strong().color(p.fg));
-                    ui.label(
-                        RichText::new("Configures WAN IP, default route 0.0.0.0/0, and NAT masquerade on routers facing an Internet cloud.")
-                            .size(12.0)
-                            .color(p.fg_dim),
+                    page_section_card(
+                        &mut cols[0],
+                        p,
+                        "OSPF Dynamic Routing",
+                        Some("Enable or remove OSPF across every router in the open lab."),
+                        |_| {},
+                        |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Area ID").color(p.fg_muted));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut state.ospf_area)
+                                        .font(egui::TextStyle::Monospace)
+                                        .desired_width(130.0),
+                                );
+                            });
+                            ui.add_space(SP_M);
+                            ui.horizontal(|ui| {
+                                if primary_button(ui, p, "Deploy OSPF").clicked() {
+                                    state.output_log = bulk_deploy_ospf(lab, &state.ospf_area, true);
+                                    *workspace_dirty = true;
+                                    *toast = Some("OSPF deployed across routers".to_string());
+                                }
+                                if action_button(ui, p, "Remove OSPF", BtnKind::Danger, false).clicked() {
+                                    state.output_log = bulk_deploy_ospf(lab, &state.ospf_area, false);
+                                    *workspace_dirty = true;
+                                    *toast = Some("OSPF removed from routers".to_string());
+                                }
+                            });
+                        },
                     );
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if primary_button(ui, p, "Deploy Internet Access").clicked() {
-                            state.output_log = bulk_deploy_default_route(lab, true);
-                            *workspace_dirty = true;
-                            *toast = Some("Internet gateway configured".to_string());
-                        }
-                        if danger_button(ui, p, "Remove Default Route").clicked() {
-                            state.output_log = bulk_deploy_default_route(lab, false);
-                            *workspace_dirty = true;
-                            *toast = Some("Default route removed".to_string());
-                        }
-                    });
+
+                    page_section_card(
+                        &mut cols[1],
+                        p,
+                        "Loopback Addresses (lo0)",
+                        Some("Assign /32 router-ID loopbacks sequentially from a /24 pool."),
+                        |_| {},
+                        |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Pool").color(p.fg_muted));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut state.loopback_pool)
+                                        .font(egui::TextStyle::Monospace)
+                                        .desired_width(160.0),
+                                );
+                            });
+                            ui.add_space(SP_M);
+                            ui.horizontal(|ui| {
+                                if primary_button(ui, p, "Deploy Loopbacks").clicked() {
+                                    state.output_log = bulk_deploy_loopbacks(lab, &state.loopback_pool, true);
+                                    *workspace_dirty = true;
+                                    *toast = Some("Loopback addresses assigned".to_string());
+                                }
+                                if action_button(ui, p, "Clear Loopbacks", BtnKind::Danger, false).clicked() {
+                                    state.output_log = bulk_deploy_loopbacks(lab, &state.loopback_pool, false);
+                                    *workspace_dirty = true;
+                                    *toast = Some("Loopbacks cleared".to_string());
+                                }
+                            });
+                        },
+                    );
                 });
+
+                ui.add_space(SP_M);
+                page_section_card(
+                    ui,
+                    p,
+                    "Internet Gateway & Default Route",
+                    Some("Configures WAN IP, default route 0.0.0.0/0, and NAT masquerade on routers facing an Internet cloud."),
+                    |_| {},
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            if primary_button(ui, p, "Deploy Internet Access").clicked() {
+                                state.output_log = bulk_deploy_default_route(lab, true);
+                                *workspace_dirty = true;
+                                *toast = Some("Internet gateway configured".to_string());
+                            }
+                            if action_button(ui, p, "Remove Default Route", BtnKind::Danger, false).clicked() {
+                                state.output_log = bulk_deploy_default_route(lab, false);
+                                *workspace_dirty = true;
+                                *toast = Some("Default route removed".to_string());
+                            }
+                        });
+                    },
+                );
             }
             BulkTab::CliBatch => {
-                card_frame(p).show(ui, |ui| {
-                    ui.label(RichText::new("Run CLI Command on Every Running Router").size(14.5).strong().color(p.fg));
-                    ui.label(
-                        RichText::new("Enter one or more RouterOS-style commands (one per line) to apply across all running L3 routers.")
-                            .size(12.0)
-                            .color(p.fg_dim),
-                    );
-                    ui.add_space(8.0);
-                    ui.add(
-                        egui::TextEdit::multiline(&mut state.batch_cli)
-                            .font(egui::TextStyle::Monospace)
-                            .desired_rows(4)
-                            .desired_width(f32::INFINITY),
-                    );
-                    ui.add_space(8.0);
-                    if primary_button(ui, p, "Run on All Routers").clicked() {
-                        let mut out = Vec::new();
-                        let router_ids: Vec<(u32, String)> = lab
-                            .nodes
-                            .iter()
-                            .filter(|n| n.kind.is_l3_router() && n.state == NodeState::Running)
-                            .map(|n| (n.id, n.name.clone()))
-                            .collect();
-                        let cmds: Vec<String> = state
-                            .batch_cli
-                            .lines()
-                            .map(|l| l.trim().to_string())
-                            .filter(|l| !l.is_empty())
-                            .collect();
-                        for (rid, rname) in router_ids {
-                            out.push(format!("=== {} ===", rname));
-                            for c in &cmds {
-                                out.extend(execute_console_command(lab, rid, c));
+                page_section_card(
+                    ui,
+                    p,
+                    "Batch Router CLI Execution",
+                    Some("Enter one or more RouterOS-style commands (one per line) to apply across all running L3 routers."),
+                    |_| {},
+                    |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut state.batch_cli)
+                                .font(egui::TextStyle::Monospace)
+                                .desired_rows(5)
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.add_space(SP_M);
+                        if primary_button(ui, p, "Run on All Routers").clicked() {
+                            let mut out = Vec::new();
+                            let router_ids: Vec<(u32, String)> = lab
+                                .nodes
+                                .iter()
+                                .filter(|n| n.kind.is_l3_router() && n.state == NodeState::Running)
+                                .map(|n| (n.id, n.name.clone()))
+                                .collect();
+                            let cmds: Vec<String> = state
+                                .batch_cli
+                                .lines()
+                                .map(|l| l.trim().to_string())
+                                .filter(|l| !l.is_empty())
+                                .collect();
+                            for (rid, rname) in router_ids {
+                                out.push(format!("=== {} ===", rname));
+                                for c in &cmds {
+                                    out.extend(execute_console_command(lab, rid, c));
+                                }
                             }
+                            if out.is_empty() {
+                                out.push("No running routers found. Start the lab first.".to_string());
+                            } else {
+                                *workspace_dirty = true;
+                            }
+                            state.output_log = out;
+                            *toast = Some("Batch CLI completed".to_string());
                         }
-                        if out.is_empty() {
-                            out.push("No running routers found. Start the lab first.".to_string());
-                        } else {
-                            *workspace_dirty = true;
-                        }
-                        state.output_log = out;
-                        *toast = Some("Batch CLI completed".to_string());
-                    }
-                });
+                    },
+                );
             }
             BulkTab::Tables => {
                 render_whole_lab_tables(ui, p, lab, state);
@@ -585,27 +660,35 @@ pub fn render_bulk_page(
         }
 
         if !state.output_log.is_empty() && state.tab != BulkTab::Tables {
-            ui.add_space(12.0);
-            card_frame(p).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Action Output").size(13.5).strong().color(p.fg));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Clear").clicked() {
-                            state.output_log.clear();
-                        }
-                    });
-                });
-                ui.separator();
-                egui::Frame::new()
-                    .fill(p.term_bg)
-                    .corner_radius(CornerRadius::same(7))
-                    .inner_margin(Margin::same(10))
-                    .show(ui, |ui| {
-                        for line in &state.output_log {
-                            ui.label(RichText::new(line).monospace().size(11.5).color(p.term_fg));
-                        }
-                    });
-            });
+            ui.add_space(SP_M);
+            let mut clear_log = false;
+            page_section_card(
+                ui,
+                p,
+                "Action Output",
+                Some("Most recent batch execution result."),
+                |ui| {
+                    if action_button(ui, p, "Clear", BtnKind::Ghost, false).clicked() {
+                        clear_log = true;
+                    }
+                },
+                |ui| {
+                    egui::Frame::new()
+                        .fill(p.term_bg)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            for line in &state.output_log {
+                                ui.label(RichText::new(line).monospace().size(11.5).color(p.term_fg));
+                            }
+                        });
+                },
+            );
+            if clear_log {
+                state.output_log.clear();
+            }
         }
     });
 }
@@ -623,395 +706,459 @@ fn render_qemu_bulk_page(
     workspace_dirty: &mut bool,
     toast: &mut Option<String>,
 ) {
-    ui.horizontal(|ui| {
-        if subtle_button(ui, p, "← Back to Real VM Canvas", false).clicked() {
-            *go_topology = true;
-        }
-        badge(
+    let accel_lbl = qemu.host.accel_label();
+    let vm_running = qemu.running_count().to_string();
+    let dk_running = docker.running_count().to_string();
+    let total_nodes = lab.nodes.len().to_string();
+
+    page_scroll_container(ui, "bulk_qemu_page_scroll", |ui| {
+        page_header(
             ui,
-            &format!(
-                "QEMU {} · {} VM(s) · {} Docker",
-                qemu.host.accel_label(),
-                qemu.running_count(),
-                docker.running_count()
-            ),
-            p.violet,
-            p.tint(p.violet, 28),
+            p,
+            "Bulk Operations (Real VM & Docker)",
+            &format!("Power control, serial broadcast, and live port inventory for '{}'.", lab.name),
+            |ui| {
+                if action_button(ui, p, "< Back to Topology", BtnKind::Neutral, false).clicked() {
+                    *go_topology = true;
+                }
+                soft_badge(ui, p, "Real VM", p.violet);
+            },
         );
-    });
-    ui.add_space(10.0);
 
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        card_frame(p).show(ui, |ui| {
-            ui.label(RichText::new("Real QEMU & Docker Power Operations").size(15.0).strong().color(p.fg));
-            ui.label(
-                RichText::new("Control every QEMU virtual machine and Docker container in the active lab at once.")
-                    .size(12.0)
-                    .color(p.fg_dim),
+        ui.columns(4, |cols| {
+            stat_tile(
+                &mut cols[0],
+                p,
+                "ACCELERATION",
+                accel_lbl,
+                Some(if qemu.host.kvm_available { "Hardware virtualized" } else { "Software emulation" }),
+                if qemu.host.kvm_available { p.accent } else { p.warn },
             );
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                if primary_button(ui, p, "▶ Boot All Nodes").clicked() {
-                    let snap = lab.clone();
-                    let mut ok_vm = 0;
-                    let mut ok_dk = 0;
-                    for n in &snap.nodes {
-                        if n.is_docker_node() {
-                            if docker
-                                .start_node(
-                                    &snap,
-                                    n,
-                                    std::sync::Arc::clone(&qemu.fabric),
-                                    qemu.fabric_started_at(),
-                                )
-                                .is_ok()
-                            {
-                                if let Some(nm) = lab.node_mut(n.id) {
+            stat_tile(&mut cols[1], p, "QEMU VMS", &vm_running, Some("Currently running"), p.violet);
+            stat_tile(&mut cols[2], p, "DOCKER CONTAINERS", &dk_running, Some("Currently running"), p.primary);
+            stat_tile(&mut cols[3], p, "LAB DEVICES", &total_nodes, Some(&format!("{} MB allocated", lab.total_ram_mb())), p.info);
+        });
+        ui.add_space(SP_M);
+
+        ui.columns(2, |cols| {
+            page_section_card(
+                &mut cols[0],
+                p,
+                "Power Operations",
+                Some("Start, reset, or stop all QEMU VMs and Docker containers together."),
+                |_| {},
+                |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if primary_button(ui, p, "Boot All Nodes").clicked() {
+                            let snap = lab.clone();
+                            let mut ok_vm = 0;
+                            let mut ok_dk = 0;
+                            for n in &snap.nodes {
+                                if n.is_docker_node() {
+                                    if docker
+                                        .start_node(
+                                            &snap,
+                                            n,
+                                            std::sync::Arc::clone(&qemu.fabric),
+                                            qemu.fabric_started_at(),
+                                        )
+                                        .is_ok()
+                                    {
+                                        if let Some(nm) = lab.node_mut(n.id) {
+                                            nm.state = NodeState::Running;
+                                        }
+                                        ok_dk += 1;
+                                    }
+                                } else if QemuRuntimeManager::is_vm_node(n) {
+                                    if qemu.start_node(&snap, n).is_ok() {
+                                        if let Some(nm) = lab.node_mut(n.id) {
+                                            nm.state = NodeState::Running;
+                                        }
+                                        ok_vm += 1;
+                                    }
+                                } else if let Some(nm) = lab.node_mut(n.id) {
                                     nm.state = NodeState::Running;
                                 }
-                                ok_dk += 1;
                             }
-                        } else if QemuRuntimeManager::is_vm_node(n) {
-                            if qemu.start_node(&snap, n).is_ok() {
-                                if let Some(nm) = lab.node_mut(n.id) {
-                                    nm.state = NodeState::Running;
+                            qemu.sync_fabric(lab);
+                            lab.running =
+                                ok_vm > 0 || ok_dk > 0 || lab.nodes.iter().any(|n| n.state == NodeState::Running);
+                            *workspace_dirty = true;
+                            *toast = Some(format!("Started {ok_vm} QEMU VM(s) & {ok_dk} Docker container(s)"));
+                        }
+                        if action_button(ui, p, "Hard Reset (QMP)", BtnKind::Neutral, false).clicked() {
+                            let mut cnt = 0;
+                            for n in &lab.nodes {
+                                if qemu.reset_node(n.id).is_ok() {
+                                    cnt += 1;
                                 }
-                                ok_vm += 1;
                             }
-                        } else if let Some(nm) = lab.node_mut(n.id) {
-                            nm.state = NodeState::Running;
+                            *toast = Some(format!("Sent QMP reset to {cnt} VM(s)"));
                         }
-                    }
-                    qemu.sync_fabric(lab);
-                    lab.running = ok_vm > 0 || ok_dk > 0 || lab.nodes.iter().any(|n| n.state == NodeState::Running);
-                    *workspace_dirty = true;
-                    *toast = Some(format!("Started {ok_vm} QEMU VM(s) & {ok_dk} Docker container(s)"));
-                }
-                if subtle_button(ui, p, "Hard Reset All (QMP)", false).clicked() {
-                    let mut cnt = 0;
-                    for n in &lab.nodes {
-                        if qemu.reset_node(n.id).is_ok() {
-                            cnt += 1;
+                        if action_button(ui, p, "Stop All", BtnKind::Danger, false).clicked() {
+                            qemu.stop_all();
+                            docker.stop_all();
+                            lab.stop_all();
+                            *workspace_dirty = true;
+                            *toast = Some("Stopped all QEMU VMs & Docker containers".to_string());
                         }
-                    }
-                    *toast = Some(format!("Sent QMP reset to {cnt} VM(s)"));
-                }
-                if danger_button(ui, p, "■ Stop All").clicked() {
-                    qemu.stop_all();
-                    docker.stop_all();
-                    lab.stop_all();
-                    *workspace_dirty = true;
-                    *toast = Some("Stopped all QEMU VMs & Docker containers".to_string());
-                }
-            });
-        });
-
-        ui.add_space(10.0);
-
-        card_frame(p).show(ui, |ui| {
-            ui.label(RichText::new("Broadcast Serial Command to Running QEMU VMs").size(14.5).strong().color(p.fg));
-            ui.label(
-                RichText::new("Sends a line directly to every running VM's serial console.")
-                    .size(12.0)
-                    .color(p.fg_dim),
+                    });
+                },
             );
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.batch_cli)
-                        .font(egui::TextStyle::Monospace)
-                        .hint_text("e.g. /system resource print  or  uname -a")
-                        .desired_width(380.0),
-                );
-                if primary_button(ui, p, "Send to All").clicked() {
-                    let mut sent = 0;
-                    for n in &lab.nodes {
-                        if qemu.send_serial_command(n.id, &state.batch_cli) {
-                            sent += 1;
+
+            page_section_card(
+                &mut cols[1],
+                p,
+                "Broadcast Serial Command",
+                Some("Sends a single command line directly to every running QEMU VM serial console."),
+                |_| {},
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.batch_cli)
+                                .font(egui::TextStyle::Monospace)
+                                .hint_text("e.g. /system resource print  or  uname -a")
+                                .desired_width((ui.available_width() - 105.0).max(160.0)),
+                        );
+                        if primary_button(ui, p, "Send to All").clicked() {
+                            let mut sent = 0;
+                            for n in &lab.nodes {
+                                if qemu.send_serial_command(n.id, &state.batch_cli) {
+                                    sent += 1;
+                                }
+                            }
+                            *toast = Some(format!("Sent command to {sent} running QEMU VM(s)"));
                         }
-                    }
-                    *toast = Some(format!("Sent command to {sent} running QEMU VM(s)"));
-                }
-            });
+                    });
+                },
+            );
         });
 
-        ui.add_space(10.0);
+        ui.add_space(SP_M);
 
-        card_frame(p).show(ui, |ui| {
-            ui.label(RichText::new("Live QEMU VM Inventory & Host Ports").size(14.5).strong().color(p.fg));
-            ui.separator();
-            egui::Grid::new("qemu_bulk_inv").striped(true).spacing([16.0, 6.0]).show(ui, |ui| {
-                for h in ["Device", "Disk Image", "Status", "PID / RSS", "WinBox", "SSH", "Terminal"] {
-                    ui.label(RichText::new(h).strong().size(12.0).color(p.fg_dim));
-                }
-                ui.end_row();
-                for n in &lab.nodes {
-                    ui.label(RichText::new(&n.name).strong());
-                    ui.label(
-                        RichText::new(
-                            n.vm_image_label
-                                .as_deref()
-                                .unwrap_or(if QemuRuntimeManager::is_vm_node(n) {
-                                    "Auto"
-                                } else if n.is_builtin_office() {
-                                    "Built-in Office"
-                                } else if n.kind.is_fiber_device() {
-                                    "Optical PON"
-                                } else {
-                                    "L2 Fabric"
-                                }),
-                        )
-                        .size(11.5),
+        page_section_card(
+            ui,
+            p,
+            "Live Runtime Inventory & Host Ports",
+            Some("Status, CPU/RAM metrics, and mapped localhost access ports for every device."),
+            |_| {},
+            |ui| {
+                if lab.nodes.is_empty() {
+                    empty_hint(
+                        ui,
+                        p,
+                        "No devices in this lab yet",
+                        "Return to the Topology canvas and click '+ Device' to place routers, servers, or containers.",
                     );
-                    if let Some(info) = qemu.vm_info(n.id) {
-                        badge(ui, &format!("Running ({})", info.accel), p.accent, p.tint(p.accent, 28));
-                        ui.label(RichText::new(format!("{} · {}M", info.pid, info.rss_mb)).monospace());
-                        ui.label(RichText::new(format!(":{}", info.winbox_port)).monospace().color(p.primary));
-                        ui.label(RichText::new(format!(":{}", info.ssh_port)).monospace().color(p.info));
-                        if subtle_button(ui, p, "Open Terminal", false).clicked() {
-                            match qemu.open_native_terminal(&n.name, n.id, false) {
-                                Ok(m) => *toast = Some(m),
-                                Err(e) => *toast = Some(e),
+                } else {
+                    egui::Grid::new("qemu_bulk_inv")
+                        .striped(true)
+                        .spacing([18.0, 8.0])
+                        .show(ui, |ui| {
+                            table_header_row(
+                                ui,
+                                p,
+                                &["Device", "Runtime / Image", "Status", "Metrics", "Web / WinBox", "SSH", "Console"],
+                            );
+                            for n in &lab.nodes {
+                                ui.label(RichText::new(&n.name).strong().color(p.fg));
+                                let img_lbl = n
+                                    .docker_image
+                                    .as_deref()
+                                    .or(n.vm_image_label.as_deref())
+                                    .unwrap_or(if QemuRuntimeManager::is_vm_node(n) {
+                                        "Auto VM"
+                                    } else if n.is_builtin_office() {
+                                        "Built-in Office"
+                                    } else if n.kind.is_fiber_device() {
+                                        "Optical PON"
+                                    } else {
+                                        "L2 Fabric"
+                                    });
+                                ui.label(RichText::new(img_lbl).monospace().size(11.5).color(p.fg_muted));
+                                if let Some(info) = qemu.vm_info(n.id) {
+                                    status_dot_pill(ui, p, &format!("VM ({})", info.accel), p.accent, true);
+                                    ui.label(RichText::new(format!("PID {} · {}M", info.pid, info.rss_mb)).monospace().size(11.5));
+                                    ui.label(
+                                        RichText::new(format!(":{}", info.winbox_port))
+                                            .monospace()
+                                            .color(p.readable_accent(p.primary)),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(":{}", info.ssh_port))
+                                            .monospace()
+                                            .color(p.readable_accent(p.info)),
+                                    );
+                                    if action_button(ui, p, "Terminal", BtnKind::Neutral, false).clicked() {
+                                        match qemu.open_native_terminal(&n.name, n.id, false) {
+                                            Ok(m) => *toast = Some(m),
+                                            Err(e) => *toast = Some(e),
+                                        }
+                                    }
+                                } else if let Some(dinfo) = docker.container_info(n.id) {
+                                    status_dot_pill(ui, p, "Docker Up", p.accent, true);
+                                    let metrics_txt = if dinfo.mem_used_mb > 0 {
+                                        format!("{:.1}% · {}M", dinfo.cpu_pct, dinfo.mem_used_mb)
+                                    } else {
+                                        "Collecting...".to_string()
+                                    };
+                                    let m_resp = ui.label(RichText::new(metrics_txt).monospace().size(11.5).color(p.fg_muted));
+                                    if !dinfo.mem_usage_label.is_empty() {
+                                        m_resp.on_hover_text(format!("Docker RAM: {}", dinfo.mem_usage_label));
+                                    }
+                                    ui.label(
+                                        RichText::new(format!(":{}", dinfo.web_port))
+                                            .monospace()
+                                            .color(p.readable_accent(p.primary)),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(":{}", dinfo.ssh_port))
+                                            .monospace()
+                                            .color(p.readable_accent(p.info)),
+                                    );
+                                    if action_button(ui, p, "Shell", BtnKind::Neutral, false).clicked() {
+                                        match docker.open_native_terminal(
+                                            &n.name,
+                                            n.id,
+                                            qemu.host.detected_terminal.as_deref(),
+                                            &qemu.host.detected_shell,
+                                        ) {
+                                            Ok(m) => *toast = Some(m),
+                                            Err(e) => *toast = Some(e),
+                                        }
+                                    }
+                                } else if n.is_docker_node() {
+                                    status_dot_pill(ui, p, "Stopped", p.fg_dim, false);
+                                    ui.label(RichText::new("—").color(p.fg_dim));
+                                    ui.label(RichText::new(format!(":{}", n.management_port() + 2)).monospace().color(p.fg_dim));
+                                    ui.label(RichText::new(format!(":{}", n.management_port() + 1)).monospace().color(p.fg_dim));
+                                    ui.label(RichText::new("Offline").size(11.5).color(p.fg_dim));
+                                } else if QemuRuntimeManager::is_vm_node(n) {
+                                    status_dot_pill(ui, p, "Stopped", p.fg_dim, false);
+                                    ui.label(RichText::new("—").color(p.fg_dim));
+                                    ui.label(RichText::new(format!(":{}", n.management_port())).monospace().color(p.fg_dim));
+                                    ui.label(RichText::new(format!(":{}", n.management_port() + 1)).monospace().color(p.fg_dim));
+                                    ui.label(RichText::new("Offline").size(11.5).color(p.fg_dim));
+                                } else {
+                                    let non_vm_lbl = if n.is_builtin_office() {
+                                        "Office Built-in"
+                                    } else if n.kind.is_fiber_device() {
+                                        "Optical PON"
+                                    } else {
+                                        "L2 Bridge"
+                                    };
+                                    soft_badge(ui, p, non_vm_lbl, p.info);
+                                    ui.label(RichText::new("—").color(p.fg_dim));
+                                    ui.label(RichText::new("—").color(p.fg_dim));
+                                    ui.label(RichText::new("—").color(p.fg_dim));
+                                    ui.label(RichText::new("—").color(p.fg_dim));
+                                }
+                                ui.end_row();
                             }
-                        }
-                    } else if let Some(dinfo) = docker.container_info(n.id) {
-                        soft_badge(ui, p, "Docker Running", p.accent);
-                        let metrics_txt = if dinfo.mem_used_mb > 0 {
-                            format!("{:.1}% · {}M", dinfo.cpu_pct, dinfo.mem_used_mb)
-                        } else {
-                            "Starting…".to_string()
-                        };
-                        let m_resp = ui.label(RichText::new(metrics_txt).monospace().color(p.fg_muted));
-                        if !dinfo.mem_usage_label.is_empty() {
-                            m_resp.on_hover_text(format!("Docker RAM: {}", dinfo.mem_usage_label));
-                        }
-                        ui.label(RichText::new(format!(":{}", dinfo.web_port)).monospace().color(p.primary));
-                        ui.label(RichText::new(format!(":{}", dinfo.ssh_port)).monospace().color(p.info));
-                        if subtle_button(ui, p, "Open Shell", false).clicked() {
-                            match docker.open_native_terminal(
-                                &n.name,
-                                n.id,
-                                qemu.host.detected_terminal.as_deref(),
-                                &qemu.host.detected_shell,
-                            ) {
-                                Ok(m) => *toast = Some(m),
-                                Err(e) => *toast = Some(e),
-                            }
-                        }
-                    } else if n.is_docker_node() {
-                        soft_badge(ui, p, "Docker Stopped", p.info);
-                        ui.label("—");
-                        ui.label(RichText::new(format!(":{}", n.management_port() + 2)).monospace().color(p.fg_dim));
-                        ui.label(RichText::new(format!(":{}", n.management_port() + 1)).monospace().color(p.fg_dim));
-                        ui.label(RichText::new("Offline").size(11.0).color(p.fg_dim));
-                    } else if QemuRuntimeManager::is_vm_node(n) {
-                        badge(ui, "Stopped", p.fg_dim, p.bg_elev_2);
-                        ui.label("—");
-                        ui.label(RichText::new(format!(":{}", n.management_port())).monospace().color(p.fg_dim));
-                        ui.label(RichText::new(format!(":{}", n.management_port() + 1)).monospace().color(p.fg_dim));
-                        ui.label(RichText::new("Offline").size(11.0).color(p.fg_dim));
-                    } else {
-                        let non_vm_lbl = if n.is_builtin_office() {
-                            "Office Live"
-                        } else if n.kind.is_fiber_device() {
-                            "Optical PON"
-                        } else {
-                            "L2 Bridge"
-                        };
-                        badge(ui, non_vm_lbl, p.info, p.tint(p.info, 24));
-                        ui.label("—");
-                        ui.label("—");
-                        ui.label("—");
-                        ui.label("—");
-                    }
-                    ui.end_row();
+                        });
                 }
-            });
-        });
+            },
+        );
     });
 }
 
 fn render_whole_lab_tables(ui: &mut egui::Ui, p: &ThemePalette, lab: &Lab, state: &mut BulkPageState) {
     let summary = compute_routing_summary(lab);
-    card_frame(p).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            for (kind, lbl) in [
-                (TableViewKind::Addresses, "IP Addresses"),
-                (TableViewKind::Routes, "Routing Tables"),
-                (TableViewKind::OspfNeighbors, "OSPF Neighbors"),
-                (TableViewKind::AddressCheck, "Cabling & IP Check"),
-                (TableViewKind::PingMatrix, "Ping-Sweep Matrix"),
-            ] {
-                if subtle_button(ui, p, lbl, state.table_kind == kind).clicked() {
-                    state.table_kind = kind;
-                }
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.table_filter)
-                        .hint_text("Filter rows…")
-                        .desired_width(170.0),
+    page_section_card(
+        ui,
+        p,
+        "Whole-Lab Inspection Tables",
+        Some("Filterable inventory of IP addresses, routing tables, OSPF neighbors, and reachability."),
+        |_| {},
+        |ui| {
+            ui.horizontal_wrapped(|ui| {
+                segmented_tabs(
+                    ui,
+                    p,
+                    &mut state.table_kind,
+                    &[
+                        (TableViewKind::Addresses, "IP Addresses"),
+                        (TableViewKind::Routes, "Routing Tables"),
+                        (TableViewKind::OspfNeighbors, "OSPF Neighbors"),
+                        (TableViewKind::AddressCheck, "Cabling & IP Check"),
+                        (TableViewKind::PingMatrix, "Ping-Sweep Matrix"),
+                    ],
                 );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.table_filter)
+                            .hint_text("Filter rows...")
+                            .desired_width(190.0),
+                    );
+                });
             });
-        });
-        ui.separator();
-        let q = state.table_filter.to_lowercase();
+            ui.add_space(SP_M);
+            let q = state.table_filter.to_lowercase();
 
-        match state.table_kind {
-            TableViewKind::Addresses => {
-                egui::Grid::new("tbl_addrs").striped(true).spacing([18.0, 6.0]).show(ui, |ui| {
-                    for h in ["Device", "Port", "IPv4 / CIDR", "Subnet", "Status"] {
-                        ui.label(RichText::new(h).strong().size(12.0).color(p.fg_dim));
-                    }
-                    ui.end_row();
-                    for n in &lab.nodes {
-                        if let Some(lo) = &n.loopback_ip {
-                            if q.is_empty() || n.name.to_lowercase().contains(&q) || lo.contains(&q) {
-                                ui.label(RichText::new(&n.name).strong());
-                                ui.label(RichText::new("lo0").monospace());
-                                ui.label(RichText::new(lo).monospace().color(p.primary));
-                                ui.label(RichText::new(lo).monospace());
-                                badge(ui, "Loopback", p.violet, p.tint(p.violet, 28));
-                                ui.end_row();
-                            }
-                        }
-                        for iface in &n.interfaces {
-                            if let Some(ip) = &iface.ip_cidr {
-                                if !q.is_empty()
-                                    && !n.name.to_lowercase().contains(&q)
-                                    && !ip.contains(&q)
-                                    && !iface.name.to_lowercase().contains(&q)
-                                {
-                                    continue;
+            match state.table_kind {
+                TableViewKind::Addresses => {
+                    let mut rows = 0usize;
+                    egui::Grid::new("tbl_addrs").striped(true).spacing([18.0, 7.0]).show(ui, |ui| {
+                        table_header_row(ui, p, &["Device", "Port", "IPv4 / CIDR", "Subnet", "Status"]);
+                        for n in &lab.nodes {
+                            if let Some(lo) = &n.loopback_ip {
+                                if q.is_empty() || n.name.to_lowercase().contains(&q) || lo.contains(&q) {
+                                    rows += 1;
+                                    ui.label(RichText::new(&n.name).strong());
+                                    ui.label(RichText::new("lo0").monospace());
+                                    ui.label(RichText::new(lo).monospace().color(p.readable_accent(p.primary)));
+                                    ui.label(RichText::new(lo).monospace().color(p.fg_muted));
+                                    soft_badge(ui, p, "Loopback", p.violet);
+                                    ui.end_row();
                                 }
-                                let sub = Ipv4Cidr::parse(ip).map(|c| c.network_string()).unwrap_or_default();
-                                ui.label(RichText::new(&n.name).strong());
-                                ui.label(RichText::new(&iface.name).monospace());
-                                ui.label(RichText::new(ip).monospace().color(p.primary));
-                                ui.label(RichText::new(sub).monospace());
-                                if iface.enabled {
-                                    badge(ui, "UP", p.accent, p.tint(p.accent, 28));
-                                } else {
-                                    badge(ui, "DISABLED", p.danger, p.tint(p.danger, 28));
+                            }
+                            for iface in &n.interfaces {
+                                if let Some(ip) = &iface.ip_cidr {
+                                    if !q.is_empty()
+                                        && !n.name.to_lowercase().contains(&q)
+                                        && !ip.contains(&q)
+                                        && !iface.name.to_lowercase().contains(&q)
+                                    {
+                                        continue;
+                                    }
+                                    rows += 1;
+                                    let sub = Ipv4Cidr::parse(ip).map(|c| c.network_string()).unwrap_or_default();
+                                    ui.label(RichText::new(&n.name).strong());
+                                    ui.label(RichText::new(&iface.name).monospace());
+                                    ui.label(RichText::new(ip).monospace().color(p.readable_accent(p.primary)));
+                                    ui.label(RichText::new(sub).monospace().color(p.fg_muted));
+                                    if iface.enabled {
+                                        status_dot_pill(ui, p, "UP", p.accent, true);
+                                    } else {
+                                        status_dot_pill(ui, p, "DISABLED", p.danger, true);
+                                    }
+                                    ui.end_row();
                                 }
-                                ui.end_row();
                             }
-                        }
-                    }
-                });
-            }
-            TableViewKind::Routes => {
-                egui::Grid::new("tbl_routes").striped(true).spacing([18.0, 6.0]).show(ui, |ui| {
-                    for h in ["Device", "Proto", "Destination", "Gateway", "Interface", "Dist"] {
-                        ui.label(RichText::new(h).strong().size(12.0).color(p.fg_dim));
-                    }
-                    ui.end_row();
-                    for n in &lab.nodes {
-                        if let Some(routes) = summary.routes_by_node.get(&n.id) {
-                            for r in routes {
-                                if !q.is_empty()
-                                    && !n.name.to_lowercase().contains(&q)
-                                    && !r.dst_cidr.contains(&q)
-                                    && !r.gateway.contains(&q)
-                                {
-                                    continue;
-                                }
-                                ui.label(RichText::new(&n.name).strong());
-                                let pcol = match r.protocol {
-                                    "O" => p.violet,
-                                    "S" => p.primary,
-                                    _ => p.accent,
-                                };
-                                badge(ui, r.protocol, pcol, p.tint(pcol, 28));
-                                ui.label(RichText::new(&r.dst_cidr).monospace());
-                                ui.label(RichText::new(&r.gateway).monospace());
-                                ui.label(RichText::new(&r.interface).monospace());
-                                ui.label(RichText::new(r.distance.to_string()).monospace());
-                                ui.end_row();
-                            }
-                        }
-                    }
-                });
-            }
-            TableViewKind::OspfNeighbors => {
-                if summary.ospf_adjacencies.is_empty() {
-                    ui.label(RichText::new("No OSPF adjacencies active in this lab.").color(p.fg_dim));
-                } else {
-                    egui::Grid::new("tbl_ospf").striped(true).spacing([20.0, 6.0]).show(ui, |ui| {
-                        for h in ["Router A", "Router B", "Area", "State"] {
-                            ui.label(RichText::new(h).strong().size(12.0).color(p.fg_dim));
-                        }
-                        ui.end_row();
-                        for adj in &summary.ospf_adjacencies {
-                            let na = lab.node(adj.node_a).map(|n| n.name.as_str()).unwrap_or("?");
-                            let nb = lab.node(adj.node_b).map(|n| n.name.as_str()).unwrap_or("?");
-                            ui.label(RichText::new(na).strong());
-                            ui.label(RichText::new(nb).strong());
-                            ui.label(RichText::new(&adj.area).monospace());
-                            if adj.up {
-                                badge(ui, adj.state, p.accent, p.tint(p.accent, 28));
-                            } else {
-                                badge(ui, adj.state, p.warn, p.tint(p.warn, 28));
-                            }
-                            ui.end_row();
                         }
                     });
+                    if rows == 0 {
+                        empty_hint(ui, p, "No IP addresses found", "Configure IPs manually or use the Auto Addressing tab.");
+                    }
                 }
-            }
-            TableViewKind::AddressCheck => {
-                if summary.address_issues.is_empty() {
-                    badge(ui, "✓ All cables and IP subnets are clean!", p.accent, p.tint(p.accent, 28));
-                } else {
-                    for iss in &summary.address_issues {
-                        ui.horizontal(|ui| {
-                            let col = if iss.severity == IssueSeverity::Error { p.danger } else { p.warn };
-                            badge(
-                                ui,
-                                if iss.severity == IssueSeverity::Error { "ERROR" } else { "WARN" },
-                                col,
-                                p.tint(col, 28),
-                            );
-                            ui.label(format!("Link #{}: {}", iss.link_id, iss.message));
+                TableViewKind::Routes => {
+                    let mut rows = 0usize;
+                    egui::Grid::new("tbl_routes").striped(true).spacing([18.0, 7.0]).show(ui, |ui| {
+                        table_header_row(ui, p, &["Device", "Proto", "Destination", "Gateway", "Interface", "Dist"]);
+                        for n in &lab.nodes {
+                            if let Some(routes) = summary.routes_by_node.get(&n.id) {
+                                for r in routes {
+                                    if !q.is_empty()
+                                        && !n.name.to_lowercase().contains(&q)
+                                        && !r.dst_cidr.contains(&q)
+                                        && !r.gateway.contains(&q)
+                                    {
+                                        continue;
+                                    }
+                                    rows += 1;
+                                    ui.label(RichText::new(&n.name).strong());
+                                    let pcol = match r.protocol {
+                                        "O" => p.violet,
+                                        "S" => p.primary,
+                                        _ => p.accent,
+                                    };
+                                    soft_badge(ui, p, r.protocol, pcol);
+                                    ui.label(RichText::new(&r.dst_cidr).monospace());
+                                    ui.label(RichText::new(&r.gateway).monospace().color(p.fg_muted));
+                                    ui.label(RichText::new(&r.interface).monospace().color(p.fg_muted));
+                                    ui.label(RichText::new(r.distance.to_string()).monospace());
+                                    ui.end_row();
+                                }
+                            }
+                        }
+                    });
+                    if rows == 0 {
+                        empty_hint(ui, p, "No routing entries", "Assign interface subnets or deploy OSPF to populate routing tables.");
+                    }
+                }
+                TableViewKind::OspfNeighbors => {
+                    if summary.ospf_adjacencies.is_empty() {
+                        empty_hint(ui, p, "No active OSPF adjacencies", "Enable OSPF in the Routing & Services tab and start the lab.");
+                    } else {
+                        egui::Grid::new("tbl_ospf").striped(true).spacing([20.0, 7.0]).show(ui, |ui| {
+                            table_header_row(ui, p, &["Router A", "Router B", "Area", "State"]);
+                            for adj in &summary.ospf_adjacencies {
+                                let na = lab.node(adj.node_a).map(|n| n.name.as_str()).unwrap_or("?");
+                                let nb = lab.node(adj.node_b).map(|n| n.name.as_str()).unwrap_or("?");
+                                ui.label(RichText::new(na).strong());
+                                ui.label(RichText::new(nb).strong());
+                                ui.label(RichText::new(&adj.area).monospace());
+                                if adj.up {
+                                    status_dot_pill(ui, p, adj.state, p.accent, true);
+                                } else {
+                                    status_dot_pill(ui, p, adj.state, p.warn, true);
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    }
+                }
+                TableViewKind::AddressCheck => {
+                    if summary.address_issues.is_empty() {
+                        notice_banner(ui, p, "All cables and IP subnets are clean with zero conflicts.", p.accent);
+                    } else {
+                        for iss in &summary.address_issues {
+                            ui.horizontal(|ui| {
+                                let col = if iss.severity == IssueSeverity::Error { p.danger } else { p.warn };
+                                soft_badge(
+                                    ui,
+                                    p,
+                                    if iss.severity == IssueSeverity::Error { "ERROR" } else { "WARN" },
+                                    col,
+                                );
+                                ui.label(format!("Link #{}: {}", iss.link_id, iss.message));
+                            });
+                            ui.add_space(SP_XS);
+                        }
+                    }
+                }
+                TableViewKind::PingMatrix => {
+                    let hosts: Vec<&Node> = lab
+                        .nodes
+                        .iter()
+                        .filter(|n| n.first_ip().is_some() && n.state == NodeState::Running)
+                        .collect();
+                    if hosts.is_empty() {
+                        empty_hint(
+                            ui,
+                            p,
+                            "Ping matrix unavailable",
+                            "Start the lab and configure IP addresses on at least two devices to run reachability checks.",
+                        );
+                    } else {
+                        egui::Grid::new("tbl_ping_mat").striped(true).spacing([12.0, 6.0]).show(ui, |ui| {
+                            ui.label(RichText::new("FROM \\ TO").strong().size(10.0).color(p.fg_dim));
+                            for dst in &hosts {
+                                ui.label(RichText::new(&dst.name).strong().size(11.5));
+                            }
+                            ui.end_row();
+                            for src in &hosts {
+                                ui.label(RichText::new(&src.name).strong().size(11.5));
+                                for dst in &hosts {
+                                    if src.id == dst.id {
+                                        ui.label(RichText::new("—").color(p.fg_dim));
+                                    } else {
+                                        let res = simulate_ping(lab, src.id, &dst.name, 1);
+                                        if res.success {
+                                            soft_badge(ui, p, &format!("{:.0}ms", res.avg_rtt_ms), p.accent);
+                                        } else {
+                                            soft_badge(ui, p, "FAIL", p.danger);
+                                        }
+                                    }
+                                }
+                                ui.end_row();
+                            }
                         });
                     }
                 }
             }
-            TableViewKind::PingMatrix => {
-                let hosts: Vec<&Node> = lab
-                    .nodes
-                    .iter()
-                    .filter(|n| n.first_ip().is_some() && n.state == NodeState::Running)
-                    .collect();
-                if hosts.is_empty() {
-                    ui.label(RichText::new("Start the lab and configure IPs to run the ping-sweep matrix.").color(p.fg_dim));
-                } else {
-                    egui::Grid::new("tbl_ping_mat").striped(true).spacing([12.0, 6.0]).show(ui, |ui| {
-                        ui.label(RichText::new("From \\ To").strong().size(11.5).color(p.fg_dim));
-                        for dst in &hosts {
-                            ui.label(RichText::new(&dst.name).strong().size(11.5));
-                        }
-                        ui.end_row();
-                        for src in &hosts {
-                            ui.label(RichText::new(&src.name).strong().size(11.5));
-                            for dst in &hosts {
-                                if src.id == dst.id {
-                                    ui.label(RichText::new("—").color(p.fg_dim));
-                                } else {
-                                    let res = simulate_ping(lab, src.id, &dst.name, 1);
-                                    if res.success {
-                                        badge(ui, &format!("{:.0}ms", res.avg_rtt_ms), p.accent, p.tint(p.accent, 28));
-                                    } else {
-                                        badge(ui, "FAIL", p.danger, p.tint(p.danger, 26));
-                                    }
-                                }
-                            }
-                            ui.end_row();
-                        }
-                    });
-                }
-            }
-        }
-    });
+        },
+    );
 }
 
 /// Renders a clean, centered empty-workspace state when an account has no lab open yet.
@@ -1026,11 +1173,11 @@ pub fn render_empty_workspace_card(
     has_other_labs: bool,
 ) {
     let avail = ui.available_size();
-    let card_w = 500.0_f32.min(avail.x - 32.0);
-    let top_pad = ((avail.y - 260.0) * 0.42).max(28.0);
+    let card_w = 520.0_f32.min((avail.x - 32.0).max(300.0));
+    let top_pad = ((avail.y - 290.0) * 0.40).max(28.0);
     ui.add_space(top_pad);
     ui.vertical_centered(|ui| {
-        ui.allocate_ui(egui::vec2(card_w, 240.0), |ui| {
+        ui.allocate_ui(egui::vec2(card_w, 270.0), |ui| {
             egui::Frame::new()
                 .fill(p.surface)
                 .stroke(Stroke::new(1.0_f32, p.border))
@@ -1038,13 +1185,13 @@ pub fn render_empty_workspace_card(
                 .inner_margin(Margin::same(28))
                 .show(ui, |ui| {
                     ui.vertical_centered(|ui| {
-                        // Clean circular icon badge
-                        let (ir, _) = ui.allocate_exact_size(egui::vec2(52.0, 52.0), egui::Sense::hover());
+                        let (ir, _) = ui.allocate_exact_size(egui::vec2(54.0, 54.0), egui::Sense::hover());
                         let accent = if preferred_mode == LabMode::RealQemu { p.violet } else { p.primary };
-                        ui.painter().circle_filled(ir.center(), 26.0, p.tint(accent, 26));
-                        ui.painter().circle_stroke(ir.center(), 26.0, Stroke::new(1.2_f32, p.tint(accent, 85)));
+                        ui.painter().circle_filled(ir.center(), 27.0, p.tint(accent, if p.is_dark() { 38 } else { 24 }));
+                        ui.painter().circle_stroke(ir.center(), 27.0, Stroke::new(1.2_f32, p.tint(accent, 95)));
                         let c = ir.center();
-                        let s = Stroke::new(1.8_f32, accent);
+                        let stroke_col = p.readable_accent(accent);
+                        let s = Stroke::new(1.8_f32, stroke_col);
                         let t = c + egui::vec2(0.0, -9.0);
                         let bl = c + egui::vec2(-10.0, 8.0);
                         let br = c + egui::vec2(10.0, 8.0);
@@ -1052,37 +1199,37 @@ pub fn render_empty_workspace_card(
                         ui.painter().line_segment([t, br], s);
                         ui.painter().line_segment([bl, br], s);
                         for pt in [t, bl, br] {
-                            ui.painter().circle_filled(pt, 3.6, accent);
+                            ui.painter().circle_filled(pt, 3.6, stroke_col);
                         }
 
-                        ui.add_space(14.0);
-                        ui.label(RichText::new(title).size(18.0).strong().color(p.fg));
+                        ui.add_space(SP_L);
+                        ui.label(RichText::new(title).size(18.5).strong().color(p.fg));
                         ui.add_space(6.0);
-                        ui.label(RichText::new(subtitle).size(13.0).color(p.fg_dim));
+                        ui.label(RichText::new(subtitle).size(12.5).color(p.fg_dim));
                         ui.add_space(20.0);
 
-                        ui.horizontal(|ui| {
-                            ui.add_space(((ui.available_width() - 340.0) * 0.5).max(0.0));
-                            if primary_button(ui, p, "+ New Simulation Lab").clicked() {
+                        ui.columns(2, |cols| {
+                            if action_button(&mut cols[0], p, "+ New Simulation Lab", BtnKind::Primary, true).clicked() {
                                 *create_with_mode = Some(LabMode::Simulation);
                             }
                             let vm_btn = egui::Button::new(
-                                RichText::new("+ New Real VM (QEMU) Lab")
+                                RichText::new("+ New Real VM Lab")
                                     .color(Color32::WHITE)
                                     .strong()
                                     .size(12.5),
                             )
                             .fill(p.violet)
                             .stroke(Stroke::new(1.0_f32, p.violet))
-                            .corner_radius(CornerRadius::same(7));
-                            if ui.add(vm_btn).clicked() {
+                            .corner_radius(CornerRadius::same(7))
+                            .min_size(egui::vec2(cols[1].available_width(), 28.0));
+                            if cols[1].add(vm_btn).clicked() {
                                 *create_with_mode = Some(LabMode::RealQemu);
                             }
                         });
 
                         if has_other_labs {
-                            ui.add_space(10.0);
-                            if subtle_button(ui, p, "Open from My Labs", false).clicked() {
+                            ui.add_space(SP_S);
+                            if action_button(ui, p, "Open Existing Lab from My Labs", BtnKind::Ghost, true).clicked() {
                                 *open_labs_page = true;
                             }
                         }
@@ -1104,211 +1251,215 @@ pub fn render_profile_page(
     sign_out_requested: &mut bool,
     toast: &mut Option<String>,
 ) {
-    egui::ScrollArea::vertical().show(ui, |ui| {
+    let ws_dir = store.account_dir(&user.username).display().to_string();
+    page_scroll_container(ui, "profile_page_scroll", |ui| {
+        page_header(
+            ui,
+            p,
+            "Account & Profile",
+            "Manage your local workspace credentials and isolated user accounts on this laptop.",
+            |ui| {
+                if action_button(ui, p, "Sign Out / Switch Account", BtnKind::Danger, false).clicked() {
+                    *sign_out_requested = true;
+                }
+            },
+        );
+
         if let Some((ok, msg)) = &state.feedback {
-            let col = if *ok { p.accent } else { p.danger };
-            egui::Frame::new()
-                .fill(p.tint(col, 24))
-                .stroke(Stroke::new(1.0_f32, p.tint(col, 90)))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(12, 8))
-                .show(ui, |ui| {
-                    ui.label(RichText::new(msg).strong().color(col));
-                });
-            ui.add_space(10.0);
+            notice_banner(ui, p, msg, if *ok { p.accent } else { p.danger });
+            ui.add_space(SP_M);
         }
 
         ui.columns(2, |cols| {
             // Left: Account Info card
-            card_frame(p).show(&mut cols[0], |ui| {
-                ui.label(RichText::new("Account Information").size(15.0).strong().color(p.fg));
-                ui.separator();
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    let (av, _) = ui.allocate_exact_size(egui::vec2(46.0, 46.0), egui::Sense::hover());
-                    ui.painter().circle_filled(av.center(), 23.0, p.primary);
-                    let initial = user
-                        .display_name
-                        .chars()
-                        .next()
-                        .unwrap_or('U')
-                        .to_uppercase()
-                        .to_string();
-                    ui.painter().text(
-                        av.center(),
-                        Align2::CENTER_CENTER,
-                        initial,
-                        egui::FontId::proportional(20.0),
-                        Color32::WHITE,
-                    );
-                    ui.add_space(8.0);
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(&user.display_name).size(15.5).strong().color(p.fg));
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(format!("@{}", user.username)).monospace().color(p.fg_dim));
-                            badge(ui, &user.role, p.primary, p.tint(p.primary, 26));
+            page_section_card(
+                &mut cols[0],
+                p,
+                "Account Information",
+                Some("Active local session and isolated data directory."),
+                |_| {},
+                |ui| {
+                    ui.horizontal(|ui| {
+                        let (av, _) = ui.allocate_exact_size(egui::vec2(48.0, 48.0), egui::Sense::hover());
+                        ui.painter().circle_filled(av.center(), 24.0, p.primary);
+                        let initial = user
+                            .display_name
+                            .chars()
+                            .next()
+                            .unwrap_or('U')
+                            .to_uppercase()
+                            .to_string();
+                        ui.painter().text(
+                            av.center(),
+                            Align2::CENTER_CENTER,
+                            initial,
+                            egui::FontId::proportional(20.0),
+                            Color32::WHITE,
+                        );
+                        ui.add_space(SP_S);
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(&user.display_name).size(16.0).strong().color(p.fg));
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("@{}", user.username)).monospace().color(p.fg_dim));
+                                soft_badge(ui, p, &user.role, p.primary);
+                            });
                         });
                     });
-                });
 
-                ui.add_space(12.0);
-                egui::Grid::new("prof_meta").spacing([16.0, 6.0]).show(ui, |ui| {
-                    ui.label(RichText::new("My Labs:").color(p.fg_dim));
-                    ui.label(RichText::new(format!("{labs_count} saved lab(s)")).strong());
-                    ui.end_row();
-                    ui.label(RichText::new("Snapshots:").color(p.fg_dim));
-                    ui.label(RichText::new(format!("{snaps_count} checkpoint(s)")).strong());
-                    ui.end_row();
-                    ui.label(RichText::new("Workspace folder:").color(p.fg_dim));
-                    ui.label(
-                        RichText::new(store.account_dir(&user.username).display().to_string())
-                            .monospace()
-                            .size(11.0)
-                            .color(p.fg_dim),
-                    );
-                    ui.end_row();
-                });
+                    ui.add_space(SP_M);
+                    kv_grid(ui, "prof_meta_kv", |ui| {
+                        kv_row(ui, p, "Saved Labs", RichText::new(format!("{labs_count} lab(s)")).strong().color(p.fg));
+                        kv_row(
+                            ui,
+                            p,
+                            "Snapshots",
+                            RichText::new(format!("{snaps_count} checkpoint(s)")).strong().color(p.fg),
+                        );
+                    });
 
-                ui.add_space(14.0);
-                if danger_button(ui, p, "Sign Out / Switch Account").clicked() {
-                    *sign_out_requested = true;
-                }
-            });
+                    ui.add_space(SP_S);
+                    ui.label(RichText::new("WORKSPACE FOLDER").size(10.0).strong().color(p.fg_dim));
+                    ui.add_space(SP_XS);
+                    if copy_chip(ui, p, &ws_dir, p.info) {
+                        *toast = Some("Copied workspace path".to_string());
+                    }
+                },
+            );
 
             // Right: Change Password card
-            card_frame(p).show(&mut cols[1], |ui| {
-                ui.label(RichText::new("Change Password").size(15.0).strong().color(p.fg));
-                ui.separator();
-                ui.add_space(6.0);
-                ui.label(RichText::new("Current password").size(12.0).color(p.fg_dim));
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.current_pw)
-                        .password(true)
-                        .desired_width(f32::INFINITY),
-                );
-                ui.add_space(6.0);
-                ui.label(RichText::new("New password (min 4 chars)").size(12.0).color(p.fg_dim));
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.new_pw)
-                        .password(true)
-                        .desired_width(f32::INFINITY),
-                );
-                ui.add_space(6.0);
-                ui.label(RichText::new("Confirm new password").size(12.0).color(p.fg_dim));
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.confirm_pw)
-                        .password(true)
-                        .desired_width(f32::INFINITY),
-                );
-                ui.add_space(10.0);
-                if primary_button(ui, p, "Save New Password").clicked() {
-                    if state.new_pw != state.confirm_pw {
-                        state.feedback = Some((false, "New password confirmation does not match.".to_string()));
-                    } else {
-                        match store.change_password(&user.username, &state.current_pw, &state.new_pw) {
-                            Ok(()) => {
-                                state.current_pw.clear();
-                                state.new_pw.clear();
-                                state.confirm_pw.clear();
-                                state.feedback = Some((true, "Password updated successfully.".to_string()));
-                                *toast = Some("Password updated".to_string());
+            page_section_card(
+                &mut cols[1],
+                p,
+                "Change Password",
+                Some("Update the local password for the signed-in account."),
+                |_| {},
+                |ui| {
+                    ui.label(RichText::new("Current password").size(12.0).color(p.fg_muted));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.current_pw)
+                            .password(true)
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add_space(SP_S);
+                    ui.label(RichText::new("New password (min 4 chars)").size(12.0).color(p.fg_muted));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.new_pw)
+                            .password(true)
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add_space(SP_S);
+                    ui.label(RichText::new("Confirm new password").size(12.0).color(p.fg_muted));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.confirm_pw)
+                            .password(true)
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add_space(SP_M);
+                    if action_button(ui, p, "Save New Password", BtnKind::Primary, true).clicked() {
+                        if state.new_pw != state.confirm_pw {
+                            state.feedback = Some((false, "New password confirmation does not match.".to_string()));
+                        } else {
+                            match store.change_password(&user.username, &state.current_pw, &state.new_pw) {
+                                Ok(()) => {
+                                    state.current_pw.clear();
+                                    state.new_pw.clear();
+                                    state.confirm_pw.clear();
+                                    state.feedback = Some((true, "Password updated successfully.".to_string()));
+                                    *toast = Some("Password updated".to_string());
+                                }
+                                Err(e) => state.feedback = Some((false, e)),
+                            }
+                        }
+                    }
+                },
+            );
+        });
+
+        ui.add_space(SP_M);
+
+        // Local Accounts Directory Card
+        page_section_card(
+            ui,
+            p,
+            "Accounts on this Laptop",
+            Some("Every account starts with a clean empty workspace and keeps its own private labs, snapshots, and QEMU overlays."),
+            |_| {},
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.new_acc_user)
+                            .hint_text("Username (e.g. student1)")
+                            .desired_width(175.0),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.new_acc_display)
+                            .hint_text("Display name")
+                            .desired_width(180.0),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.new_acc_pw)
+                            .password(true)
+                            .hint_text("Password (4+ chars)")
+                            .desired_width(165.0),
+                    );
+                    if primary_button(ui, p, "+ Create Account").clicked() {
+                        match store.create_account_with_options(
+                            &state.new_acc_user,
+                            &state.new_acc_display,
+                            &state.new_acc_pw,
+                            false,
+                        ) {
+                            Ok(rec) => {
+                                state.new_acc_user.clear();
+                                state.new_acc_display.clear();
+                                state.new_acc_pw.clear();
+                                state.feedback = Some((
+                                    true,
+                                    format!("Created account '@{}' with a clean empty workspace.", rec.username),
+                                ));
+                                *toast = Some(format!("Account '{}' created", rec.username));
                             }
                             Err(e) => state.feedback = Some((false, e)),
                         }
                     }
-                }
-            });
-        });
+                });
 
-        ui.add_space(12.0);
-
-        // Local Accounts Directory Card
-        card_frame(p).show(ui, |ui| {
-            ui.label(RichText::new("Accounts on this Laptop").size(15.0).strong().color(p.fg));
-            ui.label(
-                RichText::new("Every account starts with a clean empty workspace and keeps its own private labs, snapshots, and QEMU disk overlays.")
-                    .size(12.0)
-                    .color(p.fg_dim),
-            );
-            ui.add_space(8.0);
-
-            ui.horizontal_wrapped(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.new_acc_user)
-                        .hint_text("Username (e.g. student1)")
-                        .desired_width(160.0),
-                );
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.new_acc_display)
-                        .hint_text("Display name")
-                        .desired_width(160.0),
-                );
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.new_acc_pw)
-                        .password(true)
-                        .hint_text("Password (4+ chars)")
-                        .desired_width(150.0),
-                );
-                if primary_button(ui, p, "+ Create Account").clicked() {
-                    match store.create_account_with_options(
-                        &state.new_acc_user,
-                        &state.new_acc_display,
-                        &state.new_acc_pw,
-                        false,
-                    ) {
-                        Ok(rec) => {
-                            state.new_acc_user.clear();
-                            state.new_acc_display.clear();
-                            state.new_acc_pw.clear();
-                            state.feedback = Some((
-                                true,
-                                format!("Created account '@{}' with a clean empty workspace.", rec.username),
-                            ));
-                            *toast = Some(format!("Account '{}' created", rec.username));
+                ui.add_space(SP_M);
+                let accounts_snap = store.registry.accounts.clone();
+                let mut to_delete: Option<String> = None;
+                egui::Grid::new("accts_tbl").striped(true).spacing([22.0, 8.0]).show(ui, |ui| {
+                    table_header_row(ui, p, &["Username", "Display Name", "Role", "Saved Labs", "Action"]);
+                    for acc in &accounts_snap {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&acc.username).monospace().strong().color(p.fg));
+                            if acc.username == user.username {
+                                status_dot_pill(ui, p, "Current", p.accent, true);
+                            }
+                        });
+                        ui.label(RichText::new(&acc.display_name).color(p.fg_muted));
+                        soft_badge(ui, p, &acc.role, p.primary);
+                        ui.label(RichText::new(format!("{} lab(s)", store.account_lab_count(&acc.username))).monospace());
+                        if acc.username != "admin" && acc.username != user.username {
+                            if action_button(ui, p, "Delete", BtnKind::Danger, false).clicked() {
+                                to_delete = Some(acc.username.clone());
+                            }
+                        } else {
+                            ui.label(RichText::new("—").color(p.fg_dim));
+                        }
+                        ui.end_row();
+                    }
+                });
+                if let Some(del_u) = to_delete {
+                    match store.delete_account(&del_u) {
+                        Ok(()) => {
+                            state.feedback = Some((true, format!("Removed account '@{del_u}'.")));
+                            *toast = Some(format!("Deleted account '{del_u}'"));
                         }
                         Err(e) => state.feedback = Some((false, e)),
                     }
                 }
-            });
-
-            ui.add_space(10.0);
-            let accounts_snap = store.registry.accounts.clone();
-            let mut to_delete: Option<String> = None;
-            egui::Grid::new("accts_tbl").striped(true).spacing([20.0, 6.0]).show(ui, |ui| {
-                for h in ["Username", "Name", "Role", "Saved Labs", "Action"] {
-                    ui.label(RichText::new(h).strong().size(12.0).color(p.fg_dim));
-                }
-                ui.end_row();
-                for acc in &accounts_snap {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&acc.username).monospace().strong());
-                        if acc.username == user.username {
-                            badge(ui, "Current", p.accent, p.tint(p.accent, 28));
-                        }
-                    });
-                    ui.label(&acc.display_name);
-                    badge(ui, &acc.role, p.primary, p.tint(p.primary, 24));
-                    ui.label(format!("{} lab(s)", store.account_lab_count(&acc.username)));
-                    if acc.username != "admin" && acc.username != user.username {
-                        if subtle_button(ui, p, "Delete", false).clicked() {
-                            to_delete = Some(acc.username.clone());
-                        }
-                    } else {
-                        ui.label(RichText::new("—").color(p.fg_dim));
-                    }
-                    ui.end_row();
-                }
-            });
-            if let Some(del_u) = to_delete {
-                match store.delete_account(&del_u) {
-                    Ok(()) => {
-                        state.feedback = Some((true, format!("Removed account '@{del_u}'.")));
-                        *toast = Some(format!("Deleted account '{del_u}'"));
-                    }
-                    Err(e) => state.feedback = Some((false, e)),
-                }
-            }
-        });
+            },
+        );
     });
 }
 
@@ -1319,6 +1470,7 @@ pub fn render_labs_page(
     p: &ThemePalette,
     saved_labs: &mut Vec<Lab>,
     active_lab_idx: &mut Option<usize>,
+    labs_state: &mut LabsPageState,
     new_lab_modal: &mut NewLabModalState,
     yaml_modal: &mut YamlModalState,
     go_topology: &mut bool,
@@ -1326,177 +1478,290 @@ pub fn render_labs_page(
     workspace_dirty: &mut bool,
     toast: &mut Option<String>,
 ) {
-    // Active opened lab banner
-    if let Some(active) = active_lab_idx.and_then(|i| saved_labs.get(i)) {
-        card_frame(p).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(RichText::new("OPENED LAB").size(10.5).strong().color(p.fg_dim));
-                    ui.label(RichText::new(&active.name).size(16.0).strong().color(p.fg));
-                    if !active.description.is_empty() {
-                        ui.label(RichText::new(&active.description).size(12.0).color(p.fg_dim));
-                    }
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if primary_button(ui, p, "Open Topology →").clicked() {
-                        *go_topology = true;
-                    }
-                    match active.mode {
-                        LabMode::RealQemu => badge(ui, "Real VM (QEMU)", p.violet, p.tint(p.violet, 28)),
-                        LabMode::Simulation => badge(ui, "Simulation", p.info, p.tint(p.info, 26)),
-                    }
-                    if active.running {
-                        badge(ui, "Running", p.accent, p.tint(p.accent, 28));
-                    } else {
-                        badge(ui, "Stopped", p.fg_dim, p.bg_elev_2);
-                    }
-                });
-            });
-        });
-        ui.add_space(10.0);
-    }
+    let total_labs = saved_labs.len();
+    let sim_count = saved_labs.iter().filter(|l| l.mode == LabMode::Simulation).count();
+    let vm_count = saved_labs.iter().filter(|l| l.mode == LabMode::RealQemu).count();
+    let opened_name = active_lab_idx
+        .and_then(|i| saved_labs.get(i))
+        .map(|l| l.name.clone())
+        .unwrap_or_else(|| "None".to_string());
 
-    card_frame(p).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("My Labs").size(15.0).strong().color(p.fg));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    page_scroll_container(ui, "labs_page_scroll", |ui| {
+        page_header(
+            ui,
+            p,
+            "My Labs",
+            "Create, organize, duplicate, and import/export your Simulation and Real VM topologies.",
+            |ui| {
                 if primary_button(ui, p, "+ New Lab").clicked() {
                     new_lab_modal.open = true;
                     new_lab_modal.name.clear();
                     new_lab_modal.description.clear();
                 }
-                if subtle_button(ui, p, "Import YAML", false).clicked() {
+                if action_button(ui, p, "Import YAML", BtnKind::Neutral, false).clicked() {
                     yaml_modal.open = true;
                     yaml_modal.title = "Import Lab (.yaml)".to_string();
                     yaml_modal.is_import = true;
                     yaml_modal.text.clear();
                     yaml_modal.error = None;
                 }
-                if let Some(cur) = active_lab_idx.and_then(|i| saved_labs.get(i)) {
-                    if subtle_button(ui, p, "Export Active YAML", false).clicked() {
-                        yaml_modal.open = true;
-                        yaml_modal.title = format!("Export YAML — {}", cur.name);
-                        yaml_modal.is_import = false;
-                        yaml_modal.text = serde_yaml::to_string(cur).unwrap_or_else(|e| format!("# Error: {e}"));
-                        yaml_modal.error = None;
-                    }
-                }
-            });
+            },
+        );
+
+        ui.columns(4, |cols| {
+            stat_tile(&mut cols[0], p, "SAVED LABS", &total_labs.to_string(), Some("In this account"), p.primary);
+            stat_tile(&mut cols[1], p, "OPENED LAB", &opened_name, Some("Active workspace"), p.accent);
+            stat_tile(&mut cols[2], p, "SIMULATION", &sim_count.to_string(), Some("Instant engine"), p.info);
+            stat_tile(&mut cols[3], p, "REAL VM (QEMU)", &vm_count.to_string(), Some("QEMU / Docker labs"), p.violet);
         });
-        ui.separator();
+        ui.add_space(SP_M);
 
-        if saved_labs.is_empty() {
-            ui.add_space(18.0);
-            ui.vertical_centered(|ui| {
-                ui.label(RichText::new("No labs created in this account yet").size(15.0).strong().color(p.fg));
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("Create a clean Simulation lab or Real VM (QEMU) lab to start building your topology.")
-                        .size(12.5)
-                        .color(p.fg_dim),
-                );
-                ui.add_space(14.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(((ui.available_width() - 320.0) * 0.5).max(0.0));
-                    if primary_button(ui, p, "+ New Simulation Lab").clicked() {
-                        new_lab_modal.open = true;
-                        new_lab_modal.mode = LabMode::Simulation;
-                        new_lab_modal.name.clear();
-                        new_lab_modal.description.clear();
-                    }
-                    if subtle_button(ui, p, "+ New Real VM (QEMU) Lab", false).clicked() {
-                        new_lab_modal.open = true;
-                        new_lab_modal.mode = LabMode::RealQemu;
-                        new_lab_modal.name.clear();
-                        new_lab_modal.description.clear();
-                    }
+        // Active opened lab hero card
+        if let Some(active) = active_lab_idx.and_then(|i| saved_labs.get(i)) {
+            let accent = if active.mode == LabMode::RealQemu { p.violet } else { p.primary };
+            egui::Frame::new()
+                .fill(p.surface)
+                .stroke(Stroke::new(1.2_f32, p.tint(accent, if p.is_dark() { 120 } else { 95 })))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(16))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("ACTIVE WORKSPACE").size(10.0).strong().color(p.readable_accent(accent)));
+                                if active.running {
+                                    status_dot_pill(ui, p, "Running", p.accent, true);
+                                } else {
+                                    status_dot_pill(ui, p, "Stopped", p.fg_dim, false);
+                                }
+                                match active.mode {
+                                    LabMode::RealQemu => soft_badge(ui, p, "Real VM (QEMU)", p.violet),
+                                    LabMode::Simulation => soft_badge(ui, p, "Simulation", p.info),
+                                }
+                            });
+                            ui.add_space(SP_XS);
+                            ui.label(RichText::new(&active.name).size(17.0).strong().color(p.fg));
+                            if !active.description.is_empty() {
+                                ui.label(RichText::new(&active.description).size(12.0).color(p.fg_dim));
+                            }
+                            ui.add_space(SP_XS);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} device(s) · {} cable(s) · {} MB RAM",
+                                    active.nodes.len(),
+                                    active.links.len(),
+                                    active.total_ram_mb()
+                                ))
+                                .monospace()
+                                .size(11.5)
+                                .color(p.fg_muted),
+                            );
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if primary_button(ui, p, "Open Topology").clicked() {
+                                *go_topology = true;
+                            }
+                            if action_button(ui, p, "Export YAML", BtnKind::Neutral, false).clicked() {
+                                yaml_modal.open = true;
+                                yaml_modal.title = format!("Export YAML — {}", active.name);
+                                yaml_modal.is_import = false;
+                                yaml_modal.text =
+                                    serde_yaml::to_string(active).unwrap_or_else(|e| format!("# Error: {e}"));
+                                yaml_modal.error = None;
+                            }
+                        });
+                    });
                 });
-            });
-            ui.add_space(18.0);
-            return;
+            ui.add_space(SP_M);
         }
 
-        let mut switch_to: Option<usize> = None;
-        let mut duplicate_idx: Option<usize> = None;
-        let mut delete_idx: Option<usize> = None;
-
-        egui::Grid::new("labs_table").striped(true).spacing([18.0, 8.0]).show(ui, |ui| {
-            for h in ["Lab Name", "Canvas Mode", "Devices", "Links", "RAM", "Actions"] {
-                ui.label(RichText::new(h).strong().size(12.0).color(p.fg_dim));
-            }
-            ui.end_row();
-            for (i, l) in saved_labs.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&l.name).strong());
-                    if *active_lab_idx == Some(i) {
-                        badge(ui, "Active", p.primary, p.tint(p.primary, 26));
-                    }
-                });
-                match l.mode {
-                    LabMode::RealQemu => badge(ui, "Real VM (QEMU)", p.violet, p.tint(p.violet, 28)),
-                    LabMode::Simulation => badge(ui, "Simulation", p.info, p.tint(p.info, 26)),
+        page_section_card(
+            ui,
+            p,
+            "All Labs",
+            Some("Switch between labs, clone an existing topology, or clean up old projects."),
+            |ui| {
+                soft_badge(ui, p, &format!("{total_labs} total"), p.primary);
+            },
+            |ui| {
+                if saved_labs.is_empty() {
+                    empty_hint(
+                        ui,
+                        p,
+                        "No labs created in this account yet",
+                        "Create a Simulation lab for instant routing practice or a Real VM (QEMU / Docker) lab for real OS images.",
+                    );
+                    ui.columns(2, |cols| {
+                        if action_button(&mut cols[0], p, "+ New Simulation Lab", BtnKind::Primary, true).clicked() {
+                            new_lab_modal.open = true;
+                            new_lab_modal.mode = LabMode::Simulation;
+                            new_lab_modal.name.clear();
+                            new_lab_modal.description.clear();
+                        }
+                        if action_button(&mut cols[1], p, "+ New Real VM (QEMU) Lab", BtnKind::Neutral, true).clicked() {
+                            new_lab_modal.open = true;
+                            new_lab_modal.mode = LabMode::RealQemu;
+                            new_lab_modal.name.clear();
+                            new_lab_modal.description.clear();
+                        }
+                    });
+                    return;
                 }
-                ui.label(l.nodes.len().to_string());
-                ui.label(l.links.len().to_string());
-                ui.label(format!("{} MB", l.total_ram_mb()));
-                ui.horizontal(|ui| {
-                    if subtle_button(ui, p, "Open", *active_lab_idx == Some(i)).clicked() {
-                        switch_to = Some(i);
-                    }
-                    if subtle_button(ui, p, "Duplicate", false).clicked() {
-                        duplicate_idx = Some(i);
-                    }
-                    if subtle_button(ui, p, "Delete", false).clicked() {
-                        delete_idx = Some(i);
+
+                ui.horizontal_wrapped(|ui| {
+                    segmented_tabs(
+                        ui,
+                        p,
+                        &mut labs_state.filter,
+                        &[
+                            (LabsFilter::All, "All"),
+                            (LabsFilter::Simulation, "Simulation"),
+                            (LabsFilter::RealQemu, "Real VM"),
+                        ],
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut labs_state.search)
+                                .hint_text("Search labs...")
+                                .desired_width(210.0),
+                        );
+                    });
+                });
+                ui.add_space(SP_M);
+
+                let q = labs_state.search.trim().to_lowercase();
+                let filtered_indices: Vec<usize> = saved_labs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, l)| {
+                        let mode_ok = match labs_state.filter {
+                            LabsFilter::All => true,
+                            LabsFilter::Simulation => l.mode == LabMode::Simulation,
+                            LabsFilter::RealQemu => l.mode == LabMode::RealQemu,
+                        };
+                        let text_ok = q.is_empty()
+                            || l.name.to_lowercase().contains(&q)
+                            || l.description.to_lowercase().contains(&q);
+                        mode_ok && text_ok
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+
+                if filtered_indices.is_empty() {
+                    empty_hint(
+                        ui,
+                        p,
+                        "No matching labs",
+                        "Try clearing the search query or switching the mode filter back to All.",
+                    );
+                    return;
+                }
+
+                let mut switch_to: Option<usize> = None;
+                let mut duplicate_idx: Option<usize> = None;
+                let mut delete_idx: Option<usize> = None;
+
+                egui::Grid::new("labs_table").striped(true).spacing([20.0, 9.0]).show(ui, |ui| {
+                    table_header_row(ui, p, &["Lab Name", "Mode", "Status", "Topology", "RAM", "Actions"]);
+                    for &i in &filtered_indices {
+                        let l = &saved_labs[i];
+                        let is_active = *active_lab_idx == Some(i);
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&l.name).strong().color(p.fg));
+                                if is_active {
+                                    soft_badge(ui, p, "Opened", p.primary);
+                                }
+                            });
+                            if !l.description.is_empty() {
+                                ui.label(RichText::new(&l.description).size(11.0).color(p.fg_dim));
+                            }
+                        });
+                        match l.mode {
+                            LabMode::RealQemu => soft_badge(ui, p, "Real VM", p.violet),
+                            LabMode::Simulation => soft_badge(ui, p, "Simulation", p.info),
+                        }
+                        if l.running {
+                            status_dot_pill(ui, p, "Running", p.accent, true);
+                        } else {
+                            status_dot_pill(ui, p, "Stopped", p.fg_dim, false);
+                        }
+                        ui.label(
+                            RichText::new(format!("{} dev · {} cables", l.nodes.len(), l.links.len()))
+                                .monospace()
+                                .size(11.5)
+                                .color(p.fg_muted),
+                        );
+                        ui.label(RichText::new(format!("{} MB", l.total_ram_mb())).monospace().size(11.5));
+                        ui.horizontal(|ui| {
+                            if action_button(
+                                ui,
+                                p,
+                                if is_active { "Resume" } else { "Open" },
+                                if is_active { BtnKind::Primary } else { BtnKind::Neutral },
+                                false,
+                            )
+                            .clicked()
+                            {
+                                switch_to = Some(i);
+                            }
+                            if action_button(ui, p, "Duplicate", BtnKind::Ghost, false).clicked() {
+                                duplicate_idx = Some(i);
+                            }
+                            if action_button(ui, p, "Delete", BtnKind::Danger, false).clicked() {
+                                delete_idx = Some(i);
+                            }
+                        });
+                        ui.end_row();
                     }
                 });
-                ui.end_row();
-            }
-        });
 
-        if let Some(idx) = switch_to {
-            if *active_lab_idx != Some(idx) {
-                *lab_context_changed = true;
-            }
-            *active_lab_idx = Some(idx);
-            *go_topology = true;
-            *workspace_dirty = true;
-            *toast = Some(format!("Opened '{}'", saved_labs[idx].name));
-        }
-        if let Some(idx) = duplicate_idx {
-            let mut copy = saved_labs[idx].clone();
-            copy.id = unique_lab_id(saved_labs, &format!("{}-copy", copy.id));
-            copy.name = format!("{} (Copy)", copy.name);
-            copy.origin = LabOriginKind::Custom;
-            if copy.mode == LabMode::RealQemu {
-                copy.stop_all();
-            }
-            saved_labs.push(copy);
-            *workspace_dirty = true;
-            *toast = Some("Lab duplicated".to_string());
-        }
-        if let Some(idx) = delete_idx {
-            let deleted_active = *active_lab_idx == Some(idx);
-            let removed = saved_labs.remove(idx);
-            if saved_labs.is_empty() {
-                *active_lab_idx = None;
-            } else if let Some(cur) = *active_lab_idx {
-                if cur == idx {
-                    *active_lab_idx = Some(idx.min(saved_labs.len() - 1));
-                } else if cur > idx {
-                    *active_lab_idx = Some(cur - 1);
+                if let Some(idx) = switch_to {
+                    if *active_lab_idx != Some(idx) {
+                        *lab_context_changed = true;
+                    }
+                    *active_lab_idx = Some(idx);
+                    *go_topology = true;
+                    *workspace_dirty = true;
+                    *toast = Some(format!("Opened '{}'", saved_labs[idx].name));
                 }
-            }
-            if deleted_active {
-                *lab_context_changed = true;
-            }
-            *workspace_dirty = true;
-            *toast = Some(format!("Deleted lab '{}'", removed.name));
-        }
+                if let Some(idx) = duplicate_idx {
+                    let mut copy = saved_labs[idx].clone();
+                    copy.id = unique_lab_id(saved_labs, &format!("{}-copy", copy.id));
+                    copy.name = format!("{} (Copy)", copy.name);
+                    copy.origin = LabOriginKind::Custom;
+                    if copy.mode == LabMode::RealQemu {
+                        copy.stop_all();
+                    }
+                    saved_labs.push(copy);
+                    *workspace_dirty = true;
+                    *toast = Some("Lab duplicated".to_string());
+                }
+                if let Some(idx) = delete_idx {
+                    let deleted_active = *active_lab_idx == Some(idx);
+                    let removed = saved_labs.remove(idx);
+                    if saved_labs.is_empty() {
+                        *active_lab_idx = None;
+                    } else if let Some(cur) = *active_lab_idx {
+                        if cur == idx {
+                            *active_lab_idx = Some(idx.min(saved_labs.len() - 1));
+                        } else if cur > idx {
+                            *active_lab_idx = Some(cur - 1);
+                        }
+                    }
+                    if deleted_active {
+                        *lab_context_changed = true;
+                    }
+                    *workspace_dirty = true;
+                    *toast = Some(format!("Deleted lab '{}'", removed.name));
+                }
+            },
+        );
     });
 }
 
-/// Renders the Device Images & Host QEMU Hypervisor page (focused cleanly on real VM disk images).
+/// Renders the Device Images & Host Runtime page organized into calm, focused tabs.
 pub fn render_images_page(
     ui: &mut egui::Ui,
     p: &ThemePalette,
@@ -1506,382 +1771,487 @@ pub fn render_images_page(
     file_picker: &mut AsyncFilePicker,
     toast: &mut Option<String>,
 ) {
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        // 1. Live Host QEMU Hypervisor & Tools Card
-        card_frame(p).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(RichText::new("Host Virtualization & Tools").size(15.5).strong().color(p.fg));
-                    ui.label(RichText::new(&qemu.host.qemu_version).size(12.0).color(p.fg_dim));
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if qemu.host.qemu_bin.is_some() {
-                        let accel_col = if qemu.host.kvm_available { p.accent } else { p.warn };
-                        badge(
-                            ui,
-                            if qemu.host.kvm_available { "KVM Ready" } else { "TCG Mode" },
-                            accel_col,
-                            p.tint(accel_col, 28),
-                        );
-                    } else {
-                        badge(ui, "QEMU not found", p.danger, p.tint(p.danger, 28));
-                    }
-                    if let Some(term) = &qemu.host.detected_terminal {
-                        badge(ui, &format!("Terminal: {term}"), p.primary, p.tint(p.primary, 24));
-                    }
-                    if let Some(vnc) = &qemu.host.detected_vnc_viewer {
-                        badge(ui, &format!("Desktop: {vnc}"), p.info, p.tint(p.info, 24));
-                    }
-                    badge(
-                        ui,
-                        &format!("{} active VM(s)", qemu.running_count()),
-                        p.violet,
-                        p.tint(p.violet, 26),
-                    );
-                });
-            });
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(format!(
-                    "VM overlays folder: {}  ·  Shell: {}",
-                    qemu.host.data_dir.join("vms").display(),
-                    qemu.host.detected_shell,
-                ))
-                .size(11.5)
-                .color(p.fg_dim),
+    let hypervisor_val = if qemu.host.qemu_bin.is_none() {
+        "Not Found"
+    } else if qemu.host.kvm_available {
+        "KVM Ready"
+    } else {
+        "TCG Mode"
+    };
+    let hypervisor_col = if qemu.host.qemu_bin.is_none() {
+        p.danger
+    } else if qemu.host.kvm_available {
+        p.accent
+    } else {
+        p.warn
+    };
+    let docker_val = if docker.host.daemon_ready { "Ready" } else { "Offline" };
+    let docker_col = if docker.host.daemon_ready { p.accent } else { p.danger };
+    let active_total = qemu.running_count() + docker.running_count();
+    let built_templates = default_docker_profiles()
+        .iter()
+        .filter(|prof| docker.host.has_image(prof.image_tag))
+        .count();
+
+    page_scroll_container(ui, "images_page_scroll", |ui| {
+        page_header(
+            ui,
+            p,
+            "Device Images & Runtimes",
+            "Manage QEMU VM disk images, lightweight Docker device templates, and host virtualization.",
+            |ui| {
+                if action_button(ui, p, "Refresh Status", BtnKind::Neutral, false).clicked() {
+                    docker.host.refresh();
+                    *toast = Some("Refreshed host Docker & runtime status".to_string());
+                }
+            },
+        );
+
+        ui.columns(4, |cols| {
+            stat_tile(
+                &mut cols[0],
+                p,
+                "HYPERVISOR",
+                hypervisor_val,
+                Some(&qemu.host.qemu_version),
+                hypervisor_col,
+            );
+            stat_tile(
+                &mut cols[1],
+                p,
+                "VM DISK IMAGES",
+                &qemu.host.images.len().to_string(),
+                Some("Detected .qcow2 / .img"),
+                p.violet,
+            );
+            stat_tile(
+                &mut cols[2],
+                p,
+                "DOCKER ENGINE",
+                docker_val,
+                Some(&format!("{built_templates}/{} default templates", default_docker_profiles().len())),
+                docker_col,
+            );
+            stat_tile(
+                &mut cols[3],
+                p,
+                "ACTIVE RUNTIMES",
+                &active_total.to_string(),
+                Some(&format!("{} VM · {} Docker", qemu.running_count(), docker.running_count())),
+                p.info,
             );
         });
+        ui.add_space(SP_M);
 
-        ui.add_space(12.0);
-
-        // 2. Real Discovered QEMU Disk Images + Native Upload Picker!
-        card_frame(p).show(ui, |ui| {
-            ui.label(RichText::new("VM Disk Images (.qcow2 / .img)").size(15.0).strong().color(p.fg));
-            ui.label(
-                RichText::new("Click the file box below to select a disk image from your laptop.")
-                    .size(12.0)
-                    .color(p.fg_dim),
-            );
-            ui.add_space(8.0);
-
-            ui.horizontal_wrapped(|ui| {
-                let display_path = if file_picker.active {
-                    "Opening file browser…".to_string()
-                } else if custom_img.path.trim().is_empty() {
-                    "Click here to choose a .qcow2 / .img file…".to_string()
-                } else {
-                    custom_img.path.clone()
-                };
-
-                let picker_btn = egui::Button::new(
-                    RichText::new(display_path)
-                        .size(12.0)
-                        .color(if custom_img.path.is_empty() { p.fg_dim } else { p.fg }),
-                )
-                .fill(p.surface_2)
-                .stroke(Stroke::new(1.0_f32, p.border_strong))
-                .corner_radius(CornerRadius::same(7))
-                .min_size(egui::vec2(340.0, 28.0));
-
-                if ui
-                    .add(picker_btn)
-                    .on_hover_text("Click to open file chooser")
-                    .clicked()
-                {
-                    if let Err(e) = file_picker.open(FilePickerContext::ImagesPage) {
-                        *toast = Some(e);
-                    }
-                }
-
-                if subtle_button(ui, p, "Browse…", file_picker.active).clicked() {
-                    if let Err(e) = file_picker.open(FilePickerContext::ImagesPage) {
-                        *toast = Some(e);
-                    }
-                }
-
-                egui::ComboBox::from_id_salt("custom_img_kind")
-                    .selected_text(custom_img.kind.label())
-                    .show_ui(ui, |ui| {
-                        for &k in &[
-                            NodeKind::Router,
-                            NodeKind::Switch,
-                            NodeKind::Firewall,
-                            NodeKind::WifiAp,
-                            NodeKind::Server,
-                            NodeKind::Pc,
-                            NodeKind::Printer,
-                            NodeKind::Nas,
-                            NodeKind::IpCamera,
-                            NodeKind::IpPhone,
-                            NodeKind::Fingerprint,
-                        ] {
-                            ui.selectable_value(&mut custom_img.kind, k, k.label());
-                        }
-                    });
-
-                if primary_button(ui, p, "+ Add Image").clicked() {
-                    if custom_img.path.trim().is_empty() {
-                        if let Err(e) = file_picker.open(FilePickerContext::ImagesPage) {
-                            *toast = Some(e);
-                        }
-                    } else {
-                        match qemu.host.add_custom_image(&custom_img.path, custom_img.kind) {
-                            Ok(added) => {
-                                custom_img.path.clear();
-                                *toast = Some(format!("Added '{}' ({})", added.label, added.kind.label()));
-                            }
-                            Err(e) => {
-                                *toast = Some(e);
-                            }
-                        }
-                    }
-                }
-            });
-
-            ui.add_space(10.0);
-            if qemu.host.images.is_empty() {
-                ui.label(RichText::new("No disk images found yet. Click the file box above to add one.").color(p.warn));
-            } else {
-                egui::Grid::new("qemu_real_images_tbl").striped(true).spacing([18.0, 7.0]).show(ui, |ui| {
-                    for h in ["Icon", "Image", "Category", "Included Tools", "Default Specs", "Size"] {
-                        ui.label(RichText::new(h).strong().size(12.0).color(p.fg_dim));
-                    }
-                    ui.end_row();
-                    for img in &qemu.host.images {
-                        let (r, _) = ui.allocate_exact_size(egui::vec2(36.0, 26.0), egui::Sense::hover());
-                        draw_device_symbol(ui.painter(), img.kind, r, p);
-                        ui.label(RichText::new(&img.label).strong());
-                        badge(ui, img.kind.label(), p.primary, p.tint(p.primary, 24));
-                        let tools_note = match img.kind {
-                            NodeKind::WifiAp => "RF Heatmap · Walls · Walk Mode · Antenna",
-                            NodeKind::Pc => "Desktop GUI · Nmap Scanner · Walk Mode",
-                            NodeKind::Router => "Terminal · WinBox · SSH · Nmap Scanner",
-                            NodeKind::Firewall => "Terminal · Web UI · Nmap Firewall Probe",
-                            NodeKind::Server => "Terminal · SSH · Nmap Scanner",
-                            NodeKind::Switch => "Terminal · L2 Switching · Packet Capture",
-                            _ => "Terminal · Network Lab",
-                        };
-                        ui.label(RichText::new(tools_note).size(11.0).color(p.fg_muted));
-                        ui.label(
-                            RichText::new(format!("{}M · {} vCPU", img.recommended_ram_mb, img.recommended_cpus))
-                                .monospace()
-                                .size(11.0)
-                                .color(p.fg_dim),
-                        );
-                        ui.label(format!("{} MB", img.size_mb));
-                        ui.end_row();
-                    }
-                });
-            }
-            ui.add_space(10.0);
-            ui.label(
-                RichText::new("Built-in zero-image devices (ready out of the box): Virtual Switch, Office IT (Printer, NAS, CCTV, IP Phone, Attendance), and FTTH Optical (OLT + GPON CLI, Splitter, ONU, OTDR).")
-                    .size(11.5)
-                    .color(p.fg_dim),
-            );
-        });
-
-        ui.add_space(12.0);
-
-        // 3. Lightweight Docker Container Images + Built-in Realistic Default Device Templates
-        card_frame(p).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new("Docker Container Images (Lightweight Runtime)")
-                            .size(15.0)
-                            .strong()
-                            .color(p.fg),
-                    );
-                    ui.label(
-                        RichText::new("Build realistic built-in device images (Printer, NAS, Server, PC), pull any Docker Hub image, or import a .tar archive.")
-                            .size(12.0)
-                            .color(p.fg_dim),
-                    );
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if subtle_button(ui, p, "Refresh", false).clicked() {
-                        docker.host.refresh();
-                    }
-                    if docker.host.daemon_ready {
-                        soft_badge(ui, p, &docker.host.version_label, p.accent);
-                    } else {
-                        soft_badge(ui, p, &docker.host.version_label, p.danger);
-                    }
-                    soft_badge(ui, p, &format!("{} active container(s)", docker.running_count()), p.info);
-                });
-            });
-
-            if let Some(err) = &docker.host.daemon_error {
-                ui.add_space(6.0);
-                ui.label(RichText::new(err).size(11.5).color(p.readable_accent(p.warn)));
-            }
-
-            ui.add_space(10.0);
-            ui.label(
-                RichText::new("BUILT-IN REALISTIC LAB-ING DOCKER TEMPLATES")
-                    .size(10.5)
-                    .strong()
-                    .color(p.fg_dim),
-            );
-            ui.add_space(4.0);
-            egui::Grid::new("docker_default_templates_tbl")
-                .striped(true)
-                .spacing([16.0, 7.0])
+        // Keep live Docker pull/build progress visible across all tabs
+        if docker.image_op.active {
+            egui::Frame::new()
+                .fill(p.term_bg)
+                .stroke(Stroke::new(1.0_f32, p.info))
+                .corner_radius(CornerRadius::same(9))
+                .inner_margin(Margin::same(12))
                 .show(ui, |ui| {
-                    for h in ["Device", "Image Tag", "Real Services Inside", "Status", "Action"] {
-                        ui.label(RichText::new(h).strong().size(12.0).color(p.fg_dim));
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(&docker.image_op.label)
+                                .strong()
+                                .color(p.readable_accent(p.info)),
+                        );
+                    });
+                    ui.add_space(SP_XS);
+                    for line in docker.image_op.recent_logs().iter().rev().take(4).rev() {
+                        ui.label(RichText::new(line).monospace().size(11.0).color(p.term_fg));
                     }
-                    ui.end_row();
-                    for prof in default_docker_profiles() {
-                        let installed = docker.host.has_image(prof.image_tag);
-                        ui.label(RichText::new(prof.kind.label()).strong())
-                            .on_hover_text(prof.display_name);
-                        ui.label(RichText::new(prof.image_tag).monospace().color(p.readable_accent(p.primary)));
-                        ui.label(RichText::new(prof.short_desc).size(11.0).color(p.fg_muted));
-                        if installed {
-                            soft_badge(ui, p, "Ready", p.accent);
-                        } else {
-                            soft_badge(ui, p, "Not Built", p.warn);
-                        }
-                        let btn_lbl = if installed { "Rebuild" } else { "Build Default" };
-                        let can_build = docker.host.daemon_ready && !docker.image_op.active;
-                        ui.add_enabled_ui(can_build, |ui| {
-                            if subtle_button(ui, p, btn_lbl, !installed).clicked() {
-                                if let Some(bin) = docker.host.docker_bin.clone() {
-                                    if let Err(e) = docker.image_op.start_build_default(
-                                        bin,
-                                        docker.host.data_dir.clone(),
-                                        prof.kind,
-                                    ) {
+                });
+            ui.add_space(SP_M);
+        }
+
+        segmented_tabs(
+            ui,
+            p,
+            &mut custom_img.tab,
+            &[
+                (ImagesTab::VmDisks, "VM Disk Images (QEMU)"),
+                (ImagesTab::Docker, "Docker Templates & Registry"),
+                (ImagesTab::HostRuntime, "Host Runtime Details"),
+            ],
+        );
+        ui.add_space(SP_M);
+
+        match custom_img.tab {
+            ImagesTab::VmDisks => {
+                page_section_card(
+                    ui,
+                    p,
+                    "Add VM Disk Image (.qcow2 / .img)",
+                    Some("Register a local RouterOS, OpenWrt, Ubuntu, or Firewall disk image from your computer."),
+                    |_| {},
+                    |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let display_path = if file_picker.active {
+                                "Opening file browser...".to_string()
+                            } else if custom_img.path.trim().is_empty() {
+                                "Click here to choose a .qcow2 / .img file...".to_string()
+                            } else {
+                                custom_img.path.clone()
+                            };
+
+                            let picker_btn = egui::Button::new(
+                                RichText::new(display_path)
+                                    .size(12.0)
+                                    .color(if custom_img.path.is_empty() { p.fg_dim } else { p.fg }),
+                            )
+                            .fill(p.surface_2)
+                            .stroke(Stroke::new(1.0_f32, p.border_strong))
+                            .corner_radius(CornerRadius::same(7))
+                            .min_size(egui::vec2(340.0, 28.0));
+
+                            if ui.add(picker_btn).on_hover_text("Click to open file chooser").clicked() {
+                                if let Err(e) = file_picker.open(FilePickerContext::ImagesPage) {
+                                    *toast = Some(e);
+                                }
+                            }
+
+                            if action_button(ui, p, "Browse...", BtnKind::Neutral, false).clicked() {
+                                if let Err(e) = file_picker.open(FilePickerContext::ImagesPage) {
+                                    *toast = Some(e);
+                                }
+                            }
+
+                            egui::ComboBox::from_id_salt("custom_img_kind")
+                                .selected_text(custom_img.kind.label())
+                                .show_ui(ui, |ui| {
+                                    for &k in &[
+                                        NodeKind::Router,
+                                        NodeKind::Switch,
+                                        NodeKind::Firewall,
+                                        NodeKind::WifiAp,
+                                        NodeKind::Server,
+                                        NodeKind::Pc,
+                                        NodeKind::Printer,
+                                        NodeKind::Nas,
+                                        NodeKind::IpCamera,
+                                        NodeKind::IpPhone,
+                                        NodeKind::Fingerprint,
+                                    ] {
+                                        ui.selectable_value(&mut custom_img.kind, k, k.label());
+                                    }
+                                });
+
+                            if primary_button(ui, p, "+ Add Image").clicked() {
+                                if custom_img.path.trim().is_empty() {
+                                    if let Err(e) = file_picker.open(FilePickerContext::ImagesPage) {
                                         *toast = Some(e);
+                                    }
+                                } else {
+                                    match qemu.host.add_custom_image(&custom_img.path, custom_img.kind) {
+                                        Ok(added) => {
+                                            custom_img.path.clear();
+                                            *toast = Some(format!("Added '{}' ({})", added.label, added.kind.label()));
+                                        }
+                                        Err(e) => *toast = Some(e),
                                     }
                                 }
                             }
                         });
-                        ui.end_row();
-                    }
-                });
-
-            ui.add_space(10.0);
-            ui.label(
-                RichText::new("PULL FROM REGISTRY OR IMPORT LOCAL .TAR ARCHIVE")
-                    .size(10.5)
-                    .strong()
-                    .color(p.fg_dim),
-            );
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut custom_img.docker_pull_ref)
-                        .hint_text("e.g. nginx:alpine, ubuntu:24.04, frrouting/frr:latest")
-                        .desired_width(310.0),
+                    },
                 );
-                let can_op = docker.host.daemon_ready && !docker.image_op.active;
-                ui.add_enabled_ui(can_op, |ui| {
-                    if primary_button(ui, p, "Pull Image").clicked() {
-                        if let Some(bin) = docker.host.docker_bin.clone() {
-                            let ref_str = custom_img.docker_pull_ref.clone();
-                            match docker.image_op.start_pull(bin, &ref_str, None) {
-                                Ok(()) => custom_img.docker_pull_ref.clear(),
-                                Err(e) => *toast = Some(e),
-                            }
-                        }
-                    }
-                    if subtle_button(ui, p, "Upload / Import .tar…", file_picker.active).clicked() {
-                        if let Err(e) = file_picker.open(FilePickerContext::DockerTarImagesPage) {
-                            *toast = Some(e);
-                        }
-                    }
-                });
-            });
 
-            if docker.image_op.active {
-                ui.add_space(8.0);
-                egui::Frame::new()
-                    .fill(p.term_bg)
-                    .stroke(Stroke::new(1.0_f32, p.info))
-                    .corner_radius(CornerRadius::same(7))
-                    .inner_margin(Margin::same(9))
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(
-                                RichText::new(&docker.image_op.label)
-                                    .strong()
-                                    .color(p.readable_accent(p.info)),
+                ui.add_space(SP_M);
+
+                page_section_card(
+                    ui,
+                    p,
+                    "Installed VM Disk Images",
+                    Some("Images available immediately when adding Real QEMU nodes on the canvas."),
+                    |ui| {
+                        soft_badge(ui, p, &format!("{} image(s)", qemu.host.images.len()), p.violet);
+                    },
+                    |ui| {
+                        if qemu.host.images.is_empty() {
+                            empty_hint(
+                                ui,
+                                p,
+                                "No VM disk images registered yet",
+                                "Use 'Browse...' above to add a .qcow2 or .img disk image (RouterOS CHR, OpenWrt, Ubuntu, etc.).",
                             );
-                        });
-                        for line in docker.image_op.recent_logs().iter().rev().take(4).rev() {
-                            ui.label(RichText::new(line).monospace().size(10.5).color(p.term_fg));
-                        }
-                    });
-            }
-
-            ui.add_space(10.0);
-            ui.label(
-                RichText::new("SUGGESTED LAB IMAGES")
-                    .size(10.5)
-                    .strong()
-                    .color(p.fg_dim),
-            );
-            ui.add_space(4.0);
-            let suggested_all: &[(&str, &str)] = &[
-                ("nginx:alpine", "Web Server (Nginx, ~43 MB)"),
-                ("frrouting/frr:latest", "FRRouting (OSPF / BGP / RIP)"),
-                ("dperson/samba:latest", "Upstream Samba File Server"),
-                ("nicolaka/netshoot:latest", "Netshoot Network Troubleshooting"),
-                ("alpine:latest", "Minimal Alpine Linux (~8 MB)"),
-                ("ubuntu:24.04", "Ubuntu 24.04 LTS Base (~78 MB)"),
-            ];
-            let can_pull = docker.host.daemon_ready && !docker.image_op.active;
-            egui::Grid::new("suggested_docker_imgs_tbl")
-                .striped(true)
-                .spacing([18.0, 6.0])
-                .show(ui, |ui| {
-                    for h in ["Image", "Description", "Status", "Action"] {
-                        ui.label(RichText::new(h).strong().size(11.5).color(p.fg_dim));
-                    }
-                    ui.end_row();
-                    for (img_ref, desc) in suggested_all {
-                        let ready = docker.host.has_image(img_ref);
-                        ui.label(RichText::new(*img_ref).monospace().size(11.5));
-                        ui.label(RichText::new(*desc).size(11.0).color(p.fg_muted));
-                        if ready {
-                            soft_badge(ui, p, "Ready", p.accent);
-                            ui.label(RichText::new("Installed").size(11.0).color(p.fg_dim));
                         } else {
-                            soft_badge(ui, p, "Not Pulled", p.fg_dim);
-                            ui.add_enabled_ui(can_pull, |ui| {
-                                if subtle_button(ui, p, "Pull", false).clicked() {
+                            egui::Grid::new("qemu_real_images_tbl")
+                                .striped(true)
+                                .spacing([18.0, 8.0])
+                                .show(ui, |ui| {
+                                    table_header_row(
+                                        ui,
+                                        p,
+                                        &["Icon", "Image", "Category", "Included Tools", "Default Specs", "Size"],
+                                    );
+                                    for img in &qemu.host.images {
+                                        let (r, _) = ui.allocate_exact_size(egui::vec2(36.0, 26.0), egui::Sense::hover());
+                                        draw_device_symbol(ui.painter(), img.kind, r, p);
+                                        ui.label(RichText::new(&img.label).strong().color(p.fg));
+                                        soft_badge(ui, p, img.kind.label(), p.primary);
+                                        let tools_note = match img.kind {
+                                            NodeKind::WifiAp => "RF Heatmap · Walls · Walk Mode · Antenna",
+                                            NodeKind::Pc => "Desktop GUI · Nmap Scanner · Walk Mode",
+                                            NodeKind::Router => "Terminal · WinBox · SSH · Nmap Scanner",
+                                            NodeKind::Firewall => "Terminal · Web UI · Nmap Firewall Probe",
+                                            NodeKind::Server => "Terminal · SSH · Nmap Scanner",
+                                            NodeKind::Switch => "Terminal · L2 Switching · Packet Capture",
+                                            _ => "Terminal · Network Lab",
+                                        };
+                                        ui.label(RichText::new(tools_note).size(11.5).color(p.fg_muted));
+                                        ui.label(
+                                            RichText::new(format!("{} MB · {} vCPU", img.recommended_ram_mb, img.recommended_cpus))
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(p.fg_dim),
+                                        );
+                                        ui.label(RichText::new(format!("{} MB", img.size_mb)).monospace().size(11.5));
+                                        ui.end_row();
+                                    }
+                                });
+                        }
+                    },
+                );
+
+                ui.add_space(SP_M);
+                notice_banner(
+                    ui,
+                    p,
+                    "Built-in zero-image devices (ready out of the box): Virtual Switch, Office IT (Printer, NAS, CCTV, IP Phone, Attendance), and FTTH Optical (OLT + GPON CLI, Splitter, ONU, OTDR).",
+                    p.info,
+                );
+            }
+            ImagesTab::Docker => {
+                if let Some(err) = &docker.host.daemon_error {
+                    notice_banner(ui, p, err, p.warn);
+                    ui.add_space(SP_M);
+                }
+
+                page_section_card(
+                    ui,
+                    p,
+                    "Built-in Realistic Lab-ing Docker Templates",
+                    Some("Alpine-based lightweight containers preconfigured with real network services (JetDirect/CUPS, Samba/WebDAV, Nginx/SSH, Workstation)."),
+                    |ui| {
+                        soft_badge(ui, p, &docker.host.version_label, docker_col);
+                    },
+                    |ui| {
+                        egui::Grid::new("docker_default_templates_tbl")
+                            .striped(true)
+                            .spacing([18.0, 8.0])
+                            .show(ui, |ui| {
+                                table_header_row(
+                                    ui,
+                                    p,
+                                    &["Device", "Image Tag", "Real Services Inside", "Status", "Action"],
+                                );
+                                for prof in default_docker_profiles() {
+                                    let installed = docker.host.has_image(prof.image_tag);
+                                    ui.label(RichText::new(prof.kind.label()).strong().color(p.fg))
+                                        .on_hover_text(prof.display_name);
+                                    ui.label(
+                                        RichText::new(prof.image_tag)
+                                            .monospace()
+                                            .color(p.readable_accent(p.primary)),
+                                    );
+                                    ui.label(RichText::new(prof.short_desc).size(11.5).color(p.fg_muted));
+                                    if installed {
+                                        status_dot_pill(ui, p, "Ready", p.accent, true);
+                                    } else {
+                                        status_dot_pill(ui, p, "Not Built", p.warn, false);
+                                    }
+                                    let btn_lbl = if installed { "Rebuild" } else { "Build Default" };
+                                    let can_build = docker.host.daemon_ready && !docker.image_op.active;
+                                    ui.add_enabled_ui(can_build, |ui| {
+                                        let kind = if installed { BtnKind::Ghost } else { BtnKind::Primary };
+                                        if action_button(ui, p, btn_lbl, kind, false).clicked() {
+                                            if let Some(bin) = docker.host.docker_bin.clone() {
+                                                if let Err(e) = docker.image_op.start_build_default(
+                                                    bin,
+                                                    docker.host.data_dir.clone(),
+                                                    prof.kind,
+                                                ) {
+                                                    *toast = Some(e);
+                                                }
+                                            }
+                                        }
+                                    });
+                                    ui.end_row();
+                                }
+                            });
+                    },
+                );
+
+                ui.add_space(SP_M);
+
+                page_section_card(
+                    ui,
+                    p,
+                    "Pull from Registry or Import Local .tar",
+                    Some("Pull any container image from Docker Hub or load an offline saved archive."),
+                    |_| {},
+                    |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut custom_img.docker_pull_ref)
+                                    .hint_text("e.g. nginx:alpine, ubuntu:24.04, frrouting/frr:latest")
+                                    .desired_width(340.0),
+                            );
+                            let can_op = docker.host.daemon_ready && !docker.image_op.active;
+                            ui.add_enabled_ui(can_op, |ui| {
+                                if primary_button(ui, p, "Pull Image").clicked() {
                                     if let Some(bin) = docker.host.docker_bin.clone() {
-                                        if let Err(e) = docker.image_op.start_pull(bin, img_ref, None) {
-                                            *toast = Some(e);
+                                        let ref_str = custom_img.docker_pull_ref.clone();
+                                        match docker.image_op.start_pull(bin, &ref_str, None) {
+                                            Ok(()) => custom_img.docker_pull_ref.clear(),
+                                            Err(e) => *toast = Some(e),
                                         }
                                     }
                                 }
+                                if action_button(ui, p, "Upload / Import .tar...", BtnKind::Neutral, false).clicked() {
+                                    if let Err(e) = file_picker.open(FilePickerContext::DockerTarImagesPage) {
+                                        *toast = Some(e);
+                                    }
+                                }
                             });
-                        }
-                        ui.end_row();
-                    }
-                    for custom_ref in &docker.host.custom_images {
-                        if suggested_all.iter().any(|(s, _)| *s == custom_ref.as_str()) {
-                            continue;
-                        }
-                        let ready = docker.host.has_image(custom_ref);
-                        ui.label(RichText::new(custom_ref).monospace().size(11.5));
-                        ui.label(RichText::new("Added via Lab-ing").size(11.0).color(p.fg_muted));
-                        if ready {
-                            soft_badge(ui, p, "Ready", p.accent);
-                        } else {
-                            soft_badge(ui, p, "Missing", p.warn);
-                        }
-                        ui.label("");
-                        ui.end_row();
-                    }
+                        });
+                    },
+                );
+
+                ui.add_space(SP_M);
+
+                page_section_card(
+                    ui,
+                    p,
+                    "Suggested Lab Images",
+                    Some("Curated networking and server containers relevant to lab topologies."),
+                    |_| {},
+                    |ui| {
+                        let suggested_all: &[(&str, &str)] = &[
+                            ("nginx:alpine", "Web Server (Nginx, ~43 MB)"),
+                            ("frrouting/frr:latest", "FRRouting (OSPF / BGP / RIP)"),
+                            ("dperson/samba:latest", "Upstream Samba File Server"),
+                            ("nicolaka/netshoot:latest", "Netshoot Network Troubleshooting"),
+                            ("alpine:latest", "Minimal Alpine Linux (~8 MB)"),
+                            ("ubuntu:24.04", "Ubuntu 24.04 LTS Base (~78 MB)"),
+                        ];
+                        let can_pull = docker.host.daemon_ready && !docker.image_op.active;
+                        egui::Grid::new("suggested_docker_imgs_tbl")
+                            .striped(true)
+                            .spacing([20.0, 7.0])
+                            .show(ui, |ui| {
+                                table_header_row(ui, p, &["Image", "Description", "Status", "Action"]);
+                                for (img_ref, desc) in suggested_all {
+                                    let ready = docker.host.has_image(img_ref);
+                                    ui.label(RichText::new(*img_ref).monospace().size(12.0).color(p.fg));
+                                    ui.label(RichText::new(*desc).size(11.5).color(p.fg_muted));
+                                    if ready {
+                                        status_dot_pill(ui, p, "Ready", p.accent, true);
+                                        ui.label(RichText::new("Installed").size(11.5).color(p.fg_dim));
+                                    } else {
+                                        status_dot_pill(ui, p, "Not Pulled", p.fg_dim, false);
+                                        ui.add_enabled_ui(can_pull, |ui| {
+                                            if action_button(ui, p, "Pull", BtnKind::Neutral, false).clicked() {
+                                                if let Some(bin) = docker.host.docker_bin.clone() {
+                                                    if let Err(e) = docker.image_op.start_pull(bin, img_ref, None) {
+                                                        *toast = Some(e);
+                                                    }
+                                                }
+                                            }
+                                        });
+                                    }
+                                    ui.end_row();
+                                }
+                                for custom_ref in &docker.host.custom_images {
+                                    if suggested_all.iter().any(|(s, _)| *s == custom_ref.as_str()) {
+                                        continue;
+                                    }
+                                    let ready = docker.host.has_image(custom_ref);
+                                    ui.label(RichText::new(custom_ref).monospace().size(12.0).color(p.fg));
+                                    ui.label(RichText::new("Added via Lab-ing").size(11.5).color(p.fg_muted));
+                                    if ready {
+                                        status_dot_pill(ui, p, "Ready", p.accent, true);
+                                    } else {
+                                        status_dot_pill(ui, p, "Missing", p.warn, true);
+                                    }
+                                    ui.label(RichText::new("—").color(p.fg_dim));
+                                    ui.end_row();
+                                }
+                            });
+                    },
+                );
+            }
+            ImagesTab::HostRuntime => {
+                let overlays_dir = qemu.host.data_dir.join("vms").display().to_string();
+                let term_name = qemu.host.detected_terminal.as_deref().unwrap_or("Not detected");
+                let vnc_name = qemu.host.detected_vnc_viewer.as_deref().unwrap_or("Not detected");
+
+                ui.columns(2, |cols| {
+                    page_section_card(
+                        &mut cols[0],
+                        p,
+                        "QEMU / KVM Hypervisor",
+                        Some("Detected virtualization capabilities on this machine."),
+                        |ui| {
+                            status_dot_pill(ui, p, hypervisor_val, hypervisor_col, qemu.host.qemu_bin.is_some());
+                        },
+                        |ui| {
+                            kv_grid(ui, "host_qemu_kv", |ui| {
+                                kv_row(ui, p, "Version", RichText::new(&qemu.host.qemu_version).size(12.0).color(p.fg));
+                                kv_row(
+                                    ui,
+                                    p,
+                                    "Acceleration",
+                                    RichText::new(qemu.host.accel_label())
+                                        .monospace()
+                                        .strong()
+                                        .color(p.readable_accent(hypervisor_col)),
+                                );
+                                kv_row(
+                                    ui,
+                                    p,
+                                    "Running VMs",
+                                    RichText::new(qemu.running_count().to_string()).monospace().color(p.fg),
+                                );
+                            });
+                            ui.add_space(SP_S);
+                            ui.label(RichText::new("VM OVERLAYS FOLDER").size(10.0).strong().color(p.fg_dim));
+                            ui.add_space(SP_XS);
+                            if copy_chip(ui, p, &overlays_dir, p.violet) {
+                                *toast = Some("Copied VM overlays path".to_string());
+                            }
+                        },
+                    );
+
+                    page_section_card(
+                        &mut cols[1],
+                        p,
+                        "Docker & Desktop Integrations",
+                        Some("External runtime daemons and native viewers discovered automatically."),
+                        |ui| {
+                            status_dot_pill(ui, p, docker_val, docker_col, docker.host.daemon_ready);
+                        },
+                        |ui| {
+                            kv_grid(ui, "host_tools_kv", |ui| {
+                                kv_row(ui, p, "Docker Engine", RichText::new(&docker.host.version_label).size(12.0).color(p.fg));
+                                kv_row(
+                                    ui,
+                                    p,
+                                    "Active Containers",
+                                    RichText::new(docker.running_count().to_string()).monospace().color(p.fg),
+                                );
+                                kv_row(ui, p, "Native Terminal", RichText::new(term_name).monospace().color(p.fg));
+                                kv_row(ui, p, "Default Shell", RichText::new(&qemu.host.detected_shell).monospace().color(p.fg));
+                                kv_row(ui, p, "Desktop Viewer", RichText::new(vnc_name).monospace().color(p.fg));
+                            });
+                        },
+                    );
                 });
-        });
+            }
+        }
     });
 }
 
@@ -1897,69 +2267,121 @@ pub fn render_snapshots_page(
     workspace_dirty: &mut bool,
     toast: &mut Option<String>,
 ) {
-    card_frame(p).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(RichText::new("Lab Snapshots & Restore Points").size(15.5).strong().color(p.fg));
-                ui.label(
-                    RichText::new("Save a complete checkpoint of every node, cable, IP address, and route — revert anytime with one click.")
-                        .size(12.0)
-                        .color(p.fg_dim),
-                );
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if active_lab.is_some() && primary_button(ui, p, "+ Take Snapshot").clicked() {
+    let has_active_lab = active_lab.is_some();
+    let active_lab_name = active_lab
+        .as_deref()
+        .map(|l| l.name.clone())
+        .unwrap_or_else(|| "None".to_string());
+    let latest_ts = snapshots
+        .last()
+        .map(|s| s.timestamp.clone())
+        .unwrap_or_else(|| "—".to_string());
+
+    page_scroll_container(ui, "snapshots_page_scroll", |ui| {
+        page_header(
+            ui,
+            p,
+            "Snapshots & Restore Points",
+            "Save complete checkpoints of nodes, cables, IP addresses, and routing — revert anytime with one click.",
+            |ui| {
+                if has_active_lab && primary_button(ui, p, "+ Take Snapshot").clicked() {
                     *take_snap_now = true;
                 }
-            });
-        });
-        ui.separator();
+            },
+        );
 
-        if snapshots.is_empty() {
-            ui.label(RichText::new("No snapshots saved in this account yet. Open a lab and click '+ Snapshot' to create a checkpoint.").color(p.fg_dim));
-        } else {
-            let mut restore_idx: Option<usize> = None;
-            let mut delete_idx: Option<usize> = None;
-            egui::Grid::new("snap_tbl").striped(true).spacing([20.0, 8.0]).show(ui, |ui| {
-                for h in ["#", "Checkpoint Name", "Saved At", "Topology", "Actions"] {
-                    ui.label(RichText::new(h).strong().size(12.0).color(p.fg_dim));
-                }
-                ui.end_row();
-                for (i, s) in snapshots.iter().enumerate() {
-                    ui.label(RichText::new(format!("#{}", s.id)).monospace());
-                    ui.label(RichText::new(&s.name).strong());
-                    ui.label(RichText::new(&s.timestamp).monospace().color(p.fg_dim));
-                    ui.label(format!(
-                        "{} nodes · {} links",
-                        s.lab_state.nodes.len(),
-                        s.lab_state.links.len()
-                    ));
-                    ui.horizontal(|ui| {
-                        if active_lab.is_some() && primary_button(ui, p, "Restore").clicked() {
-                            restore_idx = Some(i);
-                        }
-                        if subtle_button(ui, p, "Delete", false).clicked() {
-                            delete_idx = Some(i);
+        ui.columns(3, |cols| {
+            stat_tile(
+                &mut cols[0],
+                p,
+                "SAVED CHECKPOINTS",
+                &snapshots.len().to_string(),
+                Some("Stored in this account"),
+                p.primary,
+            );
+            stat_tile(
+                &mut cols[1],
+                p,
+                "ACTIVE LAB",
+                &active_lab_name,
+                Some(if has_active_lab { "Ready to snapshot or restore" } else { "Open a lab first" }),
+                if has_active_lab { p.accent } else { p.fg_dim },
+            );
+            stat_tile(
+                &mut cols[2],
+                p,
+                "LATEST CHECKPOINT",
+                &latest_ts,
+                Some("Most recent backup"),
+                p.info,
+            );
+        });
+        ui.add_space(SP_M);
+
+        page_section_card(
+            ui,
+            p,
+            "Restore Points",
+            Some("Restoring replaces the active lab topology with the selected checkpoint."),
+            |_| {},
+            |ui| {
+                if snapshots.is_empty() {
+                    empty_hint(
+                        ui,
+                        p,
+                        "No snapshots saved yet",
+                        "Open a lab and click 'Save Checkpoint Snapshot' under Tools (or '+ Take Snapshot' above) to save a restore point.",
+                    );
+                } else {
+                    let mut restore_idx: Option<usize> = None;
+                    let mut delete_idx: Option<usize> = None;
+                    egui::Grid::new("snap_tbl").striped(true).spacing([20.0, 9.0]).show(ui, |ui| {
+                        table_header_row(ui, p, &["ID", "Checkpoint Name", "Mode", "Saved At", "Topology", "Actions"]);
+                        for (i, s) in snapshots.iter().enumerate() {
+                            ui.label(RichText::new(format!("#{}", s.id)).monospace().color(p.fg_dim));
+                            ui.label(RichText::new(&s.name).strong().color(p.fg));
+                            match s.lab_state.mode {
+                                LabMode::RealQemu => soft_badge(ui, p, "Real VM", p.violet),
+                                LabMode::Simulation => soft_badge(ui, p, "Simulation", p.info),
+                            }
+                            ui.label(RichText::new(&s.timestamp).monospace().size(11.5).color(p.fg_muted));
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} dev · {} cables",
+                                    s.lab_state.nodes.len(),
+                                    s.lab_state.links.len()
+                                ))
+                                .monospace()
+                                .size(11.5),
+                            );
+                            ui.horizontal(|ui| {
+                                if has_active_lab && primary_button(ui, p, "Restore").clicked() {
+                                    restore_idx = Some(i);
+                                }
+                                if action_button(ui, p, "Delete", BtnKind::Danger, false).clicked() {
+                                    delete_idx = Some(i);
+                                }
+                            });
+                            ui.end_row();
                         }
                     });
-                    ui.end_row();
+                    if let (Some(i), Some(lab)) = (restore_idx, active_lab) {
+                        *lab = snapshots[i].lab_state.clone();
+                        if lab.mode == LabMode::RealQemu {
+                            lab.stop_all();
+                        }
+                        *restored_snapshot = true;
+                        *workspace_dirty = true;
+                        *toast = Some(format!("Restored snapshot '{}'", snapshots[i].name));
+                    }
+                    if let Some(i) = delete_idx {
+                        let s = snapshots.remove(i);
+                        *workspace_dirty = true;
+                        *toast = Some(format!("Removed snapshot '{}'", s.name));
+                    }
                 }
-            });
-            if let (Some(i), Some(lab)) = (restore_idx, active_lab) {
-                *lab = snapshots[i].lab_state.clone();
-                if lab.mode == LabMode::RealQemu {
-                    lab.stop_all();
-                }
-                *restored_snapshot = true;
-                *workspace_dirty = true;
-                *toast = Some(format!("Restored snapshot '{}'", snapshots[i].name));
-            }
-            if let Some(i) = delete_idx {
-                let s = snapshots.remove(i);
-                *workspace_dirty = true;
-                *toast = Some(format!("Removed snapshot '{}'", s.name));
-            }
-        }
+            },
+        );
     });
 }
 
@@ -1971,41 +2393,159 @@ pub fn render_settings_page(
     grid_snap: &mut bool,
     show_flags: &mut CanvasShowFlags,
     qemu: &QemuRuntimeManager,
+    docker: &DockerRuntimeManager,
+    toast: &mut Option<String>,
 ) {
-    card_frame(p).show(ui, |ui| {
-        ui.label(RichText::new("Settings").size(15.5).strong().color(p.fg));
-        ui.add_space(10.0);
+    let data_dir_str = qemu.host.data_dir.display().to_string();
+    let term_name = qemu.host.detected_terminal.as_deref().unwrap_or("Not detected");
+    let vnc_name = qemu.host.detected_vnc_viewer.as_deref().unwrap_or("Not detected");
 
-        ui.label(RichText::new("Appearance").strong());
-        ui.horizontal(|ui| {
-            if subtle_button(ui, p, "☀ Day", *theme_mode == ThemeMode::Day).clicked() {
-                *theme_mode = ThemeMode::Day;
-            }
-            if subtle_button(ui, p, "🌙 Night", *theme_mode == ThemeMode::Night).clicked() {
-                *theme_mode = ThemeMode::Night;
-            }
-        });
-
-        ui.add_space(14.0);
-        ui.label(RichText::new("Laptop Integration (Real VM)").strong());
-        let term_name = qemu.host.detected_terminal.as_deref().unwrap_or("not detected");
-        let vnc_name = qemu.host.detected_vnc_viewer.as_deref().unwrap_or("not detected");
-        ui.label(
-            RichText::new(format!(
-                "Terminal: {term_name} ({})  ·  Desktop Viewer: {vnc_name}",
-                qemu.host.detected_shell
-            ))
-            .size(12.0)
-            .color(p.fg_dim),
+    page_scroll_container(ui, "settings_page_scroll", |ui| {
+        page_header(
+            ui,
+            p,
+            "Settings",
+            "Customize theme appearance, default canvas overlays, and verify host tool integrations.",
+            |_| {},
         );
 
-        ui.add_space(14.0);
-        ui.label(RichText::new("Canvas Defaults").strong());
-        ui.checkbox(grid_snap, "Snap dragged devices to grid");
-        ui.checkbox(&mut show_flags.ports, "Show port names");
-        ui.checkbox(&mut show_flags.ipv4, "Show IPv4 addresses");
-        ui.checkbox(&mut show_flags.subnets, "Show link subnets");
-        ui.checkbox(&mut show_flags.traffic_flow, "Animate traffic flow pulses");
+        ui.columns(2, |cols| {
+            // Left column: Appearance + Canvas Defaults
+            page_section_card(
+                &mut cols[0],
+                p,
+                "Appearance",
+                Some("Choose a color theme tuned for comfortable contrast."),
+                |_| {},
+                |ui| {
+                    ui.columns(2, |tcols| {
+                        for (idx, (mode, title, desc, bg_sw, surf_sw, acc_sw)) in [
+                            (
+                                ThemeMode::Day,
+                                "Day Mode",
+                                "Crisp slate & daylight surface",
+                                Color32::from_rgb(0xF8, 0xFA, 0xFC),
+                                Color32::from_rgb(0xFF, 0xFF, 0xFF),
+                                Color32::from_rgb(0x25, 0x63, 0xEB),
+                            ),
+                            (
+                                ThemeMode::Night,
+                                "Night Mode",
+                                "Deep low-glare studio dark",
+                                Color32::from_rgb(0x0B, 0x0F, 0x19),
+                                Color32::from_rgb(0x16, 0x1E, 0x2E),
+                                Color32::from_rgb(0x3B, 0x82, 0xF6),
+                            ),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            let selected = *theme_mode == mode;
+                            let border_col = if selected { p.primary } else { p.border_strong };
+                            let resp = egui::Frame::new()
+                                .fill(if selected {
+                                    p.tint(p.primary, if p.is_dark() { 36 } else { 20 })
+                                } else {
+                                    p.bg_elev_2
+                                })
+                                .stroke(Stroke::new(if selected { 1.6_f32 } else { 1.0_f32 }, border_col))
+                                .corner_radius(CornerRadius::same(9))
+                                .inner_margin(Margin::same(11))
+                                .show(&mut tcols[idx], |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    // Mini swatch bar
+                                    ui.horizontal(|ui| {
+                                        for sw in [bg_sw, surf_sw, acc_sw] {
+                                            let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 12.0), egui::Sense::hover());
+                                            ui.painter().rect_filled(r, CornerRadius::same(3), sw);
+                                            ui.painter().rect_stroke(
+                                                r,
+                                                CornerRadius::same(3),
+                                                Stroke::new(0.8_f32, p.border_strong),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                        }
+                                        if selected {
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                soft_badge(ui, p, "Active", p.primary);
+                                            });
+                                        }
+                                    });
+                                    ui.add_space(SP_S);
+                                    ui.label(RichText::new(title).strong().size(13.0).color(p.fg));
+                                    ui.label(RichText::new(desc).size(11.0).color(p.fg_dim));
+                                })
+                                .response
+                                .interact(egui::Sense::click());
+                            if resp.clicked() {
+                                *theme_mode = mode;
+                            }
+                        }
+                    });
+                },
+            );
+
+            cols[0].add_space(SP_M);
+
+            page_section_card(
+                &mut cols[0],
+                p,
+                "Canvas Defaults",
+                Some("Control which labels and animations appear on the topology canvas."),
+                |_| {},
+                |ui| {
+                    ui.checkbox(grid_snap, "Snap dragged devices and zones to grid");
+                    ui.add_space(SP_XS);
+                    ui.checkbox(&mut show_flags.ports, "Show port names (ether1, eth0, ...)") ;
+                    ui.checkbox(&mut show_flags.ipv4, "Show IPv4 addresses on ports");
+                    ui.checkbox(&mut show_flags.subnets, "Show inferred link subnets");
+                    ui.checkbox(&mut show_flags.cpu_ram, "Show CPU / RAM telemetry badges");
+                    ui.checkbox(&mut show_flags.traffic_flow, "Animate traffic flow pulses on active links");
+                    ui.checkbox(&mut show_flags.wifi_waves, "Animate Wi-Fi RF coverage waves");
+                },
+            );
+
+            // Right column: Laptop Integrations
+            page_section_card(
+                &mut cols[1],
+                p,
+                "Laptop Integrations",
+                Some("Automatically detected tools used for Real VM and Docker labs."),
+                |_| {},
+                |ui| {
+                    kv_grid(ui, "settings_integrations_kv", |ui| {
+                        kv_row(
+                            ui,
+                            p,
+                            "QEMU Acceleration",
+                            RichText::new(qemu.host.accel_label())
+                                .monospace()
+                                .strong()
+                                .color(p.readable_accent(if qemu.host.kvm_available { p.accent } else { p.warn })),
+                        );
+                        kv_row(ui, p, "QEMU Version", RichText::new(&qemu.host.qemu_version).size(12.0).color(p.fg));
+                        kv_row(
+                            ui,
+                            p,
+                            "Docker Engine",
+                            RichText::new(&docker.host.version_label)
+                                .size(12.0)
+                                .color(p.readable_accent(if docker.host.daemon_ready { p.accent } else { p.danger })),
+                        );
+                        kv_row(ui, p, "Terminal Emulator", RichText::new(term_name).monospace().color(p.fg));
+                        kv_row(ui, p, "Default Shell", RichText::new(&qemu.host.detected_shell).monospace().color(p.fg));
+                        kv_row(ui, p, "Desktop Viewer", RichText::new(vnc_name).monospace().color(p.fg));
+                    });
+
+                    ui.add_space(SP_M);
+                    ui.label(RichText::new("APP DATA DIRECTORY").size(10.0).strong().color(p.fg_dim));
+                    ui.add_space(SP_XS);
+                    if copy_chip(ui, p, &data_dir_str, p.info) {
+                        *toast = Some("Copied app data directory path".to_string());
+                    }
+                },
+            );
+        });
     });
 }
 
@@ -2093,7 +2633,7 @@ pub fn render_console_windows(
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     let prompt = console_prompt_for(&node_info.0, node_info.1);
-                    ui.label(RichText::new(&prompt).monospace().strong().color(p.primary));
+                    ui.label(RichText::new(&prompt).monospace().strong().color(p.readable_accent(p.primary)));
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut cons.input)
                             .font(egui::TextStyle::Monospace)
@@ -3416,7 +3956,7 @@ pub fn render_quick_config_modal(
 
             if let Some(err) = &modal.error {
                 ui.add_space(6.0);
-                ui.label(RichText::new(err).color(p.danger).size(12.0));
+                notice_banner(ui, p, err, p.danger);
             }
 
             ui.add_space(10.0);

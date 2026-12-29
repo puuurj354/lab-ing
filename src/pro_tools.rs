@@ -978,7 +978,7 @@ fn render_rf_world_window(
 
             ui.add_space(8.0);
             ui.label(
-                RichText::new("Tip: Right-click any Wi-Fi AP or PC → 'Walk Mode' to drag it across walls and watch live dBm + MCS speed update!")
+                RichText::new("Tip: Right-click any Wi-Fi AP or PC -> 'Walk Mode' to drag it across walls and watch live dBm + MCS speed update!")
                     .size(11.0)
                     .color(p.fg_dim),
             );
@@ -1164,10 +1164,10 @@ fn render_pon_status_window(
                 .collect();
 
             if relevant.is_empty() {
-                ui.label(RichText::new("No OLT → ONU optical path connected yet. Cable OLT → Splitter → ONU using Connect.").color(p.warn));
+                ui.label(RichText::new("No OLT -> ONU optical path connected yet. Cable OLT -> Splitter -> ONU using Connect.").color(p.warn));
             } else {
                 egui::Grid::new("pon_status_tbl").striped(true).spacing([12.0, 6.0]).show(ui, |ui| {
-                    ui.label(RichText::new("OLT → ONU").strong());
+                    ui.label(RichText::new("OLT -> ONU").strong());
                     ui.label(RichText::new("State").strong());
                     ui.label(RichText::new("ONU Rx (1490nm)").strong());
                     ui.label(RichText::new("OLT Rx (1310nm)").strong());
@@ -1175,7 +1175,7 @@ fn render_pon_status_window(
                     ui.label(RichText::new("Distance").strong());
                     ui.end_row();
                     for pt in relevant {
-                        ui.label(format!("{} → {}", pt.olt_name, pt.onu_name));
+                        ui.label(format!("{} -> {}", pt.olt_name, pt.onu_name));
                         let st_col = if pt.state_label.starts_with("Online") {
                             p.accent
                         } else if pt.state_label.starts_with("Marginal") {
@@ -1308,14 +1308,14 @@ fn render_pon_otdr_window(
                 }
                 let cur_onu = pro
                     .pon_otdr_onu_id
-                    .and_then(|id| paths.iter().find(|pt| pt.onu_id == id).map(|pt| format!("{} → {}", pt.olt_name, pt.onu_name)))
+                    .and_then(|id| paths.iter().find(|pt| pt.onu_id == id).map(|pt| format!("{} -> {}", pt.olt_name, pt.onu_name)))
                     .unwrap_or_else(|| "No PON path".to_string());
                 egui::ComboBox::from_id_salt("otdr_onu_sel")
                     .selected_text(cur_onu)
                     .width(180.0)
                     .show_ui(ui, |ui| {
                         for pt in &paths {
-                            ui.selectable_value(&mut pro.pon_otdr_onu_id, Some(pt.onu_id), format!("{} → {}", pt.olt_name, pt.onu_name));
+                            ui.selectable_value(&mut pro.pon_otdr_onu_id, Some(pt.onu_id), format!("{} -> {}", pt.olt_name, pt.onu_name));
                         }
                     });
 
@@ -1346,7 +1346,7 @@ fn render_pon_otdr_window(
                 .and_then(|id| paths.iter().find(|pt| pt.onu_id == id))
                 .or_else(|| paths.first())
             else {
-                ui.label(RichText::new("Connect an FTTH OLT → Splitter → FTTH ONU with fiber cables to run an OTDR trace.").color(p.warn));
+                ui.label(RichText::new("Connect an FTTH OLT -> Splitter -> FTTH ONU with fiber cables to run an OTDR trace.").color(p.warn));
                 return;
             };
 

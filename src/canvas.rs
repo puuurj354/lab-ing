@@ -81,6 +81,8 @@ pub enum CanvasAction {
     RunPing(u32, u32),
     RunTrace(u32, u32),
     CreateLink { a_node: u32, a_port: String, b_node: u32, b_port: String },
+    SelectNode(u32),
+    SelectLink(u32),
     ToggleLabPower,
     TakeSnapshot,
     MarkWorkspaceDirty,
@@ -193,87 +195,35 @@ pub fn render_topology_toolbar(
     view: &mut CanvasViewState,
     active_captures: &HashSet<CaptureTarget>,
     wireshark_available: bool,
+    inspector_open: &mut bool,
     actions: &mut Vec<CanvasAction>,
 ) {
     let is_real_vm = lab.mode == LabMode::RealQemu;
     egui::Frame::new()
         .fill(p.bg_elev)
         .stroke(Stroke::new(1.0_f32, p.border))
-        .inner_margin(egui::Margin::symmetric(12, 7))
+        .inner_margin(egui::Margin::symmetric(14, 7))
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
 
-                // Show dropdown menu
-                ui.menu_button(
-                    egui::RichText::new("Show").size(12.0).strong().color(p.fg_muted),
-                    |ui| {
-                        ui.set_min_width(175.0);
-                        ui.label(egui::RichText::new("CANVAS LAYERS").size(10.0).strong().color(p.fg_dim));
-                        ui.separator();
-                        ui.checkbox(&mut view.show.ports, "Port names (ether1…)");
-                        ui.checkbox(&mut view.show.ipv4, "IPv4 addresses");
-                        ui.checkbox(&mut view.show.subnets, "Link subnets");
-                        ui.checkbox(&mut view.show.cpu_ram, "CPU / RAM usage");
-                        ui.checkbox(&mut view.show.traffic_flow, "Animated traffic flow");
-                        ui.checkbox(&mut view.show.wifi_waves, "Wi-Fi RF waves");
-                        ui.separator();
-                        ui.checkbox(&mut view.grid_snap, "Snap nodes to grid");
-                    },
-                );
-
-                // Insights dropdown menu
-                if !is_real_vm {
-                    ui.menu_button(
-                        egui::RichText::new("Insights").size(12.0).strong().color(p.fg_muted),
-                        |ui| {
-                            ui.set_min_width(195.0);
-                            ui.label(egui::RichText::new("STUDY OVERLAYS").size(10.0).strong().color(p.fg_dim));
-                            ui.separator();
-                            ui.checkbox(&mut view.insights.address_check, "Address check (conflicts)");
-                            ui.checkbox(&mut view.insights.protocol_neighbors, "OSPF neighbor arcs");
-                            ui.checkbox(&mut view.insights.vlan_tags, "VLAN tags on ports");
-                            ui.checkbox(&mut view.insights.traffic_heatmap, "Traffic heatmap");
-                            if !view.highlighted_links.is_empty() {
-                                ui.separator();
-                                if ui.button("Clear highlighted path").clicked() {
-                                    view.highlighted_links.clear();
-                                    view.highlight_label = None;
-                                    ui.close_menu();
-                                }
-                            }
-                        },
-                    );
-                }
-
-                ui.separator();
-
-                // Zoom segmented controls
-                if subtle_button(ui, p, " − ", false).on_hover_text("Zoom out").clicked() {
-                    view.zoom = (view.zoom * 0.85).clamp(0.35, 2.2);
-                }
-                let zoom_pct = format!("{:.0}%", view.zoom * 100.0);
-                if subtle_button(ui, p, &zoom_pct, false).on_hover_text("Reset zoom to 100%").clicked() {
-                    view.zoom = 1.0;
-                }
-                if subtle_button(ui, p, " + ", false).on_hover_text("Zoom in").clicked() {
-                    view.zoom = (view.zoom * 1.15).clamp(0.35, 2.2);
-                }
-                if subtle_button(ui, p, "Fit", false).on_hover_text("Fit topology to screen").clicked() {
-                    view.needs_fit = true;
-                }
-
-                ui.separator();
-
-                // Primary Device & Interactive Tool buttons
-                if primary_button(ui, p, "+ Device").clicked() {
+                // 1. Build & Interact cluster (Left)
+                if primary_button(ui, p, "+ Device")
+                    .on_hover_text("Add a router, switch, server, PC, or office device")
+                    .clicked()
+                {
                     actions.push(CanvasAction::OpenAddNodeModal);
                 }
 
                 let is_connect = matches!(view.tool, CanvasTool::Connect { .. });
-                if subtle_button(ui, p, if is_connect { "Connecting… (Esc)" } else { "Connect" }, is_connect)
-                    .on_hover_text("Click two devices to connect a cable (Esc cancels)")
-                    .clicked()
+                if subtle_button(
+                    ui,
+                    p,
+                    if is_connect { "Connecting... (Esc)" } else { "Connect" },
+                    is_connect,
+                )
+                .on_hover_text("Click two devices to connect a cable (Esc cancels)")
+                .clicked()
                 {
                     view.tool = if is_connect {
                         CanvasTool::Select
@@ -294,7 +244,7 @@ pub fn render_topology_toolbar(
 
                 if !is_real_vm {
                     let is_ping = matches!(view.tool, CanvasTool::Ping { .. });
-                    if subtle_button(ui, p, if is_ping { "Ping: pick devices…" } else { "Ping" }, is_ping)
+                    if subtle_button(ui, p, if is_ping { "Ping: pick..." } else { "Ping" }, is_ping)
                         .on_hover_text("Click source device, then target device to run ICMP ping")
                         .clicked()
                     {
@@ -306,7 +256,7 @@ pub fn render_topology_toolbar(
                     }
 
                     let is_trace = matches!(view.tool, CanvasTool::Trace { .. });
-                    if subtle_button(ui, p, if is_trace { "Trace: pick devices…" } else { "Trace" }, is_trace)
+                    if subtle_button(ui, p, if is_trace { "Trace: pick..." } else { "Trace" }, is_trace)
                         .on_hover_text("Click source device, then target device for hop-by-hop traceroute")
                         .clicked()
                     {
@@ -320,93 +270,33 @@ pub fn render_topology_toolbar(
 
                 ui.separator();
 
-                if subtle_button(ui, p, "+ Snapshot", false)
-                    .on_hover_text("Save a checkpoint snapshot of this lab")
-                    .clicked()
-                {
-                    actions.push(CanvasAction::TakeSnapshot);
-                }
-
+                // 2. Unified View & Zoom cluster (Center)
                 ui.menu_button(
-                    egui::RichText::new("Tools").size(12.0).strong().color(p.fg_muted),
+                    egui::RichText::new("View").size(12.5).strong().color(p.fg_muted),
                     |ui| {
-                        ui.set_min_width(220.0);
-                        ui.label(egui::RichText::new("LAB TOOLS").size(9.5).strong().color(p.fg_dim));
+                        ui.set_min_width(210.0);
+                        ui.label(egui::RichText::new("CANVAS LAYERS").size(10.0).strong().color(p.fg_dim));
                         ui.separator();
-                        if ui.button("RF Radio World (Wi-Fi Heatmap & Walls)").clicked() {
-                            actions.push(CanvasAction::OpenRfWorld);
-                            ui.close_menu();
-                        }
-                        if ui.button("FTTH OTDR & Optical Analyzer").clicked() {
-                            actions.push(CanvasAction::OpenPonOtdr(None));
-                            ui.close_menu();
-                        }
-                        if ui.button("Nmap Security Scanner").clicked() {
-                            actions.push(CanvasAction::OpenNmap(None));
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        if ui.button("VLSM / Subnet Planner & IPAM").clicked() {
-                            actions.push(CanvasAction::OpenSubnetPlanner);
-                            ui.close_menu();
-                        }
-                        if ui.button("Network Chaos & Failover Tester").clicked() {
-                            actions.push(CanvasAction::OpenChaosTester(None));
-                            ui.close_menu();
-                        }
-                    },
-                );
+                        ui.checkbox(&mut view.show.ports, "Port names (ether1...)");
+                        ui.checkbox(&mut view.show.ipv4, "IPv4 addresses");
+                        ui.checkbox(&mut view.show.subnets, "Link subnets");
+                        ui.checkbox(&mut view.show.cpu_ram, "CPU / RAM usage");
+                        ui.checkbox(&mut view.show.traffic_flow, "Animated traffic flow");
+                        ui.checkbox(&mut view.show.wifi_waves, "Wi-Fi RF waves");
 
-                // Dedicated GNS3-style Wireshark Live Capture menu (Cable Ethernet or WiFi AP 802.11!)
-                let ws_label = if active_captures.is_empty() {
-                    "Wireshark".to_string()
-                } else {
-                    format!("Wireshark ({})", active_captures.len())
-                };
-                let ws_color = if !active_captures.is_empty() {
-                    p.readable_accent(p.accent)
-                } else if wireshark_available {
-                    p.readable_accent(p.info)
-                } else {
-                    p.fg_dim
-                };
-                ui.menu_button(
-                    egui::RichText::new(ws_label).size(12.0).strong().color(ws_color),
-                    |ui| {
-                        ui.set_min_width(275.0);
-                        if !wireshark_available {
-                            ui.label(
-                                egui::RichText::new("Wireshark binary not detected (install 'wireshark').")
-                                    .size(11.0)
-                                    .color(p.warn),
-                            );
+                        if !is_real_vm {
+                            ui.add_space(4.0);
+                            ui.label(egui::RichText::new("STUDY OVERLAYS").size(10.0).strong().color(p.fg_dim));
                             ui.separator();
-                        }
-
-                        ui.label(
-                            egui::RichText::new("CAPTURE ON CABLE (ETHERNET)")
-                                .size(9.5)
-                                .strong()
-                                .color(p.fg_dim),
-                        );
-                        if lab.links.is_empty() {
-                            ui.label(
-                                egui::RichText::new("  (connect two devices with a cable first)")
-                                    .size(11.0)
-                                    .color(p.fg_dim),
-                            );
-                        } else {
-                            for l in &lab.links {
-                                let a = lab.node(l.a_node).map(|n| n.name.as_str()).unwrap_or("?");
-                                let b = lab.node(l.b_node).map(|n| n.name.as_str()).unwrap_or("?");
-                                let cap_on = active_captures.contains(&CaptureTarget::Cable(l.id));
-                                let item_lbl = if cap_on {
-                                    format!("[STOP] {}:{} <-> {}:{}", a, l.a_port, b, l.b_port)
-                                } else {
-                                    format!("{}:{} <-> {}:{}", a, l.a_port, b, l.b_port)
-                                };
-                                if ui.selectable_label(cap_on, item_lbl).clicked() {
-                                    actions.push(CanvasAction::ToggleWiresharkCable(l.id));
+                            ui.checkbox(&mut view.insights.address_check, "Address check (conflicts)");
+                            ui.checkbox(&mut view.insights.protocol_neighbors, "OSPF neighbor arcs");
+                            ui.checkbox(&mut view.insights.vlan_tags, "VLAN tags on ports");
+                            ui.checkbox(&mut view.insights.traffic_heatmap, "Traffic heatmap");
+                            if !view.highlighted_links.is_empty() {
+                                ui.separator();
+                                if ui.button("Clear highlighted path").clicked() {
+                                    view.highlighted_links.clear();
+                                    view.highlight_label = None;
                                     ui.close_menu();
                                 }
                             }
@@ -414,62 +304,186 @@ pub fn render_topology_toolbar(
 
                         ui.add_space(4.0);
                         ui.separator();
-                        ui.label(
-                            egui::RichText::new("CAPTURE ON WIFI AP (802.11 RADIOTAP)")
-                                .size(9.5)
-                                .strong()
-                                .color(p.fg_dim),
-                        );
-                        let wifi_aps: Vec<&Node> = lab
-                            .nodes
-                            .iter()
-                            .filter(|n| n.kind == NodeKind::WifiAp)
-                            .collect();
-                        if wifi_aps.is_empty() {
-                            ui.label(
-                                egui::RichText::new("  (add a Wi-Fi Access Point to capture 802.11)")
-                                    .size(11.0)
-                                    .color(p.fg_dim),
-                            );
-                        } else {
-                            for ap in wifi_aps {
-                                let ssid = ap.wifi_ssid.as_deref().unwrap_or("LabWiFi");
-                                let cap_on = active_captures.contains(&CaptureTarget::WifiAp(ap.id));
-                                let item_lbl = if cap_on {
-                                    format!("[STOP] {} ({ssid}, Ch {})", ap.name, ap.wifi_channel)
-                                } else {
-                                    format!("{} ({ssid}, Ch {}) — 802.11", ap.name, ap.wifi_channel)
-                                };
-                                if ui.selectable_label(cap_on, item_lbl).clicked() {
-                                    actions.push(CanvasAction::ToggleWiresharkWifi {
-                                        node_id: ap.id,
-                                        radiotap: true,
-                                    });
-                                    ui.close_menu();
-                                }
-                            }
-                        }
-
-                        if !active_captures.is_empty() {
-                            ui.add_space(4.0);
-                            ui.separator();
-                            if danger_button(ui, p, "Stop All Wireshark Captures").clicked() {
-                                actions.push(CanvasAction::StopAllWireshark);
-                                ui.close_menu();
-                            }
-                        }
+                        ui.checkbox(&mut view.grid_snap, "Snap nodes to grid");
                     },
                 );
 
-                // Right-aligned Start / Stop Lab button
+                if subtle_button(ui, p, "-", false).on_hover_text("Zoom out").clicked() {
+                    view.zoom = (view.zoom * 0.85).clamp(0.35, 2.2);
+                }
+                let zoom_pct = format!("{:.0}%", view.zoom * 100.0);
+                if subtle_button(ui, p, &zoom_pct, false).on_hover_text("Reset zoom to 100%").clicked() {
+                    view.zoom = 1.0;
+                }
+                if subtle_button(ui, p, "+", false).on_hover_text("Zoom in").clicked() {
+                    view.zoom = (view.zoom * 1.15).clamp(0.35, 2.2);
+                }
+                if subtle_button(ui, p, "Fit", false).on_hover_text("Fit topology to screen").clicked() {
+                    view.needs_fit = true;
+                }
+
+                // 3. Analyze, Inspect & Run cluster (Right)
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+
                     if lab.running {
-                        if danger_button(ui, p, "■ Stop Lab").clicked() {
+                        if danger_button(ui, p, "Stop Lab").clicked() {
                             actions.push(CanvasAction::ToggleLabPower);
                         }
-                    } else if primary_button(ui, p, "▶ Start Lab").clicked() {
+                    } else if primary_button(ui, p, "Start Lab").clicked() {
                         actions.push(CanvasAction::ToggleLabPower);
                     }
+
+                    ui.separator();
+
+                    if subtle_button(ui, p, "Inspector", *inspector_open)
+                        .on_hover_text("Show or hide the docked right-hand Inspector panel")
+                        .clicked()
+                    {
+                        *inspector_open = !*inspector_open;
+                    }
+
+                    // GNS3-style Wireshark Live Capture menu (Cable Ethernet or WiFi AP 802.11)
+                    let ws_label = if active_captures.is_empty() {
+                        "Wireshark".to_string()
+                    } else {
+                        format!("Wireshark ({})", active_captures.len())
+                    };
+                    let ws_color = if !active_captures.is_empty() {
+                        p.readable_accent(p.accent)
+                    } else if wireshark_available {
+                        p.readable_accent(p.info)
+                    } else {
+                        p.fg_dim
+                    };
+                    ui.menu_button(
+                        egui::RichText::new(ws_label).size(12.5).strong().color(ws_color),
+                        |ui| {
+                            ui.set_min_width(275.0);
+                            if !wireshark_available {
+                                ui.label(
+                                    egui::RichText::new("Wireshark binary not detected (install 'wireshark').")
+                                        .size(11.0)
+                                        .color(p.readable_accent(p.warn)),
+                                );
+                                ui.separator();
+                            }
+
+                            ui.label(
+                                egui::RichText::new("CAPTURE ON CABLE (ETHERNET)")
+                                    .size(9.5)
+                                    .strong()
+                                    .color(p.fg_dim),
+                            );
+                            if lab.links.is_empty() {
+                                ui.label(
+                                    egui::RichText::new("  (connect two devices with a cable first)")
+                                        .size(11.0)
+                                        .color(p.fg_dim),
+                                );
+                            } else {
+                                for l in &lab.links {
+                                    let a = lab.node(l.a_node).map(|n| n.name.as_str()).unwrap_or("?");
+                                    let b = lab.node(l.b_node).map(|n| n.name.as_str()).unwrap_or("?");
+                                    let cap_on = active_captures.contains(&CaptureTarget::Cable(l.id));
+                                    let item_lbl = if cap_on {
+                                        format!("[STOP] {}:{} <-> {}:{}", a, l.a_port, b, l.b_port)
+                                    } else {
+                                        format!("{}:{} <-> {}:{}", a, l.a_port, b, l.b_port)
+                                    };
+                                    if ui.selectable_label(cap_on, item_lbl).clicked() {
+                                        actions.push(CanvasAction::ToggleWiresharkCable(l.id));
+                                        ui.close_menu();
+                                    }
+                                }
+                            }
+
+                            ui.add_space(4.0);
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new("CAPTURE ON WIFI AP (802.11 RADIOTAP)")
+                                    .size(9.5)
+                                    .strong()
+                                    .color(p.fg_dim),
+                            );
+                            let wifi_aps: Vec<&Node> = lab
+                                .nodes
+                                .iter()
+                                .filter(|n| n.kind == NodeKind::WifiAp)
+                                .collect();
+                            if wifi_aps.is_empty() {
+                                ui.label(
+                                    egui::RichText::new("  (add a Wi-Fi Access Point to capture 802.11)")
+                                        .size(11.0)
+                                        .color(p.fg_dim),
+                                );
+                            } else {
+                                for ap in wifi_aps {
+                                    let ssid = ap.wifi_ssid.as_deref().unwrap_or("LabWiFi");
+                                    let cap_on = active_captures.contains(&CaptureTarget::WifiAp(ap.id));
+                                    let item_lbl = if cap_on {
+                                        format!("[STOP] {} ({ssid}, Ch {})", ap.name, ap.wifi_channel)
+                                    } else {
+                                        format!("{} ({ssid}, Ch {}) - 802.11", ap.name, ap.wifi_channel)
+                                    };
+                                    if ui.selectable_label(cap_on, item_lbl).clicked() {
+                                        actions.push(CanvasAction::ToggleWiresharkWifi {
+                                            node_id: ap.id,
+                                            radiotap: true,
+                                        });
+                                        ui.close_menu();
+                                    }
+                                }
+                            }
+
+                            if !active_captures.is_empty() {
+                                ui.add_space(4.0);
+                                ui.separator();
+                                if danger_button(ui, p, "Stop All Wireshark Captures").clicked() {
+                                    actions.push(CanvasAction::StopAllWireshark);
+                                    ui.close_menu();
+                                }
+                            }
+                        },
+                    );
+
+                    ui.menu_button(
+                        egui::RichText::new("Tools").size(12.5).strong().color(p.fg_muted),
+                        |ui| {
+                            ui.set_min_width(235.0);
+                            ui.label(egui::RichText::new("NETWORK ENGINEERING").size(9.5).strong().color(p.fg_dim));
+                            ui.separator();
+                            if ui.button("VLSM / Subnet Planner & IPAM").clicked() {
+                                actions.push(CanvasAction::OpenSubnetPlanner);
+                                ui.close_menu();
+                            }
+                            if ui.button("Network Chaos & Failover Tester").clicked() {
+                                actions.push(CanvasAction::OpenChaosTester(None));
+                                ui.close_menu();
+                            }
+                            if ui.button("Nmap Security Scanner").clicked() {
+                                actions.push(CanvasAction::OpenNmap(None));
+                                ui.close_menu();
+                            }
+                            ui.add_space(4.0);
+                            ui.label(egui::RichText::new("PHYSICAL & WIRELESS").size(9.5).strong().color(p.fg_dim));
+                            ui.separator();
+                            if ui.button("RF Radio World (Wi-Fi Heatmap & Walls)").clicked() {
+                                actions.push(CanvasAction::OpenRfWorld);
+                                ui.close_menu();
+                            }
+                            if ui.button("FTTH OTDR & Optical Analyzer").clicked() {
+                                actions.push(CanvasAction::OpenPonOtdr(None));
+                                ui.close_menu();
+                            }
+                            ui.add_space(4.0);
+                            ui.separator();
+                            if ui.button("Save Checkpoint Snapshot").clicked() {
+                                actions.push(CanvasAction::TakeSnapshot);
+                                ui.close_menu();
+                            }
+                        },
+                    );
                 });
             });
         });
@@ -728,6 +742,7 @@ pub fn render_topology_canvas(
     }
 
     // Handle clicks & double clicks
+    let prev_selection = (view.selected_node, view.selected_link);
     if !pro.rf_wall_tool_active && double_clicked {
         if let Some(nid) = hovered_node_id {
             if let Some(n) = lab.node(nid) {
@@ -759,8 +774,13 @@ pub fn render_topology_canvas(
         view.context_menu = None;
         match &mut view.tool {
             CanvasTool::Select => {
-                view.selected_node = hovered_node_id;
-                view.selected_link = hovered_link_id;
+                if hovered_node_id.is_some() {
+                    view.selected_node = hovered_node_id;
+                    view.selected_link = None;
+                } else {
+                    view.selected_node = None;
+                    view.selected_link = hovered_link_id;
+                }
             }
             CanvasTool::Connect { first, picking_port_for } => {
                 if let Some(nid) = hovered_node_id {
@@ -837,9 +857,11 @@ pub fn render_topology_canvas(
         if let Some(pos) = pointer_pos {
             if let Some(nid) = hovered_node_id {
                 view.selected_node = Some(nid);
+                view.selected_link = None;
                 view.context_menu = Some(CanvasContextMenu::Node { node_id: nid, pos });
             } else if let Some(lid) = hovered_link_id {
                 view.selected_link = Some(lid);
+                view.selected_node = None;
                 view.context_menu = Some(CanvasContextMenu::Link { link_id: lid, pos });
             } else if let Some(zid) = hovered_zone_header {
                 view.context_menu = Some(CanvasContextMenu::Zone { zone_id: zid, pos });
@@ -847,6 +869,10 @@ pub fn render_topology_canvas(
                 view.context_menu = None;
             }
         }
+    }
+
+    if (view.selected_node, view.selected_link) != prev_selection {
+        ui.ctx().request_repaint();
     }
 
     // 1.5. Draw Room / Network Zones cleanly behind devices & cables
@@ -981,7 +1007,7 @@ pub fn render_topology_canvas(
         if let Some(iss) = issue {
             if link.up {
                 let col = if iss.severity == IssueSeverity::Error { p.danger } else { p.warn };
-                draw_pill_label(&painter, mid + Vec2::new(0.0, 12.0), "⚠ Check IP", col, p.surface, 9.0);
+                draw_pill_label(&painter, mid + Vec2::new(0.0, 12.0), "! Check IP", col, p.surface, 9.0);
             }
         }
 

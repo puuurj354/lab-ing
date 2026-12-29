@@ -110,12 +110,17 @@ impl ThemePalette {
     }
 
     pub fn blend(&self, base: Color32, over: Color32, factor: f32) -> Color32 {
-        let f = factor.clamp(0.0, 1.0);
-        let r = (base.r() as f32 * (1.0 - f) + over.r() as f32 * f).round() as u8;
-        let g = (base.g() as f32 * (1.0 - f) + over.g() as f32 * f).round() as u8;
-        let b = (base.b() as f32 * (1.0 - f) + over.b() as f32 * f).round() as u8;
-        Color32::from_rgb(r, g, b)
+        mix_color(base, over, factor)
     }
+}
+
+/// Linear RGB blend of `base` toward `over` by `factor` (0.0..=1.0).
+pub fn mix_color(base: Color32, over: Color32, factor: f32) -> Color32 {
+    let f = factor.clamp(0.0, 1.0);
+    let r = (base.r() as f32 * (1.0 - f) + over.r() as f32 * f).round() as u8;
+    let g = (base.g() as f32 * (1.0 - f) + over.g() as f32 * f).round() as u8;
+    let b = (base.b() as f32 * (1.0 - f) + over.b() as f32 * f).round() as u8;
+    Color32::from_rgb(r, g, b)
 }
 
 pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
@@ -173,10 +178,19 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-    style.spacing.button_padding = egui::vec2(10.0, 5.0);
-    style.spacing.window_margin = Margin::same(12);
+    // Typography scale: calmer, more readable hierarchy (Heading < Body < Mono)
+    style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::new(16.0, egui::FontFamily::Proportional));
+    style.text_styles.insert(egui::TextStyle::Body, egui::FontId::new(13.5, egui::FontFamily::Proportional));
+    style.text_styles.insert(egui::TextStyle::Button, egui::FontId::new(13.0, egui::FontFamily::Proportional));
+    style.text_styles.insert(egui::TextStyle::Small, egui::FontId::new(11.5, egui::FontFamily::Proportional));
+    style.text_styles.insert(egui::TextStyle::Monospace, egui::FontId::new(12.5, egui::FontFamily::Monospace));
+    // Spacing scale: 4 / 8 / 12 — more breathing room between controls
+    style.spacing.item_spacing = egui::vec2(8.0, 7.0);
+    style.spacing.button_padding = egui::vec2(12.0, 6.0);
+    style.spacing.interact_size.y = 28.0;
+    style.spacing.window_margin = Margin::same(14);
     style.spacing.indent = 16.0;
+    style.spacing.menu_margin = Margin::same(8);
     ctx.set_style(style);
 }
 
@@ -188,14 +202,22 @@ pub fn card_frame(p: &ThemePalette) -> egui::Frame {
         .inner_margin(Margin::same(14))
 }
 
+/// Theme-aware pill badge. Foreground is automatically lifted (dark mode) or deepened (day mode)
+/// so text stays readable on tinted backgrounds without every call site worrying about contrast.
 pub fn badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
+    let dark = ui.visuals().dark_mode;
+    let readable = if dark {
+        mix_color(fg, Color32::WHITE, 0.42)
+    } else {
+        mix_color(fg, Color32::BLACK, 0.12)
+    };
     egui::Frame::new()
         .fill(bg)
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 85)))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 90)))
         .corner_radius(CornerRadius::same(99))
         .inner_margin(Margin::symmetric(9, 3))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).size(11.0).strong().color(fg));
+            ui.label(egui::RichText::new(text).size(11.0).strong().color(readable));
         });
 }
 
@@ -218,7 +240,8 @@ pub fn primary_button(ui: &mut egui::Ui, p: &ThemePalette, label: &str) -> egui:
     let btn = egui::Button::new(egui::RichText::new(label).color(p.primary_fg).strong().size(12.5))
         .fill(p.primary)
         .stroke(Stroke::new(1.0_f32, p.primary_hov))
-        .corner_radius(CornerRadius::same(7));
+        .corner_radius(CornerRadius::same(7))
+        .min_size(egui::vec2(0.0, 28.0));
     ui.add(btn)
 }
 
@@ -226,7 +249,8 @@ pub fn danger_button(ui: &mut egui::Ui, p: &ThemePalette, label: &str) -> egui::
     let btn = egui::Button::new(egui::RichText::new(label).color(Color32::WHITE).strong().size(12.5))
         .fill(p.danger)
         .stroke(Stroke::new(1.0_f32, p.danger))
-        .corner_radius(CornerRadius::same(7));
+        .corner_radius(CornerRadius::same(7))
+        .min_size(egui::vec2(0.0, 28.0));
     ui.add(btn)
 }
 
@@ -243,6 +267,42 @@ pub fn subtle_button(ui: &mut egui::Ui, p: &ThemePalette, label: &str, active: b
     let btn = egui::Button::new(egui::RichText::new(label).color(text_col).strong().size(12.0))
         .fill(fill)
         .stroke(stroke)
-        .corner_radius(CornerRadius::same(7));
+        .corner_radius(CornerRadius::same(7))
+        .min_size(egui::vec2(0.0, 28.0));
     ui.add(btn)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn luma(c: Color32) -> f32 {
+        0.2126 * (c.r() as f32) + 0.7152 * (c.g() as f32) + 0.0722 * (c.b() as f32)
+    }
+
+    #[test]
+    fn readable_accent_boosts_contrast_in_night_and_day_modes() {
+        let night = ThemePalette::for_mode(ThemeMode::Night);
+        let day = ThemePalette::for_mode(ThemeMode::Day);
+
+        for accent in [night.primary, night.accent, night.warn, night.danger, night.violet, night.info] {
+            let lifted = night.readable_accent(accent);
+            assert!(
+                luma(lifted) > luma(night.surface) + 95.0,
+                "Night readable_accent {:?} should be clearly brighter than surface {:?}",
+                lifted,
+                night.surface
+            );
+        }
+
+        for accent in [day.primary, day.accent, day.warn, day.danger, day.violet, day.info] {
+            let deepened = day.readable_accent(accent);
+            assert!(
+                luma(day.surface) > luma(deepened) + 75.0,
+                "Day readable_accent {:?} should be clearly darker than surface {:?}",
+                deepened,
+                day.surface
+            );
+        }
+    }
 }

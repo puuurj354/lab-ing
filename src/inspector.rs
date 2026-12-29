@@ -1,0 +1,819 @@
+//! Docked right-hand Inspector: selecting a device or cable on the canvas shows its status,
+//! primary actions, network info, runtime metrics and tools in one calm, persistent panel
+//! instead of spawning yet another floating window.
+//!
+//! The panel is purely presentational: every button emits an existing [`CanvasAction`], so all
+//! behaviour stays in `LabingApp::handle_canvas_actions`.
+
+use crate::canvas::{draw_device_symbol, CanvasAction};
+use crate::docker_engine::DockerRuntimeManager;
+use crate::model::*;
+use crate::pcap_capture::CaptureTarget;
+use crate::qemu_engine::QemuRuntimeManager;
+use crate::theme::{soft_badge, ThemePalette};
+use crate::ui_kit::{
+    action_button, caption, copy_chip, kv_grid, kv_row, section_heading, status_dot_pill, BtnKind,
+    SP_M, SP_S, SP_XS,
+};
+use egui::{Color32, CornerRadius, Margin, RichText, Sense, Stroke, Vec2};
+use std::collections::{HashMap, HashSet};
+
+pub const INSPECTOR_DEFAULT_WIDTH: f32 = 320.0;
+const INSPECTOR_COLLAPSED_WIDTH: f32 = 34.0;
+const MAX_IFACE_ROWS: usize = 10;
+
+/// Read-only snapshot of everything the Inspector needs to render.
+pub struct InspectorCtx<'a> {
+    pub lab: &'a Lab,
+    pub qemu: &'a QemuRuntimeManager,
+    pub docker: &'a DockerRuntimeManager,
+    pub active_captures: &'a HashSet<CaptureTarget>,
+    pub chaos_badges: &'a HashMap<u32, String>,
+    pub selected_node: Option<u32>,
+    pub selected_link: Option<u32>,
+}
+
+/// Which engine actually runs a node (drives which actions the Inspector offers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeEngine {
+    Simulation,
+    BuiltInOffice,
+    Docker,
+    RealQemu,
+    OpticalPon,
+    VirtualFabric,
+}
+
+impl NodeEngine {
+    pub fn of(node: &Node, lab_mode: LabMode) -> Self {
+        if lab_mode != LabMode::RealQemu {
+            return Self::Simulation;
+        }
+        if node.is_docker_node() {
+            Self::Docker
+        } else if node.kind.is_fiber_device() {
+            Self::OpticalPon
+        } else if node.is_builtin_office() {
+            Self::BuiltInOffice
+        } else if QemuRuntimeManager::is_vm_node(node) {
+            Self::RealQemu
+        } else {
+            Self::VirtualFabric
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Simulation => "Simulation",
+            Self::BuiltInOffice => "Built-in Engine",
+            Self::Docker => "Docker",
+            Self::RealQemu => "Real QEMU VM",
+            Self::OpticalPon => "Optical PON",
+            Self::VirtualFabric => "Virtual Fabric",
+        }
+    }
+
+    /// Whether the node has a meaningful Power On / Off switch in this engine.
+    pub fn has_power(self) -> bool {
+        !matches!(self, Self::VirtualFabric)
+    }
+}
+
+fn engine_color(p: &ThemePalette, e: NodeEngine) -> Color32 {
+    match e {
+        NodeEngine::Simulation => p.info,
+        NodeEngine::BuiltInOffice => p.accent,
+        NodeEngine::Docker => p.primary,
+        NodeEngine::RealQemu => p.violet,
+        NodeEngine::OpticalPon => p.warn,
+        NodeEngine::VirtualFabric => p.fg_dim,
+    }
+}
+
+fn node_state_pill(ui: &mut egui::Ui, p: &ThemePalette, state: NodeState) {
+    match state {
+        NodeState::Running => status_dot_pill(ui, p, "Running", p.accent, true),
+        NodeState::Booting => status_dot_pill(ui, p, "Booting", p.warn, true),
+        NodeState::Fault => status_dot_pill(ui, p, "Fault", p.danger, true),
+        NodeState::Stopped => status_dot_pill(ui, p, "Stopped", p.fg_dim, false),
+    }
+}
+
+/// Renders the docked Inspector (or its slim collapsed rail). Call before `CentralPanel`.
+pub fn render_inspector_panel(
+    ctx: &egui::Context,
+    p: &ThemePalette,
+    c: &InspectorCtx,
+    open: &mut bool,
+    actions: &mut Vec<CanvasAction>,
+) {
+    let frame = egui::Frame::new()
+        .fill(p.bg_elev)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .inner_margin(Margin::symmetric(14, 12));
+
+    if !*open {
+        egui::SidePanel::right("labing_inspector_rail")
+            .exact_width(INSPECTOR_COLLAPSED_WIDTH)
+            .resizable(false)
+            .frame(frame.inner_margin(Margin::symmetric(4, 10)))
+            .show(ctx, |ui| {
+                if ui
+                    .add(egui::Button::new(RichText::new("<").strong().color(p.fg_muted)).min_size(Vec2::new(24.0, 28.0)))
+                    .on_hover_text("Show Inspector")
+                    .clicked()
+                {
+                    *open = true;
+                }
+            });
+        return;
+    }
+
+    egui::SidePanel::right("labing_inspector")
+        .default_width(INSPECTOR_DEFAULT_WIDTH)
+        .min_width(272.0)
+        .max_width(440.0)
+        .resizable(true)
+        .frame(frame)
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("INSPECTOR").size(10.5).strong().color(p.fg_dim));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(egui::Button::new(RichText::new(">").strong().color(p.fg_muted)).min_size(Vec2::new(24.0, 22.0)))
+                        .on_hover_text("Hide Inspector")
+                        .clicked()
+                    {
+                        *open = false;
+                    }
+                });
+            });
+            ui.add_space(SP_XS);
+
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    // Reserve right padding so the scrollbar never overlaps buttons
+                    ui.set_max_width(ui.available_width() - 8.0);
+                    if let Some(node) = c.selected_node.and_then(|id| c.lab.node(id)) {
+                        render_node_inspector(ui, p, c, node, actions);
+                    } else if let Some(link) = c.selected_link.and_then(|id| c.lab.link(id)) {
+                        render_link_inspector(ui, p, c, link, actions);
+                    } else {
+                        render_lab_summary(ui, p, c, actions);
+                    }
+                });
+        });
+}
+
+// =============================================================================
+// Node
+// =============================================================================
+
+fn render_node_inspector(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    c: &InspectorCtx,
+    node: &Node,
+    actions: &mut Vec<CanvasAction>,
+) {
+    let lab = c.lab;
+    let nid = node.id;
+    let engine = NodeEngine::of(node, lab.mode);
+    let running = node.state == NodeState::Running;
+
+    // ---- Header ----
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(Vec2::new(48.0, 34.0), Sense::hover());
+        draw_device_symbol(ui.painter(), node.kind, r, p);
+        ui.vertical(|ui| {
+            ui.label(RichText::new(&node.name).size(16.0).strong().color(p.fg));
+            ui.label(RichText::new(node.kind.label()).size(11.5).color(p.fg_dim));
+        });
+    });
+    ui.add_space(SP_S);
+    ui.horizontal_wrapped(|ui| {
+        node_state_pill(ui, p, node.state);
+        soft_badge(ui, p, engine.label(), engine_color(p, engine));
+    });
+    ui.add_space(SP_M);
+
+    // ---- Primary actions ----
+    if engine.has_power() {
+        ui.columns(2, |cols| {
+            if running {
+                if action_button(&mut cols[0], p, "Power Off", BtnKind::Danger, true).clicked() {
+                    actions.push(CanvasAction::NodePowerToggle(nid));
+                }
+                let can_restart = matches!(engine, NodeEngine::Docker | NodeEngine::RealQemu | NodeEngine::Simulation);
+                cols[1].add_enabled_ui(can_restart, |ui| {
+                    if action_button(ui, p, "Restart", BtnKind::Neutral, true).clicked() {
+                        actions.push(CanvasAction::NodeReboot(nid));
+                    }
+                });
+            } else {
+                if action_button(&mut cols[0], p, "Power On", BtnKind::Primary, true).clicked() {
+                    actions.push(CanvasAction::NodePowerToggle(nid));
+                }
+                cols[1].add_enabled_ui(false, |ui| {
+                    action_button(ui, p, "Restart", BtnKind::Neutral, true);
+                });
+            }
+        });
+        ui.add_space(SP_XS);
+    }
+
+    render_open_actions(ui, p, node, engine, running, actions);
+
+    // ---- Network ----
+    section_heading(ui, p, "NETWORK");
+    render_interfaces(ui, p, lab, node, actions);
+    let has_l3_meta = node.default_gateway.is_some() || node.loopback_ip.is_some() || node.ospf_enabled;
+    if has_l3_meta {
+        ui.add_space(SP_S);
+        kv_grid(ui, &format!("insp_l3_{nid}"), |ui| {
+            if let Some(gw) = &node.default_gateway {
+                kv_row(ui, p, "Gateway", RichText::new(gw).monospace().color(p.fg));
+            }
+            if let Some(lo) = &node.loopback_ip {
+                kv_row(ui, p, "Loopback", RichText::new(lo).monospace().color(p.fg));
+            }
+            if node.ospf_enabled {
+                kv_row(
+                    ui,
+                    p,
+                    "OSPF",
+                    RichText::new(format!("Area {}", node.ospf_area)).monospace().color(p.readable_accent(p.violet)),
+                );
+            }
+        });
+    }
+
+    // ---- Runtime ----
+    if node.kind != NodeKind::Hub && node.kind != NodeKind::Internet {
+        section_heading(ui, p, "RUNTIME");
+        render_runtime(ui, p, c, node, engine, running, actions);
+    }
+
+    // ---- Tools ----
+    section_heading(ui, p, "TOOLS");
+    render_node_tools(ui, p, c, node, engine, actions);
+
+    ui.add_space(SP_M);
+    if action_button(ui, p, "Delete Device", BtnKind::Danger, true).clicked() {
+        actions.push(CanvasAction::DeleteNode(nid));
+    }
+    ui.add_space(SP_M);
+}
+
+fn render_open_actions(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    node: &Node,
+    engine: NodeEngine,
+    running: bool,
+    actions: &mut Vec<CanvasAction>,
+) {
+    let nid = node.id;
+    match engine {
+        NodeEngine::BuiltInOffice => {
+            let kind = if running { BtnKind::Primary } else { BtnKind::Neutral };
+            if action_button(ui, p, "Open Device Panel", kind, true).clicked() {
+                actions.push(CanvasAction::OpenOfficePanel(nid));
+            }
+        }
+        NodeEngine::Docker => {
+            let (lbl, act) = if running {
+                ("Open Shell", CanvasAction::OpenNativeTerminal { node_id: nid, ssh: false })
+            } else {
+                ("Start & Open Shell", CanvasAction::BootAndOpenTerminal(nid))
+            };
+            if action_button(ui, p, lbl, BtnKind::Neutral, true).clicked() {
+                actions.push(act);
+            }
+        }
+        NodeEngine::RealQemu => {
+            if QemuRuntimeManager::is_desktop_node(node) {
+                let (lbl, act) = if running {
+                    ("Open Desktop", CanvasAction::OpenDesktop(nid))
+                } else {
+                    ("Start & Open Desktop", CanvasAction::BootAndOpenDesktop(nid))
+                };
+                if action_button(ui, p, lbl, BtnKind::Neutral, true).clicked() {
+                    actions.push(act);
+                }
+                ui.add_space(SP_XS);
+            }
+            let (lbl, act) = if running {
+                ("Open Terminal", CanvasAction::OpenNativeTerminal { node_id: nid, ssh: false })
+            } else {
+                ("Start & Open Terminal", CanvasAction::BootAndOpenTerminal(nid))
+            };
+            if action_button(ui, p, lbl, BtnKind::Neutral, true).clicked() {
+                actions.push(act);
+            }
+            if running {
+                ui.add_space(SP_XS);
+                if action_button(ui, p, "Open SSH", BtnKind::Ghost, true).clicked() {
+                    actions.push(CanvasAction::OpenNativeTerminal { node_id: nid, ssh: true });
+                }
+            }
+        }
+        NodeEngine::OpticalPon => {
+            if action_button(ui, p, "PON Optical Status", BtnKind::Neutral, true).clicked() {
+                actions.push(CanvasAction::OpenPonStatus(nid));
+            }
+        }
+        NodeEngine::Simulation => {
+            if node.kind == NodeKind::Pc {
+                if action_button(ui, p, "Open Desktop", BtnKind::Neutral, true).clicked() {
+                    actions.push(CanvasAction::OpenDesktop(nid));
+                }
+                ui.add_space(SP_XS);
+            }
+            if node.kind.has_console() && action_button(ui, p, "Open Console", BtnKind::Neutral, true).clicked() {
+                actions.push(CanvasAction::OpenConsole(nid));
+            }
+            if node.kind.is_office_device() {
+                ui.add_space(SP_XS);
+                if action_button(ui, p, "Open Device Panel", BtnKind::Neutral, true).clicked() {
+                    actions.push(CanvasAction::OpenOfficePanel(nid));
+                }
+            }
+        }
+        NodeEngine::VirtualFabric => {
+            caption(ui, p, "Built-in L2 fabric device \u{2014} no power or console needed.");
+        }
+    }
+}
+
+fn render_interfaces(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    lab: &Lab,
+    node: &Node,
+    actions: &mut Vec<CanvasAction>,
+) {
+    if node.interfaces.is_empty() {
+        caption(ui, p, "No interfaces.");
+        return;
+    }
+    let peer_of = |iface: &str| -> Option<(u32, String)> {
+        lab.links.iter().find_map(|l| {
+            if l.a_node == node.id && l.a_port == iface {
+                let peer = lab.node(l.b_node)?;
+                Some((l.id, format!("{}:{}", peer.name, l.b_port)))
+            } else if l.b_node == node.id && l.b_port == iface {
+                let peer = lab.node(l.a_node)?;
+                Some((l.id, format!("{}:{}", peer.name, l.a_port)))
+            } else {
+                None
+            }
+        })
+    };
+
+    for iface in node.interfaces.iter().take(MAX_IFACE_ROWS) {
+        egui::Frame::new()
+            .fill(p.bg_elev_2)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .corner_radius(CornerRadius::same(7))
+            .inner_margin(Margin::symmetric(9, 6))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let dot_col = if !iface.enabled {
+                        p.fg_dim
+                    } else if peer_of(&iface.name).is_some() {
+                        p.accent
+                    } else {
+                        p.warn
+                    };
+                    let (dr, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                    ui.painter().circle_filled(dr.center(), 3.3, dot_col);
+                    ui.label(RichText::new(&iface.name).monospace().strong().size(12.0).color(p.fg));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        match iface.ip_cidr.as_deref() {
+                            Some(ip) => ui.label(RichText::new(ip).monospace().size(11.5).color(p.readable_accent(p.primary))),
+                            None => ui.label(RichText::new("no IP").size(11.0).color(p.fg_dim)),
+                        };
+                    });
+                });
+                if let Some((lid, peer_lbl)) = peer_of(&iface.name) {
+                    if ui
+                        .link(RichText::new(format!("connected to {peer_lbl}")).size(11.0))
+                        .on_hover_text("Select this cable")
+                        .clicked()
+                    {
+                        actions.push(CanvasAction::SelectLink(lid));
+                    }
+                } else {
+                    ui.label(RichText::new("not connected").size(11.0).color(p.fg_dim));
+                }
+            });
+        ui.add_space(3.0);
+    }
+    if node.interfaces.len() > MAX_IFACE_ROWS {
+        caption(ui, p, &format!("+{} more interface(s)", node.interfaces.len() - MAX_IFACE_ROWS));
+    }
+}
+
+fn render_runtime(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    c: &InspectorCtx,
+    node: &Node,
+    engine: NodeEngine,
+    running: bool,
+    actions: &mut Vec<CanvasAction>,
+) {
+    let nid = node.id;
+    kv_grid(ui, &format!("insp_rt_{nid}"), |ui| {
+        if let Some(img) = node.docker_image.as_deref().or(node.vm_image_label.as_deref()) {
+            kv_row(ui, p, "Image", RichText::new(img).size(12.0).color(p.fg));
+        } else if !node.os_version.is_empty() {
+            kv_row(ui, p, "OS", RichText::new(&node.os_version).size(12.0).color(p.fg));
+        }
+        if node.ram_mb > 0 {
+            kv_row(
+                ui,
+                p,
+                "Resources",
+                RichText::new(format!("{} MB \u{00b7} {} vCPU", node.ram_mb, node.cpus)).monospace().size(12.0).color(p.fg),
+            );
+        }
+        if running {
+            match engine {
+                NodeEngine::RealQemu => {
+                    if let Some(vm) = c.qemu.vm_info(nid) {
+                        kv_row(
+                            ui,
+                            p,
+                            "Live",
+                            RichText::new(format!("PID {} \u{00b7} {} \u{00b7} RSS {} MB", vm.pid, vm.accel, vm.rss_mb))
+                                .monospace()
+                                .size(11.5)
+                                .color(p.fg),
+                        );
+                    }
+                }
+                NodeEngine::Docker => {
+                    if let Some(d) = c.docker.container_info(nid) {
+                        let live = if d.mem_usage_label.is_empty() {
+                            "collecting stats\u{2026}".to_string()
+                        } else {
+                            format!("CPU {:.1}% \u{00b7} {}", d.cpu_pct, d.mem_usage_label)
+                        };
+                        kv_row(ui, p, "Live", RichText::new(live).monospace().size(11.5).color(p.fg));
+                    }
+                }
+                _ => {
+                    if node.ram_mb > 0 {
+                        kv_row(
+                            ui,
+                            p,
+                            "Live",
+                            RichText::new(format!("CPU {:.0}% \u{00b7} {} MB", node.cpu_pct, node.mem_used_mb))
+                                .monospace()
+                                .size(11.5)
+                                .color(p.fg),
+                        );
+                    }
+                }
+            }
+        }
+    });
+
+    // Host access ports (only for engines that expose localhost ports)
+    if matches!(engine, NodeEngine::RealQemu | NodeEngine::Docker) {
+        ui.add_space(SP_S);
+        let (ssh, web) = match node.office_vm_ports() {
+            Some(op) => (op.ssh, op.web),
+            None => (node.management_port() + 1, node.management_port() + 2),
+        };
+        ui.label(RichText::new("HOST ACCESS").size(10.0).strong().color(p.fg_dim));
+        ui.add_space(2.0);
+        if copy_chip(ui, p, &format!("ssh -p {ssh} 127.0.0.1"), p.primary) {
+            actions.push(CanvasAction::ShowToast("Copied SSH command".to_string()));
+        }
+        if copy_chip(ui, p, &format!("http://127.0.0.1:{web}"), p.info) {
+            actions.push(CanvasAction::ShowToast("Copied Web URL".to_string()));
+        }
+    }
+}
+
+fn render_node_tools(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    c: &InspectorCtx,
+    node: &Node,
+    engine: NodeEngine,
+    actions: &mut Vec<CanvasAction>,
+) {
+    let nid = node.id;
+    let is_real = c.lab.mode == LabMode::RealQemu;
+    let mut tools: Vec<(String, CanvasAction)> = Vec::new();
+
+    tools.push(("Access Info".to_string(), CanvasAction::ShowLoginInfo(nid)));
+    if is_real
+        && !matches!(node.kind, NodeKind::Hub | NodeKind::Internet)
+        && !node.kind.is_fiber_device()
+    {
+        tools.push(("Change Engine".to_string(), CanvasAction::OpenEditEngine(nid)));
+    }
+    if !is_real {
+        tools.push(("Configure IP / OSPF".to_string(), CanvasAction::OpenQuickConfig(nid)));
+        tools.push(("Routes & Addresses".to_string(), CanvasAction::InspectNode(nid)));
+    }
+    tools.push(("Rename".to_string(), CanvasAction::OpenRenameNode(nid)));
+    if !node.kind.is_l2_transparent() && node.kind != NodeKind::Internet {
+        tools.push(("Nmap Scan".to_string(), CanvasAction::OpenNmap(Some(nid))));
+    }
+    if node.kind == NodeKind::WifiAp {
+        let cap_on = c.active_captures.contains(&CaptureTarget::WifiAp(nid));
+        tools.push((
+            if cap_on { "Stop WiFi Capture" } else { "WiFi Wireshark" }.to_string(),
+            CanvasAction::ToggleWiresharkWifi { node_id: nid, radiotap: true },
+        ));
+        tools.push(("RF Heatmap".to_string(), CanvasAction::OpenRfWorld));
+    }
+    if matches!(engine, NodeEngine::RealQemu | NodeEngine::Docker | NodeEngine::Simulation) && !node.kind.is_fiber_device() {
+        let lbl = match engine {
+            NodeEngine::Simulation => "Reset Config",
+            NodeEngine::Docker => "Reset Storage",
+            _ => "Reset Disk",
+        };
+        tools.push((lbl.to_string(), CanvasAction::NodeWipe(nid)));
+    }
+
+    for pair in tools.chunks(2) {
+        ui.columns(2, |cols| {
+            for (i, (lbl, act)) in pair.iter().enumerate() {
+                if action_button(&mut cols[i], p, lbl, BtnKind::Ghost, true).clicked() {
+                    actions.push(act.clone());
+                }
+            }
+        });
+        ui.add_space(2.0);
+    }
+}
+
+// =============================================================================
+// Cable
+// =============================================================================
+
+fn render_link_inspector(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    c: &InspectorCtx,
+    link: &Link,
+    actions: &mut Vec<CanvasAction>,
+) {
+    let lab = c.lab;
+    let lid = link.id;
+    let a = lab.node(link.a_node);
+    let b = lab.node(link.b_node);
+    let a_name = a.map(|n| n.name.as_str()).unwrap_or("?");
+    let b_name = b.map(|n| n.name.as_str()).unwrap_or("?");
+
+    ui.label(
+        RichText::new(if link.fiber { "Fiber Cable" } else { "Ethernet Cable" })
+            .size(16.0)
+            .strong()
+            .color(p.fg),
+    );
+    ui.label(
+        RichText::new(format!("{a_name}:{}  <->  {b_name}:{}", link.a_port, link.b_port))
+            .monospace()
+            .size(11.5)
+            .color(p.fg_muted),
+    );
+    ui.add_space(SP_S);
+    ui.horizontal_wrapped(|ui| {
+        if link.up {
+            status_dot_pill(ui, p, "Link Up", p.accent, true);
+        } else {
+            status_dot_pill(ui, p, "Link Down", p.danger, true);
+        }
+        if link.impairment.is_impaired() {
+            soft_badge(ui, p, &link.impairment.summary(), p.warn);
+        }
+        if let Some(lbl) = c.chaos_badges.get(&lid) {
+            soft_badge(ui, p, lbl, p.danger);
+        }
+        if c.active_captures.contains(&CaptureTarget::Cable(lid)) {
+            soft_badge(ui, p, "Wireshark live", p.info);
+        }
+    });
+    ui.add_space(SP_M);
+
+    // ---- Primary actions ----
+    ui.columns(2, |cols| {
+        let (lbl, kind) = if link.up {
+            ("Unplug Cable", BtnKind::Neutral)
+        } else {
+            ("Plug In Cable", BtnKind::Primary)
+        };
+        if action_button(&mut cols[0], p, lbl, kind, true).clicked() {
+            actions.push(CanvasAction::ToggleLinkUp(lid));
+        }
+        if action_button(&mut cols[1], p, "Link Quality", BtnKind::Neutral, true).clicked() {
+            actions.push(CanvasAction::OpenLinkImpairment(lid));
+        }
+    });
+
+    // ---- Endpoints ----
+    section_heading(ui, p, "ENDPOINTS");
+    for (node, port, nid) in [(a, &link.a_port, link.a_node), (b, &link.b_port, link.b_node)] {
+        let Some(n) = node else { continue };
+        let ip = n
+            .interface(port)
+            .and_then(|i| i.ip_cidr.clone())
+            .unwrap_or_else(|| "no IP".to_string());
+        ui.horizontal(|ui| {
+            if ui.link(RichText::new(&n.name).strong().size(12.5)).on_hover_text("Select device").clicked() {
+                actions.push(CanvasAction::SelectNode(nid));
+            }
+            ui.label(RichText::new(port).monospace().size(11.5).color(p.fg_dim));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(ip).monospace().size(11.5).color(p.readable_accent(p.primary)));
+            });
+        });
+    }
+
+    // ---- Quality ----
+    section_heading(ui, p, "LINK QUALITY");
+    kv_grid(ui, &format!("insp_lq_{lid}"), |ui| {
+        let imp = &link.impairment;
+        kv_row(ui, p, "Delay", RichText::new(format!("{} ms", imp.delay_ms)).monospace().color(p.fg));
+        kv_row(ui, p, "Jitter", RichText::new(format!("{} ms", imp.jitter_ms)).monospace().color(p.fg));
+        kv_row(ui, p, "Loss", RichText::new(format!("{:.1} %", imp.loss_pct)).monospace().color(p.fg));
+        kv_row(ui, p, "Bandwidth", RichText::new(format!("{} Mbps", imp.bandwidth_mbps)).monospace().color(p.fg));
+        if link.traffic_kbps > 0.0 {
+            kv_row(ui, p, "Traffic", RichText::new(format!("{:.0} kbps", link.traffic_kbps)).monospace().color(p.fg));
+        }
+    });
+
+    // ---- Tools ----
+    section_heading(ui, p, "TOOLS");
+    let cap_on = c.active_captures.contains(&CaptureTarget::Cable(lid));
+    let (ws_lbl, ws_kind) = if cap_on {
+        ("Stop Wireshark", BtnKind::Danger)
+    } else {
+        ("Open in Wireshark", BtnKind::Primary)
+    };
+    if action_button(ui, p, ws_lbl, ws_kind, true).clicked() {
+        actions.push(CanvasAction::ToggleWiresharkCable(lid));
+    }
+    ui.add_space(SP_XS);
+    ui.columns(2, |cols| {
+        if action_button(&mut cols[0], p, "Packet Capture", BtnKind::Ghost, true).clicked() {
+            actions.push(CanvasAction::OpenPacketCapture(lid));
+        }
+        if action_button(&mut cols[1], p, "Chaos Test", BtnKind::Ghost, true).clicked() {
+            actions.push(CanvasAction::OpenChaosTester(Some(lid)));
+        }
+    });
+    if link.fiber {
+        ui.add_space(SP_XS);
+        if action_button(ui, p, "Fiber Properties", BtnKind::Ghost, true).clicked() {
+            actions.push(CanvasAction::OpenFiberModal(lid));
+        }
+    }
+
+    ui.add_space(SP_M);
+    if action_button(ui, p, "Delete Cable", BtnKind::Danger, true).clicked() {
+        actions.push(CanvasAction::DeleteLink(lid));
+    }
+    ui.add_space(SP_M);
+}
+
+// =============================================================================
+// Lab summary (nothing selected)
+// =============================================================================
+
+fn render_lab_summary(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    c: &InspectorCtx,
+    actions: &mut Vec<CanvasAction>,
+) {
+    let lab = c.lab;
+    ui.label(RichText::new(&lab.name).size(16.0).strong().color(p.fg));
+    ui.add_space(SP_XS);
+    ui.horizontal_wrapped(|ui| {
+        if lab.running {
+            status_dot_pill(ui, p, "Lab Running", p.accent, true);
+        } else {
+            status_dot_pill(ui, p, "Lab Stopped", p.fg_dim, false);
+        }
+        let (mode_lbl, mode_col) = if lab.mode == LabMode::RealQemu {
+            ("Real VM", p.violet)
+        } else {
+            ("Simulation", p.info)
+        };
+        soft_badge(ui, p, mode_lbl, mode_col);
+    });
+    ui.add_space(SP_M);
+
+    let (lbl, kind) = if lab.running {
+        ("Stop Lab", BtnKind::Danger)
+    } else {
+        ("Start Lab", BtnKind::Primary)
+    };
+    if action_button(ui, p, lbl, kind, true).clicked() {
+        actions.push(CanvasAction::ToggleLabPower);
+    }
+
+    section_heading(ui, p, "OVERVIEW");
+    kv_grid(ui, "insp_lab_overview", |ui| {
+        kv_row(ui, p, "Devices", RichText::new(lab.nodes.len().to_string()).monospace().color(p.fg));
+        kv_row(ui, p, "Cables", RichText::new(lab.links.len().to_string()).monospace().color(p.fg));
+        kv_row(
+            ui,
+            p,
+            "Running",
+            RichText::new(format!("{} / {}", lab.running_count(), lab.nodes.len())).monospace().color(p.fg),
+        );
+        kv_row(ui, p, "Total RAM", RichText::new(format!("{} MB", lab.total_ram_mb())).monospace().color(p.fg));
+        if lab.mode == LabMode::RealQemu {
+            kv_row(ui, p, "QEMU VMs", RichText::new(c.qemu.running_count().to_string()).monospace().color(p.fg));
+            kv_row(ui, p, "Docker", RichText::new(c.docker.running_count().to_string()).monospace().color(p.fg));
+        }
+        if !c.chaos_badges.is_empty() {
+            kv_row(
+                ui,
+                p,
+                "Chaos faults",
+                RichText::new(c.chaos_badges.len().to_string()).monospace().color(p.readable_accent(p.danger)),
+            );
+        }
+        if !c.active_captures.is_empty() {
+            kv_row(
+                ui,
+                p,
+                "Live captures",
+                RichText::new(c.active_captures.len().to_string()).monospace().color(p.readable_accent(p.info)),
+            );
+        }
+    });
+
+    section_heading(ui, p, "QUICK ACTIONS");
+    if action_button(ui, p, "+ Add Device", BtnKind::Neutral, true).clicked() {
+        actions.push(CanvasAction::OpenAddNodeModal);
+    }
+    ui.add_space(SP_XS);
+    ui.columns(2, |cols| {
+        if action_button(&mut cols[0], p, "VLSM / IPAM", BtnKind::Ghost, true).clicked() {
+            actions.push(CanvasAction::OpenSubnetPlanner);
+        }
+        if action_button(&mut cols[1], p, "Chaos Test", BtnKind::Ghost, true).clicked() {
+            actions.push(CanvasAction::OpenChaosTester(None));
+        }
+    });
+    ui.add_space(SP_XS);
+    ui.columns(2, |cols| {
+        if action_button(&mut cols[0], p, "Snapshot", BtnKind::Ghost, true).clicked() {
+            actions.push(CanvasAction::TakeSnapshot);
+        }
+        if action_button(&mut cols[1], p, "Add Zone", BtnKind::Ghost, true).clicked() {
+            actions.push(CanvasAction::OpenAddZoneModal);
+        }
+    });
+
+    ui.add_space(SP_M);
+    caption(ui, p, "Click a device or cable on the canvas to inspect and control it here.");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_engine_classifies_all_runtime_modes_accurately() {
+        let mut printer = Node::new(1, "PRN1".to_string(), NodeKind::Printer, 0.0, 0.0, 1);
+        // Simulation mode always reports Simulation regardless of flags
+        assert_eq!(NodeEngine::of(&printer, LabMode::Simulation), NodeEngine::Simulation);
+
+        // Built-in office engine by default in RealQemu mode
+        assert_eq!(NodeEngine::of(&printer, LabMode::RealQemu), NodeEngine::BuiltInOffice);
+        assert!(NodeEngine::BuiltInOffice.has_power());
+
+        // Real QEMU VM mode for hybrid office device when a VM image is attached
+        printer.vm_image_path = Some("/tmp/ubuntu-printer.qcow2".to_string());
+        assert_eq!(NodeEngine::of(&printer, LabMode::RealQemu), NodeEngine::RealQemu);
+
+        // Docker container mode takes precedence when docker_image is configured
+        printer.vm_image_path = None;
+        printer.docker_image = Some("labing/printer:latest".to_string());
+        assert_eq!(NodeEngine::of(&printer, LabMode::RealQemu), NodeEngine::Docker);
+
+        // Optical PON devices
+        let olt = Node::new(2, "OLT1".to_string(), NodeKind::Olt, 0.0, 0.0, 4);
+        assert_eq!(NodeEngine::of(&olt, LabMode::RealQemu), NodeEngine::OpticalPon);
+
+        // Virtual L2 fabric hub/internet
+        let hub = Node::new(3, "HUB1".to_string(), NodeKind::Hub, 0.0, 0.0, 8);
+        assert_eq!(NodeEngine::of(&hub, LabMode::RealQemu), NodeEngine::VirtualFabric);
+        assert!(!NodeEngine::VirtualFabric.has_power());
+    }
+}

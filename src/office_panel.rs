@@ -14,6 +14,7 @@ use crate::office_engine::{
 };
 use crate::sim::{parse_ipv4, simulate_ping, Ipv4Cidr};
 use crate::theme::{danger_button, primary_button, soft_badge, subtle_button, ThemePalette};
+use crate::ui_kit::{section_card, status_dot_pill};
 use egui::{Align2, Color32, CornerRadius, FontId, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -22,66 +23,6 @@ use std::time::{Duration, Instant};
 pub struct OfficePanelResult {
     pub workspace_dirty: bool,
     pub power_toggle_ids: Vec<u32>,
-}
-
-/// Reusable rounded section container for structured, uncluttered device panel layouts.
-fn section_card(
-    ui: &mut egui::Ui,
-    p: &ThemePalette,
-    title: &str,
-    right_hint: Option<(&str, Color32)>,
-    add_contents: impl FnOnce(&mut egui::Ui),
-) {
-    egui::Frame::new()
-        .fill(p.surface)
-        .stroke(Stroke::new(1.0_f32, p.border))
-        .corner_radius(CornerRadius::same(9))
-        .inner_margin(Margin::same(12))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(title).size(10.5).strong().color(p.fg_dim));
-                if let Some((hint_txt, col)) = right_hint {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        soft_badge(ui, p, hint_txt, col);
-                    });
-                }
-            });
-            ui.add_space(6.0);
-            add_contents(ui);
-        });
-}
-
-/// Painted LED status pill (e.g. ONLINE / POWERED OFF) with high-contrast text.
-fn status_dot_pill(ui: &mut egui::Ui, p: &ThemePalette, label: &str, color: Color32, lit: bool) {
-    let fg = if lit { p.readable_accent(color) } else { p.fg_muted };
-    let bg = if lit {
-        p.tint(color, if p.is_dark() { 38 } else { 26 })
-    } else {
-        p.bg_elev_2
-    };
-    let border = if lit {
-        p.tint(color, if p.is_dark() { 115 } else { 85 })
-    } else {
-        p.border_strong
-    };
-    egui::Frame::new()
-        .fill(bg)
-        .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(CornerRadius::same(99))
-        .inner_margin(Margin::symmetric(9, 3))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
-                ui.painter().circle_filled(
-                    dot_rect.center(),
-                    3.2,
-                    if lit { color } else { p.fg_dim },
-                );
-                ui.label(RichText::new(label).size(11.0).strong().color(fg));
-            });
-        });
 }
 
 /// Sleek, consistent horizontal level bar with semantic color fill.
