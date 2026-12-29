@@ -4,6 +4,7 @@ mod canvas;
 mod catalog_data;
 mod docker_engine;
 mod model;
+mod net_tools;
 mod office_engine;
 mod office_panel;
 mod pages;

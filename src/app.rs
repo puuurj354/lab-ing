@@ -5,6 +5,10 @@ use crate::canvas::{
 };
 use crate::docker_engine::{default_docker_profile_for, DockerRuntimeManager};
 use crate::model::*;
+use crate::net_tools::{
+    render_chaos_failover_window, render_subnet_planner_window, ChaosFailoverState,
+    SubnetPlannerState,
+};
 use crate::office_engine::{wall_clock_date_hms, OfficeDeviceManager};
 use crate::office_panel::{render_office_device_panels, OfficePanelUiState};
 use crate::pages::*;
@@ -117,6 +121,8 @@ pub struct LabingApp {
     pub wireshark: WiresharkManager,
     pub office_mgr: OfficeDeviceManager,
     pub pro: ProToolsUiState,
+    pub subnet_planner: SubnetPlannerState,
+    pub chaos_failover: ChaosFailoverState,
     pub file_picker: AsyncFilePicker,
     pub custom_img_input: CustomImageInputState,
 
@@ -194,6 +200,8 @@ impl LabingApp {
             wireshark,
             office_mgr: OfficeDeviceManager::new(),
             pro: ProToolsUiState::default(),
+            subnet_planner: SubnetPlannerState::default(),
+            chaos_failover: ChaosFailoverState::default(),
             file_picker: AsyncFilePicker::default(),
             custom_img_input: CustomImageInputState::default(),
             canvas_view: CanvasViewState::default(),
@@ -317,6 +325,10 @@ impl LabingApp {
         self.pro.pon_otdr_onu_id = None;
         self.pro.fiber_modal_link_id = None;
         self.pro.nmap.source_node_id = None;
+        if let Some(idx) = self.active_lab_idx {
+            self.chaos_failover.heal_all(&mut self.saved_labs[idx]);
+        }
+        self.chaos_failover.reset_runtime();
         self.canvas_view.selected_node = None;
         self.canvas_view.selected_link = None;
         self.canvas_view.context_menu = None;
@@ -544,6 +556,15 @@ impl LabingApp {
                 CanvasAction::OpenNmap(src_opt) => {
                     self.pro.nmap.open = true;
                     self.pro.nmap.source_node_id = src_opt;
+                }
+                CanvasAction::OpenSubnetPlanner => {
+                    self.subnet_planner.open = true;
+                }
+                CanvasAction::OpenChaosTester(link_opt) => {
+                    self.chaos_failover.open = true;
+                    if let Some(lid) = link_opt {
+                        self.chaos_failover.target_link_id = Some(lid);
+                    }
                 }
                 CanvasAction::OpenOfficePanel(nid) => {
                     let is_real = self.active_lab().map(|l| l.mode == LabMode::RealQemu).unwrap_or(false);
@@ -3059,11 +3080,24 @@ impl eframe::App for LabingApp {
             }
         }
 
+        if let Some(idx) = self.active_lab_idx {
+            if !self.chaos_failover.active_faults.is_empty() || self.chaos_failover.probe_running {
+                let changed = self.chaos_failover.tick(&mut self.saved_labs[idx], now);
+                if changed {
+                    if self.saved_labs[idx].mode == LabMode::RealQemu {
+                        self.qemu.sync_fabric(&self.saved_labs[idx]);
+                    }
+                    self.workspace_dirty = true;
+                }
+            }
+        }
+
         let canvas_activities = self
             .active_lab()
             .map(|l| self.office_mgr.canvas_activity_snapshot(l, now))
             .unwrap_or_default();
         let active_captures = self.wireshark.active_targets();
+        let chaos_badges = self.chaos_failover.active_fault_badges(now);
         let wireshark_available = self.wireshark.wireshark_bin.is_some();
 
         if let Some(lab) = self.active_lab() {
@@ -3071,6 +3105,8 @@ impl eframe::App for LabingApp {
                 || (lab.mode == LabMode::RealQemu && self.qemu.running_count() > 0 && !self.consoles.is_empty())
                 || canvas_activities.values().any(|a| a.pulsing)
                 || !active_captures.is_empty()
+                || !chaos_badges.is_empty()
+                || self.chaos_failover.probe_running
             {
                 ctx.request_repaint_after(std::time::Duration::from_millis(60));
             }
@@ -3119,6 +3155,7 @@ impl eframe::App for LabingApp {
                             &mut self.pro,
                             &canvas_activities,
                             &active_captures,
+                            &chaos_badges,
                             now,
                             &mut canvas_actions,
                         );
@@ -3318,6 +3355,26 @@ impl eframe::App for LabingApp {
                 &mut self.workspace_dirty,
                 &mut page_toast,
             );
+            render_subnet_planner_window(
+                ctx,
+                &p,
+                &self.saved_labs[idx],
+                &mut self.subnet_planner,
+                &mut page_toast,
+            );
+            if render_chaos_failover_window(
+                ctx,
+                &p,
+                &mut self.saved_labs[idx],
+                &mut self.chaos_failover,
+                now,
+                &mut page_toast,
+            ) {
+                if self.saved_labs[idx].mode == LabMode::RealQemu {
+                    self.qemu.sync_fabric(&self.saved_labs[idx]);
+                }
+                self.workspace_dirty = true;
+            }
             render_add_node_modal(
                 ctx,
                 &p,

@@ -52,6 +52,8 @@ pub enum CanvasAction {
     OpenPonOtdr(Option<u32>),
     OpenFiberModal(u32),
     OpenNmap(Option<u32>),
+    OpenSubnetPlanner,
+    OpenChaosTester(Option<u32>),
     OpenConsole(u32),
     OpenDesktop(u32),
     OpenOfficePanel(u32),
@@ -343,6 +345,15 @@ pub fn render_topology_toolbar(
                             actions.push(CanvasAction::OpenNmap(None));
                             ui.close_menu();
                         }
+                        ui.separator();
+                        if ui.button("VLSM / Subnet Planner & IPAM").clicked() {
+                            actions.push(CanvasAction::OpenSubnetPlanner);
+                            ui.close_menu();
+                        }
+                        if ui.button("Network Chaos & Failover Tester").clicked() {
+                            actions.push(CanvasAction::OpenChaosTester(None));
+                            ui.close_menu();
+                        }
                     },
                 );
 
@@ -473,6 +484,7 @@ pub fn render_topology_canvas(
     pro: &mut ProToolsUiState,
     activities: &HashMap<u32, OfficeCanvasActivity>,
     active_captures: &HashSet<CaptureTarget>,
+    chaos_badges: &HashMap<u32, String>,
     time_s: f64,
     actions: &mut Vec<CanvasAction>,
 ) {
@@ -981,8 +993,17 @@ pub fn render_topology_canvas(
             draw_pill_label(&painter, mid - Vec2::new(0.0, 13.0), "WIRESHARK", pill_col, p.surface, 8.8);
         }
 
+        // Active Chaos countdown badge right on affected cable
+        let chaos_badge = chaos_badges.get(&link.id);
+        if let Some(lbl) = chaos_badge {
+            let pulse = ((time_s * 3.0).sin() as f32 * 0.5 + 0.5).clamp(0.0, 1.0);
+            let col = p.blend(p.danger, p.warn, pulse);
+            let y_off = if is_ws_captured { 25.0 } else { 15.0 };
+            draw_pill_label(&painter, mid + Vec2::new(0.0, y_off), lbl, col, p.surface, 8.8);
+        }
+
         // Subnet label at midpoint
-        if view.show.subnets && link.up && !link.impairment.is_impaired() && issue.is_none() && !is_ws_captured {
+        if view.show.subnets && link.up && !link.impairment.is_impaired() && issue.is_none() && !is_ws_captured && chaos_badge.is_none() {
             if let Some(subnet) = infer_link_subnet(lab, link) {
                 draw_pill_label(&painter, mid, &subnet, p.fg_dim, p.canvas_bg, 9.5 * view.zoom.clamp(0.85, 1.15));
             }
@@ -1603,6 +1624,10 @@ pub fn render_topology_canvas(
                                     }
                                     if ctx_menu_item(ui, p, CtxIcon::Sliders, "Link Quality (Delay / Loss)…", false) {
                                         actions.push(CanvasAction::OpenLinkImpairment(link_id));
+                                        close_menu = true;
+                                    }
+                                    if ctx_menu_item(ui, p, CtxIcon::Power, "Chaos / Failover Test…", false) {
+                                        actions.push(CanvasAction::OpenChaosTester(Some(link_id)));
                                         close_menu = true;
                                     }
                                     if link.fiber {
