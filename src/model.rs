@@ -992,6 +992,76 @@ pub struct TicketMetadata {
     pub selected_root_cause_idx: Option<usize>,
     #[serde(default)]
     pub revealed_hints: usize,
+    #[serde(default)]
+    pub elapsed_secs: f32,
+    #[serde(default)]
+    pub verify_attempts: u32,
+    #[serde(default)]
+    pub wrong_root_causes: u32,
+    #[serde(default)]
+    pub final_score: Option<u8>,
+}
+
+/// Persisted resolution scorecard recorded per account whenever a user closes an Incident Ticket.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TicketResolutionRecord {
+    pub catalog_id: String,
+    pub ticket_id: String,
+    pub title: String,
+    pub department: String,
+    pub resolved_at: String,
+    pub elapsed_secs: u32,
+    pub sla_minutes: u16,
+    pub within_sla: bool,
+    pub hints_used: usize,
+    pub verify_attempts: u32,
+    pub wrong_root_causes: u32,
+    pub score: u8,
+}
+
+/// Computes a fair, deterministic 40..=100 helpdesk resolution score based on SLA adherence,
+/// progressive hints opened, wrong root-cause submissions, and excessive verify retries.
+pub fn compute_ticket_score(
+    elapsed_secs: u32,
+    sla_minutes: u16,
+    hints_used: usize,
+    wrong_root_causes: u32,
+    verify_attempts: u32,
+) -> u8 {
+    let mut score: i32 = 100;
+    let sla_secs = (sla_minutes.max(1) as u32) * 60;
+    if elapsed_secs > sla_secs {
+        score -= 15;
+    }
+    score -= ((hints_used as i32) * 8).min(24);
+    score -= ((wrong_root_causes as i32) * 10).min(20);
+    score -= ((verify_attempts.saturating_sub(3) as i32) * 2).min(10);
+    score.clamp(40, 100) as u8
+}
+
+/// Letter grade badge corresponding to a ticket resolution score.
+pub fn ticket_score_grade(score: u8) -> &'static str {
+    if score >= 95 {
+        "S"
+    } else if score >= 85 {
+        "A"
+    } else if score >= 70 {
+        "B"
+    } else {
+        "C"
+    }
+}
+
+/// Formats elapsed/remaining seconds as `MM:SS` (or `H:MM:SS` when >= 1 hour).
+pub fn format_duration_mmss(total_secs: u32) -> String {
+    let h = total_secs / 3600;
+    let m = (total_secs % 3600) / 60;
+    let s = total_secs % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -22,6 +22,7 @@ pub const GLOBE_R: f32 = 34.0;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CanvasTool {
     Select,
+    BoxSelect,
     Connect {
         first: Option<(u32, String)>,
         picking_port_for: Option<u32>,
@@ -75,6 +76,14 @@ pub enum CanvasAction {
     NodeReboot(u32),
     NodeWipe(u32),
     DeleteNode(u32),
+    DeleteNodes(Vec<u32>),
+    SetNodesFloor { node_ids: Vec<u32>, floor: u8 },
+    PowerNodes { node_ids: Vec<u32>, power_on: bool },
+    AlignNodes { node_ids: Vec<u32>, horizontal: bool },
+    CaptureUndoPoint,
+    Undo,
+    Redo,
+    OpenTicketBuilder,
     ToggleLinkUp(u32),
     OpenLinkImpairment(u32),
     OpenPacketCapture(u32),
@@ -117,7 +126,9 @@ pub struct CanvasViewState {
     pub zoom: f32,
     pub tool: CanvasTool,
     pub selected_node: Option<u32>,
+    pub selected_nodes: HashSet<u32>,
     pub selected_link: Option<u32>,
+    pub marquee_start: Option<Pos2>,
     pub dragging_node: Option<u32>,
     pub dragging_zone: Option<u32>,
     pub resizing_zone: Option<u32>,
@@ -142,7 +153,9 @@ impl Default for CanvasViewState {
             zoom: 1.0,
             tool: CanvasTool::Select,
             selected_node: None,
+            selected_nodes: HashSet::new(),
             selected_link: None,
+            marquee_start: None,
             dragging_node: None,
             dragging_zone: None,
             resizing_zone: None,
@@ -223,6 +236,8 @@ pub fn render_topology_toolbar(
     wireshark_available: bool,
     inspector_open: &mut bool,
     ticket_window_open: bool,
+    undo_count: usize,
+    redo_count: usize,
     actions: &mut Vec<CanvasAction>,
 ) {
     let is_real_vm = lab.mode == LabMode::RealQemu;
@@ -268,6 +283,36 @@ pub fn render_topology_toolbar(
                 {
                     actions.push(CanvasAction::OpenAddZoneModal);
                 }
+
+                let is_box = matches!(view.tool, CanvasTool::BoxSelect);
+                if subtle_button(
+                    ui,
+                    p,
+                    if is_box { "Box Select..." } else { "Box Select" },
+                    is_box,
+                )
+                .on_hover_text("Drag a rectangle to multi-select & move devices together (or Shift+Drag / Ctrl+A)")
+                .clicked()
+                {
+                    view.tool = if is_box { CanvasTool::Select } else { CanvasTool::BoxSelect };
+                }
+
+                ui.add_enabled_ui(undo_count > 0, |ui| {
+                    if subtle_button(ui, p, "Undo", false)
+                        .on_hover_text(format!("Undo last topology change ({undo_count} saved) · Ctrl+Z"))
+                        .clicked()
+                    {
+                        actions.push(CanvasAction::Undo);
+                    }
+                });
+                ui.add_enabled_ui(redo_count > 0, |ui| {
+                    if subtle_button(ui, p, "Redo", false)
+                        .on_hover_text(format!("Redo topology change ({redo_count} available) · Ctrl+Y"))
+                        .clicked()
+                    {
+                        actions.push(CanvasAction::Redo);
+                    }
+                });
 
                 if !is_real_vm {
                     let is_ping = matches!(view.tool, CanvasTool::Ping { .. });
@@ -696,26 +741,52 @@ pub fn render_topology_canvas(
         view.needs_fit = false;
     }
 
-    // Cancel active tool on Escape
+    // Cancel active tool & clear multi-select on Escape
     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         view.tool = CanvasTool::Select;
         view.context_menu = None;
+        view.marquee_start = None;
+        view.selected_nodes.clear();
         pro.rf_wall_tool_active = false;
         pro.rf_wall_start_world = None;
     }
 
     // Power-user canvas shortcuts (only when no text box has keyboard focus)
     if !ui.ctx().wants_keyboard_input() {
-        let (k_fit, k_reset_zoom, k_connect, k_insp, k_del) = ui.input(|i| {
+        let (k_fit, k_reset_zoom, k_connect, k_insp, k_del, k_undo, k_redo, k_sel_all) = ui.input(|i| {
             let no_mods = !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command;
+            let ctrl = i.modifiers.ctrl || i.modifiers.command;
             (
                 no_mods && i.key_pressed(egui::Key::F),
                 no_mods && i.key_pressed(egui::Key::Num0),
                 no_mods && i.key_pressed(egui::Key::C),
                 no_mods && i.key_pressed(egui::Key::I),
                 i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace),
+                ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::Z),
+                ctrl && (i.key_pressed(egui::Key::Y) || (i.modifiers.shift && i.key_pressed(egui::Key::Z))),
+                ctrl && i.key_pressed(egui::Key::A),
             )
         });
+        if k_undo {
+            actions.push(CanvasAction::Undo);
+        }
+        if k_redo {
+            actions.push(CanvasAction::Redo);
+        }
+        if k_sel_all {
+            view.selected_nodes.clear();
+            for n in &lab.nodes {
+                if view.active_floor.map(|af| n.floor == af).unwrap_or(true) {
+                    view.selected_nodes.insert(n.id);
+                }
+            }
+            view.selected_node = if view.selected_nodes.len() == 1 {
+                view.selected_nodes.iter().next().copied()
+            } else {
+                None
+            };
+            view.selected_link = None;
+        }
         if k_fit {
             view.needs_fit = true;
         }
@@ -736,7 +807,11 @@ pub fn render_topology_canvas(
             actions.push(CanvasAction::ToggleInspector);
         }
         if k_del {
-            if let Some(nid) = view.selected_node {
+            if view.selected_nodes.len() > 1 {
+                let mut ids: Vec<u32> = view.selected_nodes.iter().copied().collect();
+                ids.sort_unstable();
+                actions.push(CanvasAction::DeleteNodes(ids));
+            } else if let Some(nid) = view.selected_node {
                 actions.push(CanvasAction::DeleteNode(nid));
             } else if let Some(lid) = view.selected_link {
                 actions.push(CanvasAction::DeleteLink(lid));
@@ -859,37 +934,89 @@ pub fn render_topology_canvas(
         None
     };
 
-    // Handle drag interactions
-    if drag_started && matches!(view.tool, CanvasTool::Select) {
-        if let Some(nid) = hovered_node_id {
+    // Handle drag interactions (Single/Group Node Drag, Zone Drag/Resize, Marquee Box-Select, Pan)
+    let shift_held = ui.input(|i| i.modifiers.shift);
+    if drag_started && matches!(view.tool, CanvasTool::Select | CanvasTool::BoxSelect) {
+        if matches!(view.tool, CanvasTool::BoxSelect) {
+            view.marquee_start = pointer_pos;
+            view.dragging_node = None;
+            view.dragging_zone = None;
+            view.resizing_zone = None;
+            view.context_menu = None;
+        } else if let Some(nid) = hovered_node_id {
+            actions.push(CanvasAction::CaptureUndoPoint);
             view.dragging_node = Some(nid);
             view.dragging_zone = None;
             view.resizing_zone = None;
-            view.selected_node = Some(nid);
+            view.marquee_start = None;
+            if !view.selected_nodes.contains(&nid) {
+                view.selected_nodes.clear();
+                view.selected_nodes.insert(nid);
+                view.selected_node = Some(nid);
+            }
             view.selected_link = None;
             view.context_menu = None;
         } else if let Some(zid) = hovered_zone_resize {
+            actions.push(CanvasAction::CaptureUndoPoint);
             view.resizing_zone = Some(zid);
             view.dragging_zone = None;
             view.dragging_node = None;
+            view.marquee_start = None;
             view.context_menu = None;
         } else if let Some(zid) = hovered_zone_header {
+            actions.push(CanvasAction::CaptureUndoPoint);
             view.dragging_zone = Some(zid);
             view.resizing_zone = None;
             view.dragging_node = None;
+            view.marquee_start = None;
+            view.context_menu = None;
+        } else if shift_held {
+            view.marquee_start = pointer_pos;
+            view.dragging_node = None;
+            view.dragging_zone = None;
+            view.resizing_zone = None;
             view.context_menu = None;
         } else {
             view.dragging_node = None;
             view.dragging_zone = None;
             view.resizing_zone = None;
+            view.marquee_start = None;
         }
     }
     if dragged {
         let delta = response.drag_delta();
-        if let Some(nid) = view.dragging_node {
-            if let Some(n) = lab.node_mut(nid) {
-                n.x += delta.x / view.zoom;
-                n.y += delta.y / view.zoom;
+        if let (Some(mstart), Some(mcur)) = (view.marquee_start, pointer_pos) {
+            let mrect = Rect::from_two_pos(mstart, mcur);
+            view.selected_nodes.clear();
+            for n in &lab.nodes {
+                if let Some(af) = view.active_floor {
+                    if n.floor != af {
+                        continue;
+                    }
+                }
+                if node_screen_rect(n, origin, view).intersects(mrect) {
+                    view.selected_nodes.insert(n.id);
+                }
+            }
+            view.selected_node = if view.selected_nodes.len() == 1 {
+                view.selected_nodes.iter().next().copied()
+            } else {
+                None
+            };
+            view.selected_link = None;
+        } else if let Some(nid) = view.dragging_node {
+            let dx = delta.x / view.zoom;
+            let dy = delta.y / view.zoom;
+            if view.selected_nodes.len() > 1 && view.selected_nodes.contains(&nid) {
+                for n in &mut lab.nodes {
+                    if view.selected_nodes.contains(&n.id) {
+                        n.x += dx;
+                        n.y += dy;
+                    }
+                }
+            } else if let Some(n) = lab.node_mut(nid) {
+                n.x += dx;
+                n.y += dy;
             }
         } else if let Some(zid) = view.resizing_zone {
             if let Some(z) = lab.zone_mut(zid) {
@@ -906,9 +1033,19 @@ pub fn render_topology_canvas(
         }
     }
     if drag_stopped {
+        if view.marquee_start.take().is_some() && matches!(view.tool, CanvasTool::BoxSelect) {
+            view.tool = CanvasTool::Select;
+        }
         if let Some(nid) = view.dragging_node.take() {
             if view.grid_snap {
-                if let Some(n) = lab.node_mut(nid) {
+                if view.selected_nodes.len() > 1 && view.selected_nodes.contains(&nid) {
+                    for n in &mut lab.nodes {
+                        if view.selected_nodes.contains(&n.id) {
+                            n.x = (n.x / 20.0).round() * 20.0;
+                            n.y = (n.y / 20.0).round() * 20.0;
+                        }
+                    }
+                } else if let Some(n) = lab.node_mut(nid) {
                     n.x = (n.x / 20.0).round() * 20.0;
                     n.y = (n.y / 20.0).round() * 20.0;
                 }
@@ -946,6 +1083,7 @@ pub fn render_topology_canvas(
                 }
                 if let Some(start) = pro.rf_wall_start_world.take() {
                     if (wpos - start).length() > 12.0 {
+                        actions.push(CanvasAction::CaptureUndoPoint);
                         let id = lab.rf_cfg.next_wall_id.max(1);
                         lab.rf_cfg.next_wall_id = id + 1;
                         lab.rf_cfg.walls.push(RfWall {
@@ -1004,11 +1142,29 @@ pub fn render_topology_canvas(
     } else if !pro.rf_wall_tool_active && primary_clicked {
         view.context_menu = None;
         match &mut view.tool {
-            CanvasTool::Select => {
-                if hovered_node_id.is_some() {
-                    view.selected_node = hovered_node_id;
+            CanvasTool::Select | CanvasTool::BoxSelect => {
+                if let Some(nid) = hovered_node_id {
+                    if shift_held {
+                        // Seed existing single selection into the set before toggling
+                        if let Some(prev) = view.selected_node {
+                            view.selected_nodes.insert(prev);
+                        }
+                        if !view.selected_nodes.remove(&nid) {
+                            view.selected_nodes.insert(nid);
+                        }
+                        view.selected_node = if view.selected_nodes.len() == 1 {
+                            view.selected_nodes.iter().next().copied()
+                        } else {
+                            None
+                        };
+                    } else {
+                        view.selected_nodes.clear();
+                        view.selected_nodes.insert(nid);
+                        view.selected_node = Some(nid);
+                    }
                     view.selected_link = None;
                 } else {
+                    view.selected_nodes.clear();
                     view.selected_node = None;
                     view.selected_link = hovered_link_id;
                 }
@@ -1345,7 +1501,7 @@ pub fn render_topology_canvas(
                 continue;
             }
         }
-        let is_selected = view.selected_node == Some(node.id);
+        let is_selected = view.selected_node == Some(node.id) || view.selected_nodes.contains(&node.id);
         let is_hovered = hovered_node_id == Some(node.id);
         let is_tool_src = matches!(&view.tool, CanvasTool::Ping { source: Some(id) } | CanvasTool::Trace { source: Some(id) } if *id == node.id)
             || matches!(&view.tool, CanvasTool::Connect { first: Some((id, _)), .. } if *id == node.id);
@@ -1366,6 +1522,18 @@ pub fn render_topology_canvas(
                 8.5,
             );
         }
+    }
+
+    // 7.5. Draw active Marquee Box-Selection rectangle
+    if let (Some(mstart), Some(mcur)) = (view.marquee_start, pointer_pos) {
+        let mrect = Rect::from_two_pos(mstart, mcur);
+        painter.rect(
+            mrect,
+            CornerRadius::same(4),
+            p.tint(p.primary, if p.is_dark() { 38 } else { 28 }),
+            Stroke::new(1.5_f32, p.primary),
+            egui::StrokeKind::Inside,
+        );
     }
 
     // 7. Draw Port Names & IPv4 Labels cleanly outside each node's bounding box
@@ -1454,7 +1622,19 @@ pub fn render_topology_canvas(
         ))
     } else {
         match &view.tool {
-            CanvasTool::Select => view.highlight_label.clone(),
+            CanvasTool::Select => {
+                if view.selected_nodes.len() > 1 {
+                    Some(format!(
+                        "{} devices selected — drag any selected device to move group, or Delete to remove (Esc to clear)",
+                        view.selected_nodes.len()
+                    ))
+                } else {
+                    view.highlight_label.clone()
+                }
+            }
+            CanvasTool::BoxSelect => {
+                Some("Box Select mode: drag a rectangle around devices to select & move them together (Esc to cancel)".to_string())
+            }
             CanvasTool::Connect { first: None, .. } => {
                 Some("Connect mode: click the first device to cable (Esc to cancel)".to_string())
             }

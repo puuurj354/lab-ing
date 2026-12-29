@@ -480,6 +480,7 @@ pub enum FilePickerContext {
     DockerTarAddNodeModal,
     EditEngineQemu,
     EditEngineDockerTar,
+    CatalogYamlImport,
 }
 
 impl Default for AsyncFilePicker {
@@ -518,9 +519,19 @@ impl AsyncFilePicker {
                 | FilePickerContext::DockerTarAddNodeModal
                 | FilePickerContext::EditEngineDockerTar
         );
+        let is_catalog_yaml = matches!(context, FilePickerContext::CatalogYamlImport);
         thread::spawn(move || {
             let output = if picker_cmd.0 {
-                if is_docker_tar {
+                if is_catalog_yaml {
+                    Command::new(&picker_cmd.1)
+                        .args([
+                            "--file-selection",
+                            "--title=Lab-ing — Import YAML Catalog / Ticket Pack",
+                            "--file-filter=YAML Catalog Packs (*.yaml *.yml) | *.yaml *.yml",
+                            "--file-filter=All files | *",
+                        ])
+                        .output()
+                } else if is_docker_tar {
                     Command::new(&picker_cmd.1)
                         .args([
                             "--file-selection",
@@ -539,6 +550,14 @@ impl AsyncFilePicker {
                         ])
                         .output()
                 }
+            } else if is_catalog_yaml {
+                Command::new(&picker_cmd.1)
+                    .args([
+                        "--getopenfilename",
+                        ".",
+                        "*.yaml *.yml | YAML Catalog Packs",
+                    ])
+                    .output()
             } else if is_docker_tar {
                 Command::new(&picker_cmd.1)
                     .args([

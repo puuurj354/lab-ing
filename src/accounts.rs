@@ -1,4 +1,4 @@
-use crate::model::{Lab, LabMode, LabSnapshot};
+use crate::model::{Lab, LabMode, LabSnapshot, TicketResolutionRecord};
 use crate::theme::ThemeMode;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -49,6 +49,8 @@ pub struct AccountWorkspace {
     pub preferred_mode: LabMode,
     #[serde(default)]
     pub completed_tickets: Vec<String>,
+    #[serde(default)]
+    pub ticket_history: Vec<TicketResolutionRecord>,
     #[serde(default = "default_ui_scale")]
     pub ui_scale: f32,
     #[serde(default = "default_canvas_label_scale")]
@@ -72,6 +74,7 @@ impl Default for AccountWorkspace {
             prefer_native_terminal: true,
             preferred_mode: LabMode::Simulation,
             completed_tickets: Vec::new(),
+            ticket_history: Vec::new(),
             ui_scale: default_ui_scale(),
             canvas_label_scale: default_canvas_label_scale(),
             ticket_font_scale: default_ticket_font_scale(),

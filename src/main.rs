@@ -2,6 +2,7 @@ mod accounts;
 mod app;
 mod canvas;
 mod catalog_data;
+mod catalog_pack;
 mod catalog_page;
 mod docker_engine;
 mod inspector;

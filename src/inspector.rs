@@ -31,6 +31,7 @@ pub struct InspectorCtx<'a> {
     pub chaos_badges: &'a HashMap<u32, String>,
     pub ticket_checks: &'a [CheckResult],
     pub selected_node: Option<u32>,
+    pub selected_nodes: &'a HashSet<u32>,
     pub selected_link: Option<u32>,
 }
 
@@ -156,7 +157,10 @@ pub fn render_inspector_panel(
                 .show(ui, |ui| {
                     // Reserve right padding so the scrollbar never overlaps buttons
                     ui.set_max_width(ui.available_width() - 8.0);
-                    if let Some(node) = c.selected_node.and_then(|id| c.lab.node(id)) {
+                    if c.selected_nodes.len() > 1 {
+                        render_compact_ticket_banner(ui, p, c, actions);
+                        render_multi_select_inspector(ui, p, c, actions);
+                    } else if let Some(node) = c.selected_node.and_then(|id| c.lab.node(id)) {
                         render_compact_ticket_banner(ui, p, c, actions);
                         render_node_inspector(ui, p, c, node, actions);
                     } else if let Some(link) = c.selected_link.and_then(|id| c.lab.link(id)) {
@@ -825,12 +829,128 @@ fn render_lab_summary(
         }
     });
     ui.add_space(SP_XS);
-    if action_button(ui, p, "+ Add Zone", BtnKind::Ghost, true).clicked() {
-        actions.push(CanvasAction::OpenAddZoneModal);
-    }
+    ui.columns(2, |cols| {
+        if action_button(&mut cols[0], p, "+ Add Zone", BtnKind::Ghost, true).clicked() {
+            actions.push(CanvasAction::OpenAddZoneModal);
+        }
+        if action_button(&mut cols[1], p, "Save as Ticket", BtnKind::Ghost, true)
+            .on_hover_text("Package this lab into a custom External YAML Ticket or Blueprint")
+            .clicked()
+        {
+            actions.push(CanvasAction::OpenTicketBuilder);
+        }
+    });
 
     ui.add_space(SP_M);
-    caption(ui, p, "Click a device or cable on the canvas to inspect and control it here.");
+    caption(ui, p, "Click a device/cable to inspect, Shift+Drag to multi-select, or Ctrl+Z to undo.");
+}
+
+// =============================================================================
+// Multi-Selection Group Inspector
+// =============================================================================
+
+fn render_multi_select_inspector(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    c: &InspectorCtx,
+    actions: &mut Vec<CanvasAction>,
+) {
+    let mut ids: Vec<u32> = c
+        .selected_nodes
+        .iter()
+        .copied()
+        .filter(|id| c.lab.node(*id).is_some())
+        .collect();
+    ids.sort_unstable();
+
+    ui.label(
+        RichText::new(format!("{} Devices Selected", ids.len()))
+            .size(16.0)
+            .strong()
+            .color(p.fg),
+    );
+    ui.label(
+        RichText::new("Drag any selected node on the canvas to move the whole group together.")
+            .size(11.5)
+            .color(p.fg_dim),
+    );
+    ui.add_space(SP_S);
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+        for &id in &ids {
+            if let Some(n) = c.lab.node(id) {
+                soft_badge(ui, p, &n.name, p.primary);
+            }
+        }
+    });
+
+    section_heading(ui, p, "GROUP ALIGNMENT");
+    ui.columns(2, |cols| {
+        if action_button(&mut cols[0], p, "Align Row", BtnKind::Neutral, true)
+            .on_hover_text("Align all selected devices into one horizontal row")
+            .clicked()
+        {
+            actions.push(CanvasAction::AlignNodes {
+                node_ids: ids.clone(),
+                horizontal: true,
+            });
+        }
+        if action_button(&mut cols[1], p, "Align Column", BtnKind::Neutral, true)
+            .on_hover_text("Align all selected devices into one vertical column")
+            .clicked()
+        {
+            actions.push(CanvasAction::AlignNodes {
+                node_ids: ids.clone(),
+                horizontal: false,
+            });
+        }
+    });
+
+    if c.lab.floor_count() > 1 {
+        section_heading(ui, p, "MOVE ALL TO FLOOR");
+        ui.horizontal_wrapped(|ui| {
+            for fi in 0..c.lab.floor_count() {
+                if crate::theme::subtle_button(ui, p, &format!("F{}", fi + 1), false)
+                    .on_hover_text(c.lab.floor_label(fi))
+                    .clicked()
+                {
+                    actions.push(CanvasAction::SetNodesFloor {
+                        node_ids: ids.clone(),
+                        floor: fi,
+                    });
+                }
+            }
+        });
+    }
+
+    section_heading(ui, p, "GROUP POWER & ACTIONS");
+    ui.columns(2, |cols| {
+        if action_button(&mut cols[0], p, "Power On All", BtnKind::Primary, true).clicked() {
+            actions.push(CanvasAction::PowerNodes {
+                node_ids: ids.clone(),
+                power_on: true,
+            });
+        }
+        if action_button(&mut cols[1], p, "Power Off All", BtnKind::Neutral, true).clicked() {
+            actions.push(CanvasAction::PowerNodes {
+                node_ids: ids.clone(),
+                power_on: false,
+            });
+        }
+    });
+    ui.add_space(SP_S);
+    if action_button(
+        ui,
+        p,
+        &format!("Delete {} Selected Devices", ids.len()),
+        BtnKind::Danger,
+        true,
+    )
+    .clicked()
+    {
+        actions.push(CanvasAction::DeleteNodes(ids));
+    }
 }
 
 // =============================================================================
@@ -938,15 +1058,33 @@ fn render_ticket_or_course_panel(
                     soft_badge(ui, p, &tkt.ticket_id, accent);
                     soft_badge(ui, p, tkt.priority.label(), ticket_priority_color(p, tkt.priority));
                     if tkt.resolved {
-                        status_dot_pill(ui, p, "RESOLVED", p.accent, true);
-                    } else if total_cnt > 0 {
-                        let all_ok = passed_cnt == total_cnt;
-                        soft_badge(
-                            ui,
-                            p,
-                            &format!("{passed_cnt}/{total_cnt} PASS"),
-                            if all_ok { p.accent } else { p.danger },
-                        );
+                        let lbl = match tkt.final_score {
+                            Some(sc) => format!("RESOLVED · {sc} ({})", ticket_score_grade(sc)),
+                            None => "RESOLVED".to_string(),
+                        };
+                        status_dot_pill(ui, p, &lbl, p.accent, true);
+                    } else {
+                        let sla_secs = (tkt.sla_minutes.max(1) as u32) * 60;
+                        let elapsed = tkt.elapsed_secs.max(0.0) as u32;
+                        let (sla_txt, sla_col) = if elapsed <= sla_secs {
+                            let rem = sla_secs - elapsed;
+                            (
+                                format!("SLA {}", format_duration_mmss(rem)),
+                                if rem * 4 <= sla_secs { p.warn } else { p.accent },
+                            )
+                        } else {
+                            ("SLA BREACHED".to_string(), p.danger)
+                        };
+                        soft_badge(ui, p, &sla_txt, sla_col);
+                        if total_cnt > 0 {
+                            let all_ok = passed_cnt == total_cnt;
+                            soft_badge(
+                                ui,
+                                p,
+                                &format!("{passed_cnt}/{total_cnt} PASS"),
+                                if all_ok { p.accent } else { p.danger },
+                            );
+                        }
                     }
                 });
                 ui.add_space(SP_XS);

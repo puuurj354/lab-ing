@@ -6,7 +6,10 @@
 //! the topology canvas or altering canvas/sidebar fonts.
 
 use crate::canvas::CanvasAction;
-use crate::model::{CheckResult, CourseMetadata, Lab, TicketMetadata, TicketPriority};
+use crate::model::{
+    format_duration_mmss, ticket_score_grade, CheckResult, CourseMetadata, Lab, TicketMetadata,
+    TicketPriority,
+};
 use crate::theme::{soft_badge, subtle_button, ThemePalette};
 use crate::ui_kit::{
     action_button, notice_banner, segmented_tabs, status_dot_pill, BtnKind, SP_L, SP_M, SP_S, SP_XS,
@@ -289,9 +292,24 @@ fn render_window_controls(
             soft_badge(ui, p, &tkt.ticket_id, accent);
             soft_badge(ui, p, tkt.priority.label(), priority_color(p, tkt.priority));
             if tkt.resolved {
-                status_dot_pill(ui, p, "RESOLVED", p.accent, true);
+                let score_txt = if let Some(sc) = tkt.final_score {
+                    format!("RESOLVED · {} ({}) · {}", sc, ticket_score_grade(sc), format_duration_mmss(tkt.elapsed_secs as u32))
+                } else {
+                    "RESOLVED".to_string()
+                };
+                status_dot_pill(ui, p, &score_txt, p.accent, true);
             } else {
-                soft_badge(ui, p, &format!("SLA {}m", tkt.sla_minutes), p.fg_dim);
+                let sla_secs = (tkt.sla_minutes.max(1) as u32) * 60;
+                let elapsed = tkt.elapsed_secs.max(0.0) as u32;
+                let (sla_lbl, sla_col) = if elapsed <= sla_secs {
+                    let rem = sla_secs - elapsed;
+                    let col = if rem * 4 <= sla_secs { p.warn } else { p.accent };
+                    (format!("SLA {} left", format_duration_mmss(rem)), col)
+                } else {
+                    let over = elapsed - sla_secs;
+                    (format!("SLA BREACHED (+{})", format_duration_mmss(over)), p.danger)
+                };
+                status_dot_pill(ui, p, &sla_lbl, sla_col, true);
             }
             if !ticket_checks.is_empty() {
                 let passed = ticket_checks.iter().filter(|r| r.passed).count();
@@ -636,9 +654,48 @@ fn render_ticket_verify_section(
             notice_banner(
                 ui,
                 p,
-                "Ticket Closed & Resolved! Completion has been saved to your account.",
+                "Ticket Closed & Resolved! Completion scorecard has been saved to your account.",
                 p.accent,
             );
+            ui.add_space(SP_XS);
+            let elapsed = tkt.elapsed_secs.max(0.0) as u32;
+            let sla_secs = (tkt.sla_minutes.max(1) as u32) * 60;
+            let within_sla = elapsed <= sla_secs;
+            let score = tkt.final_score.unwrap_or(100);
+            let grade = ticket_score_grade(score);
+            egui::Frame::new()
+                .fill(p.surface)
+                .stroke(Stroke::new(1.0_f32, p.tint(p.accent, 110)))
+                .corner_radius(CornerRadius::same(9))
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("RESOLUTION SCORECARD")
+                                .size(scaled(10.8, scale))
+                                .strong()
+                                .color(p.fg_dim),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            soft_badge(ui, p, &format!("Score {score}/100 (Grade {grade})"), p.accent);
+                        });
+                    });
+                    ui.add_space(SP_XS);
+                    ui.label(
+                        RichText::new(format!(
+                            "Time: {} / {:02}:00 ({})   |   Hints: {}   |   Verify Runs: {}   |   Wrong RC: {}",
+                            format_duration_mmss(elapsed),
+                            tkt.sla_minutes,
+                            if within_sla { "Within SLA" } else { "SLA Breached" },
+                            tkt.revealed_hints,
+                            tkt.verify_attempts.max(1),
+                            tkt.wrong_root_causes
+                        ))
+                        .size(scaled(12.0, scale))
+                        .color(p.fg_muted),
+                    );
+                });
         } else if !tkt.root_cause_options.is_empty() {
             egui::Frame::new()
                 .fill(p.tint(p.accent, if p.is_dark() { 26 } else { 16 }))

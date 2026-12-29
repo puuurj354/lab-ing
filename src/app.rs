@@ -4,6 +4,10 @@ use crate::canvas::{
     CanvasViewState,
 };
 use crate::catalog_data::try_build_catalog_lab;
+use crate::catalog_pack::{
+    render_catalog_yaml_modal, render_ticket_builder_modal, CatalogYamlModalState,
+    ExternalCatalogStore, TicketBuilderState,
+};
 use crate::catalog_page::{render_catalog_page, CatalogPageAction, CatalogPageState};
 use crate::docker_engine::{default_docker_profile_for, DockerLogSlot, DockerRuntimeManager};
 use crate::inspector::{render_inspector_panel, InspectorCtx};
@@ -103,12 +107,65 @@ enum PendingConfirmAction {
         name: String,
         cables: usize,
     },
+    DeleteNodes {
+        node_ids: Vec<u32>,
+        cables: usize,
+    },
     WipeNode {
         node_id: u32,
         name: String,
         is_real: bool,
         is_docker: bool,
     },
+}
+
+const MAX_UNDO_STEPS: usize = 40;
+
+#[derive(Default)]
+pub struct LabUndoStack {
+    pub undo: Vec<Lab>,
+    pub redo: Vec<Lab>,
+}
+
+impl LabUndoStack {
+    pub fn push(&mut self, snapshot: Lab) {
+        self.undo.push(snapshot);
+        if self.undo.len() > MAX_UNDO_STEPS {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    pub fn undo(&mut self, current: &mut Lab) -> bool {
+        let Some(prev) = self.undo.pop() else {
+            return false;
+        };
+        let cur_snap = current.clone();
+        self.redo.push(cur_snap);
+        if self.redo.len() > MAX_UNDO_STEPS {
+            self.redo.remove(0);
+        }
+        *current = prev;
+        true
+    }
+
+    pub fn redo(&mut self, current: &mut Lab) -> bool {
+        let Some(next) = self.redo.pop() else {
+            return false;
+        };
+        let cur_snap = current.clone();
+        self.undo.push(cur_snap);
+        if self.undo.len() > MAX_UNDO_STEPS {
+            self.undo.remove(0);
+        }
+        *current = next;
+        true
+    }
+
+    pub fn clear(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+    }
 }
 
 impl Default for ZoneModalState {
@@ -145,8 +202,13 @@ pub struct LabingApp {
     pub snapshots: Vec<LabSnapshot>,
     pub next_snap_id: u32,
     pub completed_tickets: Vec<String>,
+    pub ticket_history: Vec<TicketResolutionRecord>,
     pub ticket_checks: Vec<CheckResult>,
     pub ticket_window: TicketWindowState,
+    pub external_catalog: ExternalCatalogStore,
+    pub ticket_builder: TicketBuilderState,
+    pub catalog_yaml_modal: CatalogYamlModalState,
+    pub undo_stack: LabUndoStack,
     pub workspace_dirty: bool,
     pub last_saved_label: String,
 
@@ -193,6 +255,7 @@ pub struct LabingApp {
     pub toast: Option<(String, f64)>,
     pub sim_tick: u32,
     pub last_tick_time: f64,
+    pub last_sla_frame_time: f64,
 
     // Mandatory --screenshot support
     pub screenshot_path: Option<PathBuf>,
@@ -212,6 +275,7 @@ impl LabingApp {
         let docker = DockerRuntimeManager::new(qemu.host.data_dir.clone());
         let wireshark = WiresharkManager::new(qemu.host.data_dir.clone());
         let account_store = AccountStore::load(qemu.host.data_dir.clone());
+        let external_catalog = ExternalCatalogStore::load(&qemu.host.data_dir);
 
         let mut app = Self {
             theme: ThemeMode::Day,
@@ -236,8 +300,13 @@ impl LabingApp {
             snapshots: Vec::new(),
             next_snap_id: 1,
             completed_tickets: Vec::new(),
+            ticket_history: Vec::new(),
             ticket_checks: Vec::new(),
             ticket_window: TicketWindowState::default(),
+            external_catalog,
+            ticket_builder: TicketBuilderState::default(),
+            catalog_yaml_modal: CatalogYamlModalState::default(),
+            undo_stack: LabUndoStack::default(),
             workspace_dirty: false,
             last_saved_label: "Synced".to_string(),
             qemu,
@@ -278,6 +347,7 @@ impl LabingApp {
             toast: None,
             sim_tick: 0,
             last_tick_time: 0.0,
+            last_sla_frame_time: 0.0,
             screenshot_path: screenshot_path.clone(),
             screenshot_frames: 0,
             screenshot_requested: false,
@@ -325,6 +395,7 @@ impl LabingApp {
         self.snapshots = ws.snapshots;
         self.next_snap_id = ws.next_snap_id.max(1);
         self.completed_tickets = ws.completed_tickets;
+        self.ticket_history = ws.ticket_history;
         self.ticket_checks.clear();
         self.theme = ws.theme;
         self.ui_scale = ws.ui_scale.clamp(0.85, 1.40);
@@ -391,7 +462,9 @@ impl LabingApp {
         }
         self.chaos_failover.reset_runtime();
         self.canvas_view.selected_node = None;
+        self.canvas_view.selected_nodes.clear();
         self.canvas_view.selected_link = None;
+        self.canvas_view.marquee_start = None;
         self.canvas_view.context_menu = None;
         self.canvas_view.highlighted_links.clear();
         self.canvas_view.highlight_label = None;
@@ -399,6 +472,7 @@ impl LabingApp {
         self.ticket_checks.clear();
         self.ticket_window.open = false;
         self.ticket_window.maximized = false;
+        self.undo_stack.clear();
     }
 
     fn persist_active_workspace(&mut self) {
@@ -418,6 +492,7 @@ impl LabingApp {
             prefer_native_terminal: true,
             preferred_mode: self.preferred_mode,
             completed_tickets: self.completed_tickets.clone(),
+            ticket_history: self.ticket_history.clone(),
             ui_scale: self.ui_scale.clamp(0.85, 1.40),
             canvas_label_scale: self.canvas_view.label_scale.clamp(0.80, 1.80),
             ticket_font_scale: self.ticket_window.font_scale,
@@ -457,7 +532,9 @@ impl LabingApp {
         self.last_qemu_lab_id = None;
         self.snapshots.clear();
         self.completed_tickets.clear();
+        self.ticket_history.clear();
         self.ticket_checks.clear();
+        self.undo_stack.clear();
     }
 
     fn active_lab(&self) -> Option<&Lab> {
@@ -466,6 +543,12 @@ impl LabingApp {
 
     fn active_lab_mut(&mut self) -> Option<&mut Lab> {
         self.active_lab_idx.and_then(|i| self.saved_labs.get_mut(i))
+    }
+
+    fn push_undo_snapshot(&mut self) {
+        if let Some(lab) = self.active_lab().cloned() {
+            self.undo_stack.push(lab);
+        }
     }
 
     fn current_canvas_mode(&self) -> LabMode {
@@ -616,6 +699,7 @@ impl LabingApp {
                     }
                 }
                 CanvasAction::DeleteZone(zid) => {
+                    self.push_undo_snapshot();
                     if let Some(lab) = self.active_lab_mut() {
                         lab.delete_zone(zid);
                         self.workspace_dirty = true;
@@ -1088,10 +1172,189 @@ impl LabingApp {
                         }
                     }
                 }
+                CanvasAction::DeleteNodes(node_ids) => {
+                    if let Some(lab) = self.active_lab() {
+                        let valid_ids: Vec<u32> = node_ids
+                            .into_iter()
+                            .filter(|id| lab.node(*id).is_some())
+                            .collect();
+                        if valid_ids.len() == 1 {
+                            let nid = valid_ids[0];
+                            if let Some(node) = lab.node(nid) {
+                                let cables = lab
+                                    .links
+                                    .iter()
+                                    .filter(|l| l.a_node == nid || l.b_node == nid)
+                                    .count();
+                                self.pending_confirm = Some(PendingConfirmAction::DeleteNode {
+                                    node_id: nid,
+                                    name: node.name.clone(),
+                                    cables,
+                                });
+                            }
+                        } else if valid_ids.len() > 1 {
+                            let cables = lab
+                                .links
+                                .iter()
+                                .filter(|l| valid_ids.contains(&l.a_node) || valid_ids.contains(&l.b_node))
+                                .count();
+                            self.pending_confirm = Some(PendingConfirmAction::DeleteNodes {
+                                node_ids: valid_ids,
+                                cables,
+                            });
+                        }
+                    }
+                }
+                CanvasAction::SetNodesFloor { node_ids, floor } => {
+                    self.push_undo_snapshot();
+                    let mut moved = 0usize;
+                    let mut floor_lbl = String::new();
+                    if let Some(lab) = self.active_lab_mut() {
+                        lab.ensure_floors();
+                        let clamped = floor.min(lab.floor_count().saturating_sub(1));
+                        floor_lbl = lab.floor_label(clamped);
+                        for nid in node_ids {
+                            if let Some(n) = lab.node_mut(nid) {
+                                n.floor = clamped;
+                                moved += 1;
+                            }
+                        }
+                    }
+                    if moved > 0 {
+                        if let Some(lab) = self.active_lab() {
+                            if lab.mode == LabMode::RealQemu {
+                                self.qemu.sync_fabric(lab);
+                            }
+                        }
+                        self.workspace_dirty = true;
+                        self.set_toast(format!("Moved {moved} device(s) to {floor_lbl}"), now);
+                    }
+                }
+                CanvasAction::PowerNodes { node_ids, power_on } => {
+                    let mut toggled = Vec::new();
+                    if let Some(lab) = self.active_lab() {
+                        for nid in node_ids {
+                            if let Some(n) = lab.node(nid) {
+                                let is_on = n.state == NodeState::Running;
+                                if is_on != power_on {
+                                    toggled.push(CanvasAction::NodePowerToggle(nid));
+                                }
+                            }
+                        }
+                    }
+                    let cnt = toggled.len();
+                    if cnt > 0 {
+                        self.handle_canvas_actions(toggled, now);
+                        self.set_toast(
+                            format!(
+                                "{} {cnt} selected device(s)",
+                                if power_on { "Powered ON" } else { "Powered OFF" }
+                            ),
+                            now,
+                        );
+                    }
+                }
+                CanvasAction::AlignNodes { node_ids, horizontal } => {
+                    if node_ids.len() >= 2 {
+                        self.push_undo_snapshot();
+                        if let Some(lab) = self.active_lab_mut() {
+                            let mut coords: Vec<(u32, f32, f32)> = node_ids
+                                .iter()
+                                .filter_map(|&id| lab.node(id).map(|n| (id, n.x, n.y)))
+                                .collect();
+                            if coords.len() >= 2 {
+                                if horizontal {
+                                    coords.sort_by(|a, b| a.1.total_cmp(&b.1));
+                                    let avg_y = (coords.iter().map(|c| c.2).sum::<f32>() / coords.len() as f32 / 20.0).round() * 20.0;
+                                    let start_x = (coords[0].1 / 20.0).round() * 20.0;
+                                    for (i, (id, _, _)) in coords.iter().enumerate() {
+                                        if let Some(n) = lab.node_mut(*id) {
+                                            n.x = start_x + (i as f32) * 240.0;
+                                            n.y = avg_y;
+                                        }
+                                    }
+                                } else {
+                                    coords.sort_by(|a, b| a.2.total_cmp(&b.2));
+                                    let avg_x = (coords.iter().map(|c| c.1).sum::<f32>() / coords.len() as f32 / 20.0).round() * 20.0;
+                                    let start_y = (coords[0].2 / 20.0).round() * 20.0;
+                                    for (i, (id, _, _)) in coords.iter().enumerate() {
+                                        if let Some(n) = lab.node_mut(*id) {
+                                            n.x = avg_x;
+                                            n.y = start_y + (i as f32) * 100.0;
+                                        }
+                                    }
+                                }
+                                self.workspace_dirty = true;
+                                self.set_toast(
+                                    format!(
+                                        "Aligned {} devices {}",
+                                        coords.len(),
+                                        if horizontal { "horizontally" } else { "vertically" }
+                                    ),
+                                    now,
+                                );
+                            }
+                        }
+                    }
+                }
+                CanvasAction::CaptureUndoPoint => {
+                    self.push_undo_snapshot();
+                }
+                CanvasAction::Undo => {
+                    let did = if let Some(idx) = self.active_lab_idx {
+                        self.undo_stack.undo(&mut self.saved_labs[idx])
+                    } else {
+                        false
+                    };
+                    if did {
+                        self.canvas_view.selected_nodes.clear();
+                        self.canvas_view.selected_node = None;
+                        self.canvas_view.selected_link = None;
+                        if let Some(lab) = self.active_lab() {
+                            if lab.mode == LabMode::RealQemu {
+                                self.qemu.sync_fabric(lab);
+                            }
+                            self.wireshark.sync_wifi_links(lab, &self.qemu.fabric);
+                        }
+                        self.refresh_active_ticket_checks();
+                        self.workspace_dirty = true;
+                        self.set_toast("Undid last topology edit".to_string(), now);
+                    }
+                }
+                CanvasAction::Redo => {
+                    let did = if let Some(idx) = self.active_lab_idx {
+                        self.undo_stack.redo(&mut self.saved_labs[idx])
+                    } else {
+                        false
+                    };
+                    if did {
+                        self.canvas_view.selected_nodes.clear();
+                        self.canvas_view.selected_node = None;
+                        self.canvas_view.selected_link = None;
+                        if let Some(lab) = self.active_lab() {
+                            if lab.mode == LabMode::RealQemu {
+                                self.qemu.sync_fabric(lab);
+                            }
+                            self.wireshark.sync_wifi_links(lab, &self.qemu.fabric);
+                        }
+                        self.refresh_active_ticket_checks();
+                        self.workspace_dirty = true;
+                        self.set_toast("Redid topology edit".to_string(), now);
+                    }
+                }
+                CanvasAction::OpenTicketBuilder => {
+                    if let Some(lab) = self.active_lab().cloned() {
+                        let next_seq = self.external_catalog.entries.len() + 1;
+                        self.ticket_builder.open_from_lab(&lab, next_seq);
+                    } else {
+                        self.set_toast("Open a lab first to package it as a custom ticket.".to_string(), now);
+                    }
+                }
                 CanvasAction::ToggleInspector => {
                     self.inspector_open = !self.inspector_open;
                 }
                 CanvasAction::AddFloor => {
+                    self.push_undo_snapshot();
                     let res = self.active_lab_mut().map(|lab| lab.add_floor(None));
                     match res {
                         Some(Ok(fi)) => {
@@ -1106,6 +1369,7 @@ impl LabingApp {
                     }
                 }
                 CanvasAction::RemoveTopFloor => {
+                    self.push_undo_snapshot();
                     let res = self.active_lab_mut().map(|lab| lab.remove_top_floor());
                     match res {
                         Some(Ok(removed)) => {
@@ -1131,6 +1395,7 @@ impl LabingApp {
                     }
                 }
                 CanvasAction::SetNodeFloor { node_id, floor } => {
+                    self.push_undo_snapshot();
                     let mut moved_name = None;
                     if let Some(lab) = self.active_lab_mut() {
                         lab.ensure_floors();
@@ -1154,6 +1419,7 @@ impl LabingApp {
                     self.canvas_view.view_mode = mode;
                 }
                 CanvasAction::ToggleLinkUp(lid) => {
+                    self.push_undo_snapshot();
                     let is_real = self.active_lab().map(|l| l.mode == LabMode::RealQemu).unwrap_or(false);
                     let msg = if let Some(l) = self.active_lab_mut().and_then(|lab| lab.link_mut(lid)) {
                         l.up = !l.up;
@@ -1273,6 +1539,7 @@ impl LabingApp {
                     }
                 }
                 CanvasAction::DeleteLink(lid) => {
+                    self.push_undo_snapshot();
                     if self.wireshark.is_capturing(CaptureTarget::Cable(lid)) {
                         self.wireshark
                             .stop_capture(CaptureTarget::Cable(lid), &self.qemu.fabric);
@@ -1292,12 +1559,16 @@ impl LabingApp {
                     self.set_toast(format!("Deleted cable #{lid}"), now);
                 }
                 CanvasAction::CreateLink { a_node, a_port, b_node, b_port } => {
+                    let undo_snap = self.active_lab().cloned();
                     let is_real = self.active_lab().map(|l| l.mode == LabMode::RealQemu).unwrap_or(false);
                     let added = self
                         .active_lab_mut()
                         .and_then(|lab| lab.add_link(a_node, a_port.clone(), b_node, b_port.clone()))
                         .is_some();
                     if added {
+                        if let Some(s) = undo_snap {
+                            self.undo_stack.push(s);
+                        }
                         if let Some(lab) = self.active_lab() {
                             if is_real {
                                 self.qemu.sync_fabric(lab);
@@ -1311,11 +1582,14 @@ impl LabingApp {
                     }
                 }
                 CanvasAction::SelectNode(nid) => {
+                    self.canvas_view.selected_nodes.clear();
+                    self.canvas_view.selected_nodes.insert(nid);
                     self.canvas_view.selected_node = Some(nid);
                     self.canvas_view.selected_link = None;
                     self.inspector_open = true;
                 }
                 CanvasAction::SelectLink(lid) => {
+                    self.canvas_view.selected_nodes.clear();
                     self.canvas_view.selected_link = Some(lid);
                     self.canvas_view.selected_node = None;
                     self.inspector_open = true;
@@ -1330,6 +1604,14 @@ impl LabingApp {
                     }
                 }
                 CanvasAction::VerifyActiveTicket => {
+                    if let Some(lab) = self.active_lab_mut() {
+                        if let Some(tkt) = &mut lab.ticket {
+                            if !tkt.resolved {
+                                tkt.verify_attempts = tkt.verify_attempts.saturating_add(1);
+                                self.workspace_dirty = true;
+                            }
+                        }
+                    }
                     if let Some(lab) = self.active_lab() {
                         let results = evaluate_lab_checks(lab);
                         let passed = results.iter().filter(|r| r.passed).count();
@@ -1396,20 +1678,54 @@ impl LabingApp {
                             now,
                         );
                     } else if let Some(lab) = self.active_lab_mut() {
+                        let lab_title = lab.name.clone();
                         if let Some(tkt) = &mut lab.ticket {
                             if tkt.selected_root_cause_idx == Some(tkt.correct_root_cause_idx) {
+                                let elapsed = tkt.elapsed_secs.max(0.0) as u32;
+                                let sla_secs = (tkt.sla_minutes.max(1) as u32) * 60;
+                                let within_sla = elapsed <= sla_secs;
+                                let score = compute_ticket_score(
+                                    elapsed,
+                                    tkt.sla_minutes,
+                                    tkt.revealed_hints,
+                                    tkt.wrong_root_causes,
+                                    tkt.verify_attempts.max(1),
+                                );
+                                tkt.final_score = Some(score);
                                 tkt.resolved = true;
+
                                 let cid = tkt.catalog_id.clone();
                                 let tid = tkt.ticket_id.clone();
+                                let rec = TicketResolutionRecord {
+                                    catalog_id: cid.clone(),
+                                    ticket_id: tid.clone(),
+                                    title: lab_title,
+                                    department: tkt.department.clone(),
+                                    resolved_at: wall_clock_date_hms(),
+                                    elapsed_secs: elapsed,
+                                    sla_minutes: tkt.sla_minutes,
+                                    within_sla,
+                                    hints_used: tkt.revealed_hints,
+                                    verify_attempts: tkt.verify_attempts.max(1),
+                                    wrong_root_causes: tkt.wrong_root_causes,
+                                    score,
+                                };
                                 if !self.completed_tickets.iter().any(|c| c == &cid) {
                                     self.completed_tickets.push(cid);
                                 }
+                                self.ticket_history.insert(0, rec);
                                 self.workspace_dirty = true;
                                 self.set_toast(
-                                    format!("Ticket {tid} CLOSED & RESOLVED! Great troubleshooting!"),
+                                    format!(
+                                        "Ticket {tid} CLOSED! Score {score}/100 (Grade {}) · {}",
+                                        ticket_score_grade(score),
+                                        format_duration_mmss(elapsed)
+                                    ),
                                     now,
                                 );
                             } else {
+                                tkt.wrong_root_causes = tkt.wrong_root_causes.saturating_add(1);
+                                self.workspace_dirty = true;
                                 self.set_toast(
                                     "Root cause kurang tepat — tinjau kembali hasil verifikasi sebelum menutup tiket."
                                         .to_string(),
@@ -1431,7 +1747,9 @@ impl LabingApp {
                             })
                     });
                     if let Some((orig_id, catalog_id, code)) = reset_meta {
-                        if let Some(mut fresh) = try_build_catalog_lab(&catalog_id, false) {
+                        let rebuilt = try_build_catalog_lab(&catalog_id, false)
+                            .or_else(|| self.external_catalog.build_lab(&catalog_id));
+                        if let Some(mut fresh) = rebuilt {
                             fresh.id = orig_id;
                             if let Some(idx) = self.active_lab_idx {
                                 self.saved_labs[idx] = fresh;
@@ -1440,6 +1758,7 @@ impl LabingApp {
                             if let Some(lab) = self.active_lab() {
                                 self.ticket_checks = evaluate_lab_checks(lab);
                             }
+                            self.ticket_window.open = true;
                             self.workspace_dirty = true;
                             self.set_toast(format!("Reset {code} back to initial state"), now);
                         }
@@ -2363,6 +2682,7 @@ impl LabingApp {
     }
 
     fn execute_delete_node(&mut self, nid: u32, now: f64) {
+        self.push_undo_snapshot();
         let is_real = self.active_lab().map(|l| l.mode == LabMode::RealQemu).unwrap_or(false);
         if self.wireshark.is_capturing(CaptureTarget::WifiAp(nid)) {
             self.wireshark
@@ -2392,8 +2712,44 @@ impl LabingApp {
         if self.canvas_view.selected_node == Some(nid) {
             self.canvas_view.selected_node = None;
         }
+        self.canvas_view.selected_nodes.remove(&nid);
         self.workspace_dirty = true;
         self.set_toast(format!("Deleted {name}"), now);
+    }
+
+    fn execute_delete_nodes(&mut self, node_ids: Vec<u32>, now: f64) {
+        if node_ids.is_empty() {
+            return;
+        }
+        self.push_undo_snapshot();
+        let is_real = self.active_lab().map(|l| l.mode == LabMode::RealQemu).unwrap_or(false);
+        let count = node_ids.len();
+        for &nid in &node_ids {
+            if self.wireshark.is_capturing(CaptureTarget::WifiAp(nid)) {
+                self.wireshark
+                    .stop_capture(CaptureTarget::WifiAp(nid), &self.qemu.fabric);
+            }
+            if is_real {
+                self.qemu.stop_node(nid, false);
+                self.docker.stop_node(nid);
+            }
+            self.office_mgr.remove_device(nid);
+            self.office_panels.remove(&nid);
+            if let Some(lab) = self.active_lab_mut() {
+                lab.delete_node(nid);
+            }
+            self.consoles.retain(|c| c.node_id != nid);
+            self.canvas_view.selected_nodes.remove(&nid);
+        }
+        self.canvas_view.selected_node = None;
+        if let Some(lab) = self.active_lab() {
+            if is_real {
+                self.qemu.sync_fabric(lab);
+            }
+            self.wireshark.sync_wifi_links(lab, &self.qemu.fabric);
+        }
+        self.workspace_dirty = true;
+        self.set_toast(format!("Deleted {count} selected device(s) (Ctrl+Z to undo)"), now);
     }
 
     fn render_auxiliary_popups(&mut self, ctx: &egui::Context, p: &ThemePalette, now: f64) {
@@ -3337,6 +3693,7 @@ impl LabingApp {
             if submit_zone {
                 let lbl = self.zone_modal.label.trim().to_string();
                 if !lbl.is_empty() {
+                    self.push_undo_snapshot();
                     let cidx = self.zone_modal.color_idx;
                     if let Some(zid) = self.zone_modal.editing_zone_id {
                         if let Some(z) = self.active_lab_mut().and_then(|l| l.zone_mut(zid)) {
@@ -3397,6 +3754,19 @@ impl LabingApp {
                         "Delete Device",
                     )
                 }
+                PendingConfirmAction::DeleteNodes { node_ids, cables } => {
+                    let count = node_ids.len();
+                    let cable_note = if *cables == 0 {
+                        "No connected cables will be affected.".to_string()
+                    } else {
+                        format!("This will also remove {cables} connected cable(s).")
+                    };
+                    (
+                        format!("Delete {count} Selected Devices"),
+                        format!("Remove all {count} selected devices from this lab? {cable_note} (You can undo with Ctrl+Z.)"),
+                        "Delete Selected",
+                    )
+                }
                 PendingConfirmAction::WipeNode { name, is_real, is_docker, .. } => {
                     let detail = if *is_real && *is_docker {
                         format!("Reset all persistent container storage on '{name}' back to a clean image?")
@@ -3431,6 +3801,7 @@ impl LabingApp {
                 self.pending_confirm = None;
                 match pending {
                     PendingConfirmAction::DeleteNode { node_id, .. } => self.execute_delete_node(node_id, now),
+                    PendingConfirmAction::DeleteNodes { node_ids, .. } => self.execute_delete_nodes(node_ids, now),
                     PendingConfirmAction::WipeNode { node_id, .. } => self.execute_wipe_node(node_id, now),
                 }
             } else if cancelled || !open {
@@ -3591,6 +3962,25 @@ impl eframe::App for LabingApp {
                                 self.set_toast("Docker CLI not found on this machine.".to_string(), now);
                             }
                         }
+                        FilePickerContext::CatalogYamlImport => {
+                            match self.external_catalog.import_yaml_file(&path) {
+                                Ok(codes) => {
+                                    self.catalog_yaml_modal.open = false;
+                                    self.set_toast(
+                                        format!(
+                                            "Imported {} YAML catalog item(s): {}",
+                                            codes.len(),
+                                            codes.join(", ")
+                                        ),
+                                        now,
+                                    );
+                                }
+                                Err(e) => {
+                                    self.catalog_yaml_modal.error = Some(e.clone());
+                                    self.set_toast(e, now);
+                                }
+                            }
+                        }
                     }
                 }
                 FilePickResult::Cancelled => {}
@@ -3625,6 +4015,26 @@ impl eframe::App for LabingApp {
         }
         if self.docker.image_op.active {
             ctx.request_repaint_after(std::time::Duration::from_millis(180));
+        }
+
+        // Smooth live Helpdesk SLA timer while an unresolved Incident Ticket lab is open
+        let sla_dt = if self.last_sla_frame_time > 0.0 {
+            (now - self.last_sla_frame_time).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        self.last_sla_frame_time = now;
+        let mut active_ticket_ticking = false;
+        if let Some(idx) = self.active_lab_idx {
+            if let Some(tkt) = &mut self.saved_labs[idx].ticket {
+                if !tkt.resolved {
+                    tkt.elapsed_secs += sla_dt;
+                    active_ticket_ticking = true;
+                }
+            }
+        }
+        if active_ticket_ticking && (self.ticket_window.open || (self.page == Page::Topology && self.inspector_open)) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
 
         // Periodic live simulation tick
@@ -3757,6 +4167,7 @@ impl eframe::App for LabingApp {
                     chaos_badges: &chaos_badges,
                     ticket_checks: &self.ticket_checks,
                     selected_node: self.canvas_view.selected_node,
+                    selected_nodes: &self.canvas_view.selected_nodes,
                     selected_link: self.canvas_view.selected_link,
                 };
                 render_inspector_panel(
@@ -3790,6 +4201,8 @@ impl eframe::App for LabingApp {
                             wireshark_available,
                             &mut self.inspector_open,
                             self.ticket_window.open,
+                            self.undo_stack.undo.len(),
+                            self.undo_stack.redo.len(),
                             &mut canvas_actions,
                         );
                         if self.canvas_view.view_mode == CanvasViewMode::Mode3D {
@@ -3887,51 +4300,133 @@ impl eframe::App for LabingApp {
                     }
                 }
                 Page::Catalog => {
-                    if let Some(CatalogPageAction::LaunchItem {
-                        catalog_id,
-                        prefers_3d,
-                        is_ticket,
-                    }) = render_catalog_page(
+                    let has_active_lab = self.active_lab().is_some();
+                    if let Some(cat_act) = render_catalog_page(
                         ui,
                         &p,
                         &mut self.catalog_state,
                         &self.completed_tickets,
+                        &self.ticket_history,
+                        &self.external_catalog,
+                        has_active_lab,
                     ) {
-                        if let Some(mut lab) = try_build_catalog_lab(&catalog_id, false) {
-                            lab.id = unique_lab_id(&self.saved_labs, &catalog_id);
-                            let lab_title = lab.name.clone();
-                            let initial_checks = if is_ticket {
-                                evaluate_lab_checks(&lab)
-                            } else {
-                                Vec::new()
-                            };
-                            self.record_active_lab_for_mode();
-                            self.reset_lab_runtime_state(true);
-                            self.saved_labs.push(lab);
-                            self.active_lab_idx = Some(self.saved_labs.len() - 1);
-                            self.preferred_mode = LabMode::Simulation;
-                            self.record_active_lab_for_mode();
-                            self.ticket_checks = initial_checks;
-                            self.ticket_window.open = true;
-                            self.ticket_window.maximized = false;
-                            self.ticket_window.tab = TicketWindowTab::Brief;
-                            self.canvas_view.view_mode = if prefers_3d {
-                                CanvasViewMode::Mode3D
-                            } else {
-                                CanvasViewMode::Mode2D
-                            };
-                            self.canvas_view.active_floor = None;
-                            self.canvas_view.needs_fit = true;
-                            self.inspector_open = true;
-                            self.page = Page::Topology;
-                            self.workspace_dirty = true;
-                            page_toast = Some(if is_ticket {
-                                format!("Accepted ticket: {lab_title}")
-                            } else {
-                                format!("Launched blueprint: {lab_title}")
-                            });
-                        } else {
-                            page_toast = Some(format!("Catalog template '{catalog_id}' not found."));
+                        match cat_act {
+                            CatalogPageAction::LaunchItem {
+                                catalog_id,
+                                prefers_3d,
+                                is_ticket,
+                                is_custom,
+                            } => {
+                                let built = if is_custom {
+                                    self.external_catalog.build_lab(&catalog_id)
+                                } else {
+                                    try_build_catalog_lab(&catalog_id, false)
+                                };
+                                if let Some(mut lab) = built {
+                                    lab.id = unique_lab_id(&self.saved_labs, &catalog_id);
+                                    let lab_title = lab.name.clone();
+                                    let initial_checks = if is_ticket {
+                                        evaluate_lab_checks(&lab)
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    self.record_active_lab_for_mode();
+                                    self.reset_lab_runtime_state(true);
+                                    self.saved_labs.push(lab);
+                                    self.active_lab_idx = Some(self.saved_labs.len() - 1);
+                                    self.preferred_mode = LabMode::Simulation;
+                                    self.record_active_lab_for_mode();
+                                    self.ticket_checks = initial_checks;
+                                    self.ticket_window.open = true;
+                                    self.ticket_window.maximized = false;
+                                    self.ticket_window.tab = TicketWindowTab::Brief;
+                                    self.canvas_view.view_mode = if prefers_3d {
+                                        CanvasViewMode::Mode3D
+                                    } else {
+                                        CanvasViewMode::Mode2D
+                                    };
+                                    self.canvas_view.active_floor = None;
+                                    self.canvas_view.needs_fit = true;
+                                    self.inspector_open = true;
+                                    self.page = Page::Topology;
+                                    self.workspace_dirty = true;
+                                    page_toast = Some(if is_ticket {
+                                        format!("Accepted ticket: {lab_title}")
+                                    } else {
+                                        format!("Launched blueprint: {lab_title}")
+                                    });
+                                } else {
+                                    page_toast = Some(format!("Catalog template '{catalog_id}' not found."));
+                                }
+                            }
+                            CatalogPageAction::OpenTicketBuilder => {
+                                if let Some(lab) = self.active_lab().cloned() {
+                                    let next_seq = self.external_catalog.entries.len() + 1;
+                                    self.ticket_builder.open_from_lab(&lab, next_seq);
+                                }
+                            }
+                            CatalogPageAction::OpenImportYaml => {
+                                self.catalog_yaml_modal = CatalogYamlModalState {
+                                    open: true,
+                                    is_import: true,
+                                    title: "Import External YAML Catalog / Ticket Pack".to_string(),
+                                    text: String::new(),
+                                    error: None,
+                                };
+                            }
+                            CatalogPageAction::ExportCustomPack => {
+                                let author = self
+                                    .signed_in_user
+                                    .as_ref()
+                                    .map(|u| u.display_name.clone())
+                                    .unwrap_or_else(|| "Lab-ing User".to_string());
+                                match self.external_catalog.export_all_pack_yaml(&author) {
+                                    Ok(yaml) => {
+                                        self.catalog_yaml_modal = CatalogYamlModalState {
+                                            open: true,
+                                            is_import: false,
+                                            title: "Export All Custom YAML Packs".to_string(),
+                                            text: yaml,
+                                            error: None,
+                                        };
+                                    }
+                                    Err(e) => page_toast = Some(e),
+                                }
+                            }
+                            CatalogPageAction::ExportCustomEntry(id) => {
+                                match self.external_catalog.export_entry_yaml(&id) {
+                                    Ok(yaml) => {
+                                        self.catalog_yaml_modal = CatalogYamlModalState {
+                                            open: true,
+                                            is_import: false,
+                                            title: format!("Export YAML — {id}"),
+                                            text: yaml,
+                                            error: None,
+                                        };
+                                    }
+                                    Err(e) => page_toast = Some(e),
+                                }
+                            }
+                            CatalogPageAction::DeleteCustomEntry(id) => {
+                                match self.external_catalog.delete_entry(&id) {
+                                    Ok(()) => page_toast = Some(format!("Deleted custom catalog '{id}'")),
+                                    Err(e) => page_toast = Some(e),
+                                }
+                            }
+                            CatalogPageAction::ReloadExternalCatalog => {
+                                self.external_catalog.reload();
+                                page_toast = Some(format!(
+                                    "Reloaded {} custom YAML pack(s) from {}",
+                                    self.external_catalog.entries.len(),
+                                    self.external_catalog.catalog_dir.display()
+                                ));
+                            }
+                            CatalogPageAction::ResetTicketProgress => {
+                                self.completed_tickets.clear();
+                                self.ticket_history.clear();
+                                self.workspace_dirty = true;
+                                page_toast = Some("Cleared all resolved ticket progress & scorecards.".to_string());
+                            }
                         }
                     }
                 }
@@ -4122,6 +4617,11 @@ impl eframe::App for LabingApp {
             if !ticket_actions.is_empty() {
                 self.handle_canvas_actions(ticket_actions, now);
             }
+            let add_undo_snap = if self.add_node_modal.open {
+                Some(self.saved_labs[idx].clone())
+            } else {
+                None
+            };
             render_add_node_modal(
                 ctx,
                 &p,
@@ -4132,6 +4632,11 @@ impl eframe::App for LabingApp {
                 &mut self.file_picker,
                 &mut page_toast,
             );
+            if self.saved_labs[idx].nodes.len() > nodes_before {
+                if let Some(snap) = add_undo_snap {
+                    self.undo_stack.push(snap);
+                }
+            }
             if let Some(change) = render_edit_engine_modal(
                 ctx,
                 &p,
@@ -4197,6 +4702,12 @@ impl eframe::App for LabingApp {
                 self.workspace_dirty = true;
             }
             let impair_was_open = self.impair_modal.open;
+            let impair_snap = if impair_was_open {
+                Some(self.saved_labs[idx].clone())
+            } else {
+                None
+            };
+            let toast_before_impair = page_toast.is_some();
             render_impair_modal(
                 ctx,
                 &p,
@@ -4205,12 +4716,23 @@ impl eframe::App for LabingApp {
                 &mut page_toast,
             );
             if impair_was_open && !self.impair_modal.open {
+                if !toast_before_impair && page_toast.is_some() {
+                    if let Some(s) = impair_snap {
+                        self.undo_stack.push(s);
+                    }
+                }
                 self.workspace_dirty = true;
                 if self.saved_labs[idx].mode == LabMode::RealQemu {
                     self.qemu.sync_fabric(&self.saved_labs[idx]);
                 }
             }
             let qcfg_was_open = self.quick_cfg_modal.open;
+            let qcfg_snap = if qcfg_was_open {
+                Some(self.saved_labs[idx].clone())
+            } else {
+                None
+            };
+            let toast_before_qcfg = page_toast.is_some();
             render_quick_config_modal(
                 ctx,
                 &p,
@@ -4219,6 +4741,11 @@ impl eframe::App for LabingApp {
                 &mut page_toast,
             );
             if qcfg_was_open && !self.quick_cfg_modal.open {
+                if !toast_before_qcfg && page_toast.is_some() {
+                    if let Some(s) = qcfg_snap {
+                        self.undo_stack.push(s);
+                    }
+                }
                 self.workspace_dirty = true;
             }
             let cap_ws_active = self
@@ -4253,6 +4780,25 @@ impl eframe::App for LabingApp {
                 &mut self.workspace_dirty,
             );
         }
+
+        // Global External YAML Catalog Builder & Import/Export Modals
+        let active_lab_snap = self.active_lab().cloned();
+        render_ticket_builder_modal(
+            ctx,
+            &p,
+            active_lab_snap.as_ref(),
+            &mut self.ticket_builder,
+            &mut self.external_catalog,
+            &mut page_toast,
+        );
+        render_catalog_yaml_modal(
+            ctx,
+            &p,
+            &mut self.catalog_yaml_modal,
+            &mut self.external_catalog,
+            &mut self.file_picker,
+            &mut page_toast,
+        );
 
         if let Some(t) = page_toast {
             self.set_toast(t, now);
@@ -4406,5 +4952,45 @@ mod mode_switch_tests {
             resolve_mode_switch_target(&labs, LabMode::RealQemu, None),
             Some(3)
         );
+    }
+}
+
+
+#[cfg(test)]
+mod undo_stack_tests {
+    use super::*;
+
+    #[test]
+    fn undo_and_redo_preserve_topology_edits_and_truncate_redo_on_new_push() {
+        let mut stack = LabUndoStack::default();
+        let mut lab = Lab::empty("u1".into(), "Undo Test".into(), String::new());
+
+        stack.push(lab.clone());
+        let r1 = lab.add_node("R1".into(), NodeKind::Router, 100.0, 100.0, 4, 256, 1);
+        assert_eq!(lab.nodes.len(), 1);
+
+        stack.push(lab.clone());
+        let _r2 = lab.add_node("R2".into(), NodeKind::Router, 300.0, 100.0, 4, 256, 1);
+        assert_eq!(lab.nodes.len(), 2);
+
+        // Undo removes R2
+        assert!(stack.undo(&mut lab));
+        assert_eq!(lab.nodes.len(), 1);
+        assert!(lab.node(r1).is_some());
+
+        // Redo restores R2
+        assert!(stack.redo(&mut lab));
+        assert_eq!(lab.nodes.len(), 2);
+
+        // Undo twice back to empty, then new mutation clears redo stack
+        assert!(stack.undo(&mut lab));
+        assert!(stack.undo(&mut lab));
+        assert_eq!(lab.nodes.len(), 0);
+        assert!(!stack.undo(&mut lab));
+
+        stack.push(lab.clone());
+        lab.add_node("PC1".into(), NodeKind::Pc, 50.0, 50.0, 1, 64, 1);
+        assert!(!stack.redo(&mut lab));
+        assert_eq!(lab.nodes.len(), 1);
     }
 }

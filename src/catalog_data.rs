@@ -1,6 +1,7 @@
 use crate::model::*;
 #[cfg(test)]
 use crate::qemu_engine::HostQemuInfo;
+use serde::{Deserialize, Serialize};
 
 #[cfg(test)]
 pub fn build_real_qemu_starter_lab(host: &HostQemuInfo) -> Lab {
@@ -79,7 +80,7 @@ pub fn build_real_qemu_starter_lab(host: &HostQemuInfo) -> Lab {
     lab
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CatalogKind {
     Blueprint,
     Ticket,
@@ -94,7 +95,7 @@ impl CatalogKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DifficultyLevel {
     Easy,
     Medium,
@@ -111,7 +112,7 @@ impl DifficultyLevel {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProblemDomain {
     OfficeAndPrinter,
     SubnettingIpam,
@@ -145,7 +146,7 @@ impl ProblemDomain {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TopologyScale {
     SingleRoom,
     MultiFloor3D,
@@ -154,6 +155,14 @@ pub enum TopologyScale {
 }
 
 impl TopologyScale {
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::SingleRoom,
+            Self::MultiFloor3D,
+            Self::WanBranch,
+            Self::FtthFiber,
+        ]
+    }
     pub fn label(self) -> &'static str {
         match self {
             Self::SingleRoom => "Single Room",
@@ -922,6 +931,10 @@ fn build_d01_cut_mask(solved: bool) -> Lab {
         resolved: false,
         selected_root_cause_idx: None,
         revealed_hints: 0,
+        elapsed_secs: 0.0,
+        verify_attempts: 0,
+        wrong_root_causes: 0,
+        final_score: None,
     });
     lab.start_all();
     lab
@@ -1024,6 +1037,10 @@ fn build_d02_ospf_mismatch(solved: bool) -> Lab {
         resolved: false,
         selected_root_cause_idx: None,
         revealed_hints: 0,
+        elapsed_secs: 0.0,
+        verify_attempts: 0,
+        wrong_root_causes: 0,
+        final_score: None,
     });
     lab.start_all();
     lab
@@ -1144,6 +1161,10 @@ fn build_inc_101_finance_printer(solved: bool) -> Lab {
         resolved: false,
         selected_root_cause_idx: None,
         revealed_hints: 0,
+        elapsed_secs: 0.0,
+        verify_attempts: 0,
+        wrong_root_causes: 0,
+        final_score: None,
     });
 
     lab.start_all();
@@ -1262,6 +1283,10 @@ fn build_inc_102_hrd_ip_conflict(solved: bool) -> Lab {
         resolved: false,
         selected_root_cause_idx: None,
         revealed_hints: 0,
+        elapsed_secs: 0.0,
+        verify_attempts: 0,
+        wrong_root_causes: 0,
+        final_score: None,
     });
 
     lab.start_all();
@@ -1419,6 +1444,10 @@ fn build_inc_201_creative_slow_download(solved: bool) -> Lab {
         resolved: false,
         selected_root_cause_idx: None,
         revealed_hints: 0,
+        elapsed_secs: 0.0,
+        verify_attempts: 0,
+        wrong_root_causes: 0,
+        final_score: None,
     });
 
     lab.start_all();
@@ -1560,6 +1589,10 @@ fn build_inc_202_guest_vlan_leak(solved: bool) -> Lab {
         resolved: false,
         selected_root_cause_idx: None,
         revealed_hints: 0,
+        elapsed_secs: 0.0,
+        verify_attempts: 0,
+        wrong_root_causes: 0,
+        final_score: None,
     });
 
     lab.start_all();
@@ -1723,6 +1756,10 @@ fn build_inc_301_branch_failover(solved: bool) -> Lab {
         resolved: false,
         selected_root_cause_idx: None,
         revealed_hints: 0,
+        elapsed_secs: 0.0,
+        verify_attempts: 0,
+        wrong_root_causes: 0,
+        final_score: None,
     });
 
     lab.start_all();
@@ -1880,6 +1917,10 @@ fn build_inc_302_ftth_los(solved: bool) -> Lab {
         resolved: false,
         selected_root_cause_idx: None,
         revealed_hints: 0,
+        elapsed_secs: 0.0,
+        verify_attempts: 0,
+        wrong_root_causes: 0,
+        final_score: None,
     });
 
     lab.start_all();
