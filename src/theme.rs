@@ -66,15 +66,15 @@ impl ThemePalette {
             ThemeMode::Night => Self {
                 bg: Color32::from_rgb(0x0B, 0x0F, 0x1A),
                 bg_elev: Color32::from_rgb(0x11, 0x18, 0x27),
-                bg_elev_2: Color32::from_rgb(0x1A, 0x22, 0x33),
-                bg_hover: Color32::from_rgb(0x1D, 0x27, 0x38),
-                surface: Color32::from_rgb(0x13, 0x1A, 0x2A),
-                surface_2: Color32::from_rgb(0x1A, 0x22, 0x33),
-                border: Color32::from_rgb(0x23, 0x2B, 0x3D),
-                border_strong: Color32::from_rgb(0x2E, 0x38, 0x50),
-                fg: Color32::from_rgb(0xE6, 0xEA, 0xF2),
-                fg_muted: Color32::from_rgb(0x9A, 0xA3, 0xB8),
-                fg_dim: Color32::from_rgb(0x6B, 0x75, 0x91),
+                bg_elev_2: Color32::from_rgb(0x18, 0x22, 0x35),
+                bg_hover: Color32::from_rgb(0x1F, 0x2B, 0x42),
+                surface: Color32::from_rgb(0x14, 0x1C, 0x2E),
+                surface_2: Color32::from_rgb(0x1B, 0x25, 0x3A),
+                border: Color32::from_rgb(0x28, 0x33, 0x48),
+                border_strong: Color32::from_rgb(0x38, 0x46, 0x62),
+                fg: Color32::from_rgb(0xEC, 0xF0, 0xF7),
+                fg_muted: Color32::from_rgb(0xB3, 0xBD, 0xD0),
+                fg_dim: Color32::from_rgb(0x88, 0x96, 0xAE),
                 primary: Color32::from_rgb(0x3B, 0x82, 0xF6),
                 primary_hov: Color32::from_rgb(0x25, 0x63, 0xEB),
                 primary_fg: Color32::WHITE,
@@ -89,6 +89,19 @@ impl ThemePalette {
                 term_fg: Color32::from_rgb(0xE6, 0xEA, 0xF2),
                 term_prompt: Color32::from_rgb(0x60, 0xA5, 0xFA),
             },
+        }
+    }
+
+    pub fn is_dark(&self) -> bool {
+        self.bg.r() < 128
+    }
+
+    /// Returns a high-contrast readable foreground shade of `color` on tinted dark/light surfaces.
+    pub fn readable_accent(&self, color: Color32) -> Color32 {
+        if self.is_dark() {
+            self.blend(color, Color32::WHITE, 0.42)
+        } else {
+            self.blend(color, Color32::BLACK, 0.12)
         }
     }
 
@@ -178,9 +191,24 @@ pub fn card_frame(p: &ThemePalette) -> egui::Frame {
 pub fn badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
     egui::Frame::new()
         .fill(bg)
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 70)))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 85)))
         .corner_radius(CornerRadius::same(99))
-        .inner_margin(Margin::symmetric(8, 2))
+        .inner_margin(Margin::symmetric(9, 3))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text).size(11.0).strong().color(fg));
+        });
+}
+
+/// High-contrast semantic pill badge that automatically adapts foreground luminance for Day & Night themes.
+pub fn soft_badge(ui: &mut egui::Ui, p: &ThemePalette, text: &str, color: Color32) {
+    let fg = p.readable_accent(color);
+    let bg = p.tint(color, if p.is_dark() { 38 } else { 26 });
+    let border = p.tint(color, if p.is_dark() { 110 } else { 85 });
+    egui::Frame::new()
+        .fill(bg)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(CornerRadius::same(99))
+        .inner_margin(Margin::symmetric(9, 3))
         .show(ui, |ui| {
             ui.label(egui::RichText::new(text).size(11.0).strong().color(fg));
         });
@@ -204,7 +232,11 @@ pub fn danger_button(ui: &mut egui::Ui, p: &ThemePalette, label: &str) -> egui::
 
 pub fn subtle_button(ui: &mut egui::Ui, p: &ThemePalette, label: &str, active: bool) -> egui::Response {
     let (fill, stroke, text_col) = if active {
-        (p.tint(p.primary, 36), Stroke::new(1.0_f32, p.primary), p.primary)
+        (
+            p.tint(p.primary, if p.is_dark() { 54 } else { 30 }),
+            Stroke::new(1.0_f32, p.primary),
+            p.readable_accent(p.primary),
+        )
     } else {
         (p.bg_elev, Stroke::new(1.0_f32, p.border_strong), p.fg_muted)
     };

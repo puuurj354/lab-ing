@@ -13,10 +13,128 @@ use crate::office_engine::{
     NicCommand, OfficeDeviceManager, OfficeDeviceState, VoipCallState,
 };
 use crate::sim::{parse_ipv4, simulate_ping, Ipv4Cidr};
-use crate::theme::{badge, danger_button, primary_button, subtle_button, ThemePalette};
+use crate::theme::{danger_button, primary_button, soft_badge, subtle_button, ThemePalette};
 use egui::{Align2, Color32, CornerRadius, FontId, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
+
+#[derive(Debug, Default)]
+pub struct OfficePanelResult {
+    pub workspace_dirty: bool,
+    pub power_toggle_ids: Vec<u32>,
+}
+
+/// Reusable rounded section container for structured, uncluttered device panel layouts.
+fn section_card(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    title: &str,
+    right_hint: Option<(&str, Color32)>,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    egui::Frame::new()
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(title).size(10.5).strong().color(p.fg_dim));
+                if let Some((hint_txt, col)) = right_hint {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        soft_badge(ui, p, hint_txt, col);
+                    });
+                }
+            });
+            ui.add_space(6.0);
+            add_contents(ui);
+        });
+}
+
+/// Painted LED status pill (e.g. ONLINE / POWERED OFF) with high-contrast text.
+fn status_dot_pill(ui: &mut egui::Ui, p: &ThemePalette, label: &str, color: Color32, lit: bool) {
+    let fg = if lit { p.readable_accent(color) } else { p.fg_muted };
+    let bg = if lit {
+        p.tint(color, if p.is_dark() { 38 } else { 26 })
+    } else {
+        p.bg_elev_2
+    };
+    let border = if lit {
+        p.tint(color, if p.is_dark() { 115 } else { 85 })
+    } else {
+        p.border_strong
+    };
+    egui::Frame::new()
+        .fill(bg)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(CornerRadius::same(99))
+        .inner_margin(Margin::symmetric(9, 3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                ui.painter().circle_filled(
+                    dot_rect.center(),
+                    3.2,
+                    if lit { color } else { p.fg_dim },
+                );
+                ui.label(RichText::new(label).size(11.0).strong().color(fg));
+            });
+        });
+}
+
+/// Sleek, consistent horizontal level bar with semantic color fill.
+fn supply_bar(ui: &mut egui::Ui, p: &ThemePalette, fraction: f32, fill_color: Color32) {
+    let frac = fraction.clamp(0.0, 1.0);
+    let width = ui.available_width().max(80.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 8.0), Sense::hover());
+    let painter = ui.painter();
+    let track = if p.is_dark() {
+        Color32::from_rgb(0x1E, 0x29, 0x3B)
+    } else {
+        Color32::from_rgb(0xCB, 0xD5, 0xE1)
+    };
+    painter.rect_filled(rect, CornerRadius::same(4), track);
+    if frac > 0.005 {
+        let filled = Rect::from_min_size(rect.min, Vec2::new((rect.width() * frac).max(6.0), rect.height()));
+        painter.rect_filled(filled, CornerRadius::same(4), fill_color);
+    }
+}
+
+/// Segmented pill tab bar with high-contrast active tab state.
+fn segmented_tab_bar(ui: &mut egui::Ui, p: &ThemePalette, current: &mut OfficePanelTab, log_count: usize) {
+    let tabs = [
+        (OfficePanelTab::Device, "Control Panel".to_string()),
+        (OfficePanelTab::Network, "Network & Ping".to_string()),
+        (OfficePanelTab::Logs, format!("Logs ({log_count})")),
+    ];
+    egui::Frame::new()
+        .fill(p.bg_elev_2)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (tab, label) in tabs {
+                    let active = *current == tab;
+                    let (fill, stroke, text_col) = if active {
+                        (p.primary, Stroke::new(1.0_f32, p.primary_hov), p.primary_fg)
+                    } else {
+                        (Color32::TRANSPARENT, Stroke::NONE, p.fg_muted)
+                    };
+                    let btn = egui::Button::new(RichText::new(label).size(12.0).strong().color(text_col))
+                        .fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(CornerRadius::same(6));
+                    if ui.add(btn).clicked() {
+                        *current = tab;
+                    }
+                }
+            });
+        });
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OfficePanelTab {
@@ -83,11 +201,11 @@ pub fn render_office_device_panels(
     open_panels: &mut HashMap<u32, OfficePanelUiState>,
     now_secs: f64,
     toast: &mut Option<String>,
-) -> bool {
+) -> OfficePanelResult {
     let is_real_vm = lab.mode == LabMode::RealQemu;
     let panel_ids: Vec<u32> = open_panels.keys().copied().collect();
     let mut to_close = Vec::new();
-    let mut workspace_dirty = false;
+    let mut result = OfficePanelResult::default();
     let mut voip_call_actions: Vec<(u32, String)> = Vec::new();
     let mut voip_answer_actions: Vec<u32> = Vec::new();
     let mut voip_hangup_actions: Vec<u32> = Vec::new();
@@ -120,8 +238,9 @@ pub fn render_office_device_panels(
         egui::Window::new(title)
             .id(egui::Id::new(("office_device_panel", nid)))
             .open(&mut is_open)
-            .default_size([540.0, 500.0])
-            .min_width(470.0)
+            .collapsible(false)
+            .default_size([600.0, 620.0])
+            .min_size([520.0, 440.0])
             .resizable(true)
             .show(ctx, |ui| {
                 let Ok(mut st) = state_arc.lock() else {
@@ -130,101 +249,163 @@ pub fn render_office_device_panels(
                 };
                 st.running = node_snap.state == NodeState::Running;
 
-                // Top status strip
-                ui.horizontal_wrapped(|ui| {
-                    if st.running {
-                        badge(ui, "ONLINE", p.accent, p.tint(p.accent, 28));
-                    } else {
-                        badge(ui, "POWERED OFF", p.fg_dim, p.bg_elev_2);
-                    }
-                    let ip_lbl = st.cidr_string().unwrap_or_else(|| "No IP".to_string());
-                    badge(ui, &ip_lbl, p.primary, p.tint(p.primary, 24));
-                    badge(ui, &format_mac_bytes(&st.mac), p.fg_muted, p.bg_elev_2);
-                    if is_real_vm {
-                        badge(
-                            ui,
-                            &format!("RX {} · TX {}", st.rx_frames, st.tx_frames),
-                            p.info,
-                            p.tint(p.info, 22),
-                        );
-                    }
+                // Top status strip + 1-click Power toggle on the right
+                ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                        if st.running {
+                            status_dot_pill(ui, p, "ONLINE", p.accent, true);
+                        } else {
+                            status_dot_pill(ui, p, "POWERED OFF", p.fg_dim, false);
+                        }
+                        if let Some(ip_lbl) = st.cidr_string() {
+                            soft_badge(ui, p, &ip_lbl, p.primary);
+                        } else {
+                            soft_badge(ui, p, "No IP", p.fg_dim);
+                        }
+                        egui::Frame::new()
+                            .fill(p.bg_elev_2)
+                            .stroke(Stroke::new(1.0_f32, p.border))
+                            .corner_radius(CornerRadius::same(99))
+                            .inner_margin(Margin::symmetric(9, 3))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format_mac_bytes(&st.mac))
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(p.fg_muted),
+                                );
+                            });
+                        if is_real_vm {
+                            soft_badge(
+                                ui,
+                                p,
+                                &format!("RX {} · TX {}", st.rx_frames, st.tx_frames),
+                                p.info,
+                            );
+                        }
+                    });
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if st.running {
+                            let off_btn = egui::Button::new(
+                                RichText::new("Power Off").size(11.5).strong().color(p.readable_accent(p.danger)),
+                            )
+                            .fill(p.tint(p.danger, if p.is_dark() { 34 } else { 20 }))
+                            .stroke(Stroke::new(1.0_f32, p.tint(p.danger, 120)))
+                            .corner_radius(CornerRadius::same(7));
+                            if ui.add(off_btn).clicked() {
+                                result.power_toggle_ids.push(nid);
+                            }
+                        } else {
+                            let on_btn = egui::Button::new(
+                                RichText::new("Power On").size(11.5).strong().color(Color32::WHITE),
+                            )
+                            .fill(p.accent)
+                            .stroke(Stroke::new(1.0_f32, p.accent))
+                            .corner_radius(CornerRadius::same(7));
+                            if ui.add(on_btn).clicked() {
+                                result.power_toggle_ids.push(nid);
+                            }
+                        }
+                    });
                 });
 
+                ui.add_space(8.0);
+                // Clean segmented tab bar
+                segmented_tab_bar(ui, p, &mut ui_st.tab, st.logs.len());
                 ui.add_space(6.0);
-                // Tab bar
-                ui.horizontal(|ui| {
-                    if subtle_button(ui, p, "Control Panel", ui_st.tab == OfficePanelTab::Device).clicked() {
-                        ui_st.tab = OfficePanelTab::Device;
-                    }
-                    if subtle_button(ui, p, "Network & Ping", ui_st.tab == OfficePanelTab::Network).clicked() {
-                        ui_st.tab = OfficePanelTab::Network;
-                    }
-                    if subtle_button(
-                        ui,
-                        p,
-                        &format!("Logs ({})", st.logs.len()),
-                        ui_st.tab == OfficePanelTab::Logs,
-                    )
-                    .clicked()
-                    {
-                        ui_st.tab = OfficePanelTab::Logs;
-                    }
-                });
                 ui.separator();
+                ui.add_space(6.0);
 
                 if !st.running && ui_st.tab == OfficePanelTab::Device {
                     egui::Frame::new()
-                        .fill(p.tint(p.warn, 22))
-                        .stroke(Stroke::new(1.0_f32, p.warn))
-                        .corner_radius(CornerRadius::same(7))
-                        .inner_margin(Margin::same(8))
+                        .fill(p.tint(p.warn, if p.is_dark() { 26 } else { 22 }))
+                        .stroke(Stroke::new(1.0_f32, p.tint(p.warn, 140)))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(12, 8))
                         .show(ui, |ui| {
-                            ui.label(
-                                RichText::new("Device is powered off. Click 'Start Lab' or right-click → Power On to bring it online.")
-                                    .size(11.5)
-                                    .color(p.warn),
-                            );
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Device is currently powered off. Turn it on to send traffic or run actions.")
+                                        .size(11.5)
+                                        .color(p.readable_accent(p.warn)),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("Power On").size(11.5).strong().color(Color32::WHITE),
+                                            )
+                                            .fill(p.warn)
+                                            .corner_radius(CornerRadius::same(6)),
+                                        )
+                                        .clicked()
+                                    {
+                                        result.power_toggle_ids.push(nid);
+                                    }
+                                });
+                            });
                         });
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
                 }
 
-                egui::ScrollArea::vertical().show(ui, |ui| match ui_st.tab {
-                    OfficePanelTab::Device => match st.kind {
-                        NodeKind::Printer => render_printer_tab(ui, p, &mut st, ui_st, is_real_vm, toast),
-                        NodeKind::Nas => render_nas_tab(ui, p, &mut st, ui_st, is_real_vm, toast),
-                        NodeKind::IpCamera => render_cctv_tab(
-                            ui,
-                            ctx,
-                            p,
-                            &mut st,
-                            &nas_options,
-                            now_secs,
-                            &mut cctv_archive_actions,
-                            toast,
-                        ),
-                        NodeKind::IpPhone => render_voip_tab(
-                            ui,
-                            p,
-                            &mut st,
-                            now_secs,
-                            &mut voip_call_actions,
-                            &mut voip_answer_actions,
-                            &mut voip_hangup_actions,
-                        ),
-                        NodeKind::Fingerprint => render_attendance_tab(ui, p, lab, &mut st, ui_st, now_secs, is_real_vm, toast),
-                        _ => {}
-                    },
-                    OfficePanelTab::Network => {
-                        if render_network_tab(ui, p, lab, office_mgr, nid, &mut st, ui_st, is_real_vm, toast) {
-                            workspace_dirty = true;
-                        }
-                    }
-                    OfficePanelTab::Logs => {
-                        render_logs_tab(ui, p, &mut st);
-                    }
-                });
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        // Reserve right padding so the vertical scrollbar never overlaps cards or bars
+                        egui::Frame::new()
+                            .inner_margin(Margin {
+                                left: 0,
+                                right: 10,
+                                top: 0,
+                                bottom: 6,
+                            })
+                            .show(ui, |ui| match ui_st.tab {
+                                OfficePanelTab::Device => match st.kind {
+                                    NodeKind::Printer => {
+                                        render_printer_tab(ui, p, &mut st, ui_st, is_real_vm, toast)
+                                    }
+                                    NodeKind::Nas => render_nas_tab(ui, p, &mut st, ui_st, is_real_vm, toast),
+                                    NodeKind::IpCamera => render_cctv_tab(
+                                        ui,
+                                        ctx,
+                                        p,
+                                        &mut st,
+                                        &nas_options,
+                                        now_secs,
+                                        &mut cctv_archive_actions,
+                                        toast,
+                                    ),
+                                    NodeKind::IpPhone => render_voip_tab(
+                                        ui,
+                                        p,
+                                        &mut st,
+                                        now_secs,
+                                        &mut voip_call_actions,
+                                        &mut voip_answer_actions,
+                                        &mut voip_hangup_actions,
+                                    ),
+                                    NodeKind::Fingerprint => render_attendance_tab(
+                                        ui, p, lab, &mut st, ui_st, now_secs, is_real_vm, toast,
+                                    ),
+                                    _ => {}
+                                },
+                                OfficePanelTab::Network => {
+                                    if render_network_tab(
+                                        ui, p, lab, office_mgr, nid, &mut st, ui_st, is_real_vm, toast,
+                                    ) {
+                                        result.workspace_dirty = true;
+                                    }
+                                }
+                                OfficePanelTab::Logs => {
+                                    render_logs_tab(ui, p, &mut st);
+                                }
+                            });
+                    });
                 if st.dirty {
-                    workspace_dirty = true;
+                    result.workspace_dirty = true;
                 }
             });
 
@@ -249,9 +430,9 @@ pub fn render_office_device_panels(
     }
     for (cam_id, target_nas_id, reason) in cctv_archive_actions {
         handle_cctv_archive_to_nas(lab, office_mgr, cam_id, target_nas_id, &reason, now_secs, is_real_vm, toast);
-        workspace_dirty = true;
+        result.workspace_dirty = true;
     }
-    workspace_dirty
+    result
 }
 
 // =============================================================================
@@ -265,154 +446,277 @@ fn render_printer_tab(
     is_real_vm: bool,
     toast: &mut Option<String>,
 ) {
-    // Hardware LCD panel
-    let (lcd_text, lcd_col) = if !st.running {
-        ("OFFLINE — Power Standby", p.fg_dim)
+    // Hardware LCD Bezel
+    let (lcd_text, lcd_col, lcd_lit) = if !st.running {
+        ("OFFLINE — Power Standby", p.fg_dim, false)
     } else if st.paper_jam {
-        ("ERROR: PAPER JAM IN TRAY 1 — Clear Jam to Resume", p.danger)
+        ("ERROR: PAPER JAM IN TRAY 1 — Clear Jam to Resume", p.danger, true)
     } else if st.paper_sheets == 0 {
-        ("WARNING: OUT OF PAPER — Load A4 Paper", p.warn)
+        ("WARNING: OUT OF PAPER — Load A4 Paper", p.warn, true)
     } else if st.toner_pct < 15 {
-        ("LOW TONER — Replace Black Cartridge Soon", p.warn)
+        ("LOW TONER — Replace Black Cartridge Soon", p.warn, true)
     } else {
-        ("READY — Waiting for Print Jobs (TCP 9100 / IPP 631)", p.accent)
+        ("READY — Listening on TCP 9100 (RAW) & IPP 631", p.accent, true)
     };
 
     egui::Frame::new()
-        .fill(Color32::from_rgb(0x0B, 0x17, 0x26))
-        .stroke(Stroke::new(1.5_f32, lcd_col))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(10))
+        .fill(Color32::from_rgb(0x09, 0x13, 0x22))
+        .stroke(Stroke::new(1.2_f32, if lcd_lit { lcd_col } else { p.border_strong }))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::symmetric(14, 11))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.label(RichText::new("PRINTER LCD STATUS").size(9.5).strong().color(p.fg_dim));
-            ui.label(RichText::new(lcd_text).monospace().strong().size(13.0).color(lcd_col));
+            ui.horizontal(|ui| {
+                let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                ui.painter().circle_filled(
+                    dot_r.center(),
+                    3.6,
+                    if lcd_lit { lcd_col } else { p.fg_dim },
+                );
+                ui.label(RichText::new("PRINTER LCD DISPLAY").size(10.0).strong().color(p.fg_dim));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new("RAW 9100 · IPP 631")
+                            .monospace()
+                            .size(10.0)
+                            .color(p.fg_dim),
+                    );
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(lcd_text)
+                    .monospace()
+                    .strong()
+                    .size(13.0)
+                    .color(if lcd_lit { p.readable_accent(lcd_col) } else { p.fg_muted }),
+            );
         });
 
     ui.add_space(10.0);
 
-    // Supplies gauges + Maintenance controls
-    ui.columns(2, |cols| {
-        cols[0].label(RichText::new(format!("Black Toner: {}%", st.toner_pct)).strong());
-        cols[0].add(egui::ProgressBar::new(st.toner_pct as f32 / 100.0).show_percentage());
-        cols[0].add_space(4.0);
-        if subtle_button(&mut cols[0], p, "Replace Toner (100%)", false).clicked() {
-            st.toner_pct = 100;
-            st.dirty = true;
-            st.push_log("Maintenance: Replaced black toner cartridge (100%)".to_string());
-            st.process_paused_print_jobs();
-        }
-
-        cols[1].label(RichText::new(format!("Paper Tray A4: {} sheets", st.paper_sheets)).strong());
-        cols[1].add(egui::ProgressBar::new((st.paper_sheets as f32 / 250.0).min(1.0)));
-        cols[1].add_space(4.0);
-        cols[1].horizontal(|ui| {
-            if subtle_button(ui, p, "Refill Paper (250)", false).clicked() {
-                st.paper_sheets = 250;
-                st.dirty = true;
-                st.push_log("Maintenance: Refilled A4 paper tray (250 sheets)".to_string());
-                st.process_paused_print_jobs();
-            }
-            if st.paper_jam {
-                if primary_button(ui, p, "Clear Jam").clicked() {
-                    st.paper_jam = false;
-                    st.dirty = true;
-                    st.push_log("Maintenance: Cleared Paper Jam in Tray 1".to_string());
-                    st.process_paused_print_jobs();
-                }
-            } else if danger_button(ui, p, "Sim Jam").clicked() {
-                st.paper_jam = true;
-                st.dirty = true;
-                st.push_log("Hardware Fault: Paper Jam detected in Tray 1!".to_string());
-            }
-        });
-    });
-
-    ui.add_space(10.0);
-    if is_real_vm {
-        if let Some(ip) = st.ip_string() {
+    // Supplies & Maintenance (2 symmetric cards)
+    section_card(ui, p, "SUPPLIES & MAINTENANCE", None, |ui| {
+        ui.columns(2, |cols| {
+            // Left: Toner cartridge card
+            let toner_col = if st.toner_pct >= 35 {
+                p.primary
+            } else if st.toner_pct >= 15 {
+                p.warn
+            } else {
+                p.danger
+            };
             egui::Frame::new()
                 .fill(p.bg_elev_2)
                 .stroke(Stroke::new(1.0_f32, p.border))
-                .corner_radius(CornerRadius::same(7))
-                .inner_margin(Margin::same(8))
-                .show(ui, |ui| {
-                    ui.label(RichText::new("PRINT FROM REAL LINUX / KALI VM:").size(10.0).strong().color(p.info));
-                    let cmd = format!("echo \"Test Print Office\" | nc {ip} 9100");
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(10))
+                .show(&mut cols[0], |ui| {
+                    ui.set_min_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(&cmd).monospace().size(11.0).color(p.fg));
-                        if ui.small_button("Copy").clicked() {
-                            ui.ctx().copy_text(cmd);
-                            *toast = Some("Copied print test command".to_string());
+                        ui.label(RichText::new("Black Toner").size(12.0).strong().color(p.fg));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{}%", st.toner_pct))
+                                    .monospace()
+                                    .strong()
+                                    .size(12.0)
+                                    .color(p.readable_accent(toner_col)),
+                            );
+                        });
+                    });
+                    ui.add_space(6.0);
+                    supply_bar(ui, p, st.toner_pct as f32 / 100.0, toner_col);
+                    ui.add_space(8.0);
+                    if subtle_button(ui, p, "Replace Toner (100%)", false).clicked() {
+                        st.toner_pct = 100;
+                        st.dirty = true;
+                        st.push_log("Maintenance: Replaced black toner cartridge (100%)".to_string());
+                        st.process_paused_print_jobs();
+                    }
+                });
+
+            // Right: Paper tray card
+            let paper_col = if st.paper_jam {
+                p.danger
+            } else if st.paper_sheets >= 50 {
+                p.accent
+            } else {
+                p.warn
+            };
+            egui::Frame::new()
+                .fill(p.bg_elev_2)
+                .stroke(Stroke::new(1.0_f32, if st.paper_jam { p.danger } else { p.border }))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(10))
+                .show(&mut cols[1], |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Paper Tray A4").size(12.0).strong().color(p.fg));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{} / 250", st.paper_sheets))
+                                    .monospace()
+                                    .strong()
+                                    .size(12.0)
+                                    .color(p.readable_accent(paper_col)),
+                            );
+                        });
+                    });
+                    ui.add_space(6.0);
+                    supply_bar(ui, p, (st.paper_sheets as f32 / 250.0).min(1.0), paper_col);
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if subtle_button(ui, p, "Refill (250)", false).clicked() {
+                            st.paper_sheets = 250;
+                            st.dirty = true;
+                            st.push_log("Maintenance: Refilled A4 paper tray (250 sheets)".to_string());
+                            st.process_paused_print_jobs();
+                        }
+                        if st.paper_jam {
+                            if primary_button(ui, p, "Clear Jam").clicked() {
+                                st.paper_jam = false;
+                                st.dirty = true;
+                                st.push_log("Maintenance: Cleared Paper Jam in Tray 1".to_string());
+                                st.process_paused_print_jobs();
+                            }
+                        } else if danger_button(ui, p, "Sim Jam").clicked() {
+                            st.paper_jam = true;
+                            st.dirty = true;
+                            st.push_log("Hardware Fault: Paper Jam detected in Tray 1!".to_string());
                         }
                     });
                 });
-            ui.add_space(8.0);
+        });
+    });
+
+    ui.add_space(10.0);
+
+    if is_real_vm {
+        if let Some(ip) = st.ip_string() {
+            section_card(ui, p, "REMOTE PRINT FROM REAL VM", Some(("TCP 9100", p.info)), |ui| {
+                let cmd = format!("echo \"Test Print Office\" | nc {ip} 9100");
+                ui.horizontal(|ui| {
+                    egui::Frame::new()
+                        .fill(p.term_bg)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(&cmd).monospace().size(11.0).color(p.term_fg));
+                        });
+                    if subtle_button(ui, p, "Copy", false).clicked() {
+                        ui.ctx().copy_text(cmd);
+                        *toast = Some("Copied print test command".to_string());
+                    }
+                });
+            });
+            ui.add_space(10.0);
         }
     }
 
-    // Send local print job / test page
-    ui.label(RichText::new("SEND PRINT JOB").size(10.5).strong().color(p.fg_dim));
-    ui.horizontal(|ui| {
-        ui.label("Title:");
-        ui.add(egui::TextEdit::singleline(&mut ui_st.custom_job_title).desired_width(220.0));
-        if primary_button(ui, p, "Print Document").clicked() && st.running {
-            let title = ui_st.custom_job_title.trim().to_string();
-            let body = ui_st.custom_job_body.clone();
-            st.queue_print_job(
-                if title.is_empty() { "Document.txt".into() } else { title },
-                "Admin Panel".to_string(),
-                body,
+    // Send Print Job Card
+    section_card(ui, p, "SEND PRINT JOB", None, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Title").size(12.0).color(p.fg_muted));
+            ui.add(
+                egui::TextEdit::singleline(&mut ui_st.custom_job_title)
+                    .hint_text("Document.pdf")
+                    .desired_width(220.0)
+                    .margin(Margin::symmetric(8, 5)),
             );
-        }
-        if subtle_button(ui, p, "Test Page", false).clicked() && st.running {
-            let content = format!(
-                "=== NETWORK PRINTER SELF-TEST ===\nPrinter: {}\nIP: {}\nMAC: {}\nToner: {}% | Paper: {} sheets",
-                st.name,
-                st.cidr_string().unwrap_or_else(|| "Unassigned".into()),
-                format_mac_bytes(&st.mac),
-                st.toner_pct,
-                st.paper_sheets
-            );
-            st.queue_print_job("Configuration Test Page".into(), "Local Panel".into(), content);
-        }
-    });
-    ui.add(egui::TextEdit::multiline(&mut ui_st.custom_job_body).desired_rows(2).desired_width(f32::INFINITY));
-
-    ui.add_space(8.0);
-    // Printed Output Preview
-    ui.label(RichText::new("LAST PRINTED PAPER OUTPUT").size(10.5).strong().color(p.fg_dim));
-    egui::Frame::new()
-        .fill(Color32::from_rgb(0xF8, 0xFA, 0xFC))
-        .stroke(Stroke::new(1.0_f32, p.border_strong))
-        .corner_radius(CornerRadius::same(5))
-        .inner_margin(Margin::same(10))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.label(
-                RichText::new(&st.last_printed_preview)
-                    .monospace()
-                    .size(11.0)
-                    .color(Color32::from_rgb(0x0F, 0x17, 0x2A)),
-            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_enabled_ui(st.running, |ui| {
+                    if subtle_button(ui, p, "Test Page", false)
+                        .on_disabled_hover_text("Power on the printer first")
+                        .clicked()
+                    {
+                        let content = format!(
+                            "=== NETWORK PRINTER SELF-TEST ===\nPrinter: {}\nIP: {}\nMAC: {}\nToner: {}% | Paper: {} sheets",
+                            st.name,
+                            st.cidr_string().unwrap_or_else(|| "Unassigned".into()),
+                            format_mac_bytes(&st.mac),
+                            st.toner_pct,
+                            st.paper_sheets
+                        );
+                        st.queue_print_job("Configuration Test Page".into(), "Local Panel".into(), content);
+                    }
+                    if primary_button(ui, p, "Print Document")
+                        .on_disabled_hover_text("Power on the printer first")
+                        .clicked()
+                    {
+                        let title = ui_st.custom_job_title.trim().to_string();
+                        let body = ui_st.custom_job_body.clone();
+                        st.queue_print_job(
+                            if title.is_empty() { "Document.txt".into() } else { title },
+                            "Admin Panel".to_string(),
+                            body,
+                        );
+                    }
+                });
+            });
         });
+        ui.add_space(6.0);
+        ui.add(
+            egui::TextEdit::multiline(&mut ui_st.custom_job_body)
+                .desired_rows(3)
+                .desired_width(f32::INFINITY)
+                .margin(Margin::symmetric(9, 7)),
+        );
+    });
 
-    ui.add_space(8.0);
-    // Print Queue History
-    ui.label(RichText::new(format!("PRINT QUEUE ({})", st.print_jobs.len())).size(10.5).strong().color(p.fg_dim));
-    egui::Grid::new("printer_queue_grid").striped(true).spacing([10.0, 4.0]).show(ui, |ui| {
-        ui.label(RichText::new("#").strong());
-        ui.label(RichText::new("Document").strong());
-        ui.label(RichText::new("Source").strong());
-        ui.label(RichText::new("Status").strong());
-        ui.end_row();
-        for job in st.print_jobs.iter().take(8) {
-            ui.label(format!("#{}", job.id));
-            ui.label(&job.title);
-            ui.label(RichText::new(&job.source).color(p.fg_muted));
-            let col = if job.status == "Completed" { p.accent } else { p.warn };
-            ui.label(RichText::new(&job.status).color(col).strong());
-            ui.end_row();
+    ui.add_space(10.0);
+
+    // Printed Paper Output Preview Card (softer paper tone, comfortable on dark UI)
+    section_card(ui, p, "LAST PRINTED PAPER OUTPUT", None, |ui| {
+        let paper_bg = if p.is_dark() {
+            Color32::from_rgb(0xE8, 0xEE, 0xF5)
+        } else {
+            Color32::from_rgb(0xF8, 0xFA, 0xFC)
+        };
+        egui::Frame::new()
+            .fill(paper_bg)
+            .stroke(Stroke::new(1.0_f32, p.border_strong))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    RichText::new(&st.last_printed_preview)
+                        .monospace()
+                        .size(11.5)
+                        .color(Color32::from_rgb(0x0F, 0x17, 0x2A)),
+                );
+            });
+    });
+
+    ui.add_space(10.0);
+
+    // Print Queue History Card
+    let q_badge = format!("{} job(s)", st.print_jobs.len());
+    section_card(ui, p, "PRINT QUEUE", Some((&q_badge, p.primary)), |ui| {
+        if st.print_jobs.is_empty() {
+            ui.label(RichText::new("Queue is empty.").size(11.5).color(p.fg_dim));
+        } else {
+            egui::Grid::new("printer_queue_grid")
+                .striped(true)
+                .min_col_width(50.0)
+                .spacing([14.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label(RichText::new("#").size(11.5).strong().color(p.fg_dim));
+                    ui.label(RichText::new("Document").size(11.5).strong().color(p.fg_dim));
+                    ui.label(RichText::new("Source").size(11.5).strong().color(p.fg_dim));
+                    ui.label(RichText::new("Status").size(11.5).strong().color(p.fg_dim));
+                    ui.end_row();
+                    for job in st.print_jobs.iter().take(8) {
+                        ui.label(RichText::new(format!("#{}", job.id)).monospace().color(p.fg_muted));
+                        ui.label(RichText::new(&job.title).color(p.fg));
+                        ui.label(RichText::new(&job.source).color(p.fg_muted));
+                        let col = if job.status == "Completed" { p.accent } else { p.warn };
+                        soft_badge(ui, p, &job.status, col);
+                        ui.end_row();
+                    }
+                });
         }
     });
 }
@@ -452,162 +756,232 @@ fn render_nas_tab(
         "RAID-5 CRITICAL — Multiple Disks Failed!".to_string()
     };
 
-    ui.horizontal(|ui| {
-        badge(ui, &raid_label, raid_col, p.tint(raid_col, 26));
-        if healthy_cnt < total_drives && primary_button(ui, p, "Rebuild RAID").clicked() {
-            for d in &mut st.nas_drives {
-                d.healthy = true;
+    // RAID-5 Disk Bays Card
+    section_card(ui, p, "RAID-5 STORAGE POOL", Some((&raid_label, raid_col)), |ui| {
+        if healthy_cnt < total_drives {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("One or more drives failed. Rebuild array to restore full redundancy.")
+                        .size(11.5)
+                        .color(p.readable_accent(p.warn)),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if primary_button(ui, p, "Rebuild RAID").clicked() {
+                        for d in &mut st.nas_drives {
+                            d.healthy = true;
+                        }
+                        st.raid_rebuilding = false;
+                        st.dirty = true;
+                        st.pulse_activity("REBUILT", ActivityTone::Success);
+                        st.push_log("RAID-5: Replaced failed drive and completed array rebuild".to_string());
+                    }
+                });
+            });
+            ui.add_space(6.0);
+        }
+
+        let mut faulted_bay: Option<u8> = None;
+        ui.columns(total_drives.max(1), |cols| {
+            for (idx, drv) in st.nas_drives.iter_mut().enumerate() {
+                let col = if drv.healthy { p.accent } else { p.danger };
+                egui::Frame::new()
+                    .fill(p.bg_elev_2)
+                    .stroke(Stroke::new(1.0_f32, if drv.healthy { p.border_strong } else { col }))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(9))
+                    .show(&mut cols[idx], |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let (dr, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                            ui.painter().circle_filled(dr.center(), 3.2, col);
+                            ui.label(
+                                RichText::new(format!("Bay {}", drv.bay))
+                                    .strong()
+                                    .size(12.0)
+                                    .color(p.fg),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(if drv.healthy { "OK" } else { "FAULT" })
+                                        .size(10.5)
+                                        .strong()
+                                        .color(p.readable_accent(col)),
+                                );
+                            });
+                        });
+                        ui.add_space(3.0);
+                        ui.label(RichText::new(&drv.model).size(10.5).color(p.fg_muted));
+                        ui.label(
+                            RichText::new(format!("{} TB · {} C", drv.capacity_gb / 1000, drv.temp_c))
+                                .monospace()
+                                .size(10.5)
+                                .color(p.fg_dim),
+                        );
+                        ui.add_space(5.0);
+                        if drv.healthy && subtle_button(ui, p, "Sim Fault", false).clicked() {
+                            drv.healthy = false;
+                            faulted_bay = Some(drv.bay);
+                        }
+                    });
             }
-            st.raid_rebuilding = false;
+        });
+        if let Some(bay) = faulted_bay {
             st.dirty = true;
-            st.pulse_activity("REBUILT", ActivityTone::Success);
-            st.push_log("RAID-5: Replaced failed drive and completed array rebuild".to_string());
+            st.pulse_activity("RAID WARN", ActivityTone::Warn);
+            st.push_log(format!("RAID-5 Fault: Drive Bay {bay} reported SMART failure!"));
         }
     });
-    ui.add_space(6.0);
 
-    let mut faulted_bay: Option<u8> = None;
-    ui.columns(total_drives.max(1), |cols| {
-        for (idx, drv) in st.nas_drives.iter_mut().enumerate() {
-            let col = if drv.healthy { p.accent } else { p.danger };
-            egui::Frame::new()
-                .fill(p.bg_elev_2)
-                .stroke(Stroke::new(1.0_f32, col))
-                .corner_radius(CornerRadius::same(7))
-                .inner_margin(Margin::same(7))
-                .show(&mut cols[idx], |ui| {
-                    ui.label(RichText::new(format!("Bay {} · {}", drv.bay, if drv.healthy { "OK" } else { "FAULT" })).strong().color(col));
-                    ui.label(RichText::new(&drv.model).size(10.5).color(p.fg_muted));
-                    ui.label(RichText::new(format!("{} TB · {}°C", drv.capacity_gb / 1000, drv.temp_c)).size(10.5).color(p.fg_dim));
-                    if drv.healthy && ui.small_button("Sim Fault").clicked() {
-                        drv.healthy = false;
-                        faulted_bay = Some(drv.bay);
+    ui.add_space(10.0);
+    if is_real_vm {
+        if let Some(ip) = st.ip_string() {
+            section_card(ui, p, "REMOTE UPLOAD FROM REAL VM", Some(("HTTP / SMB", p.info)), |ui| {
+                let cmd = format!("curl -X POST --data \"Backup Data\" http://{ip}/upload/backup.txt");
+                ui.horizontal(|ui| {
+                    egui::Frame::new()
+                        .fill(p.term_bg)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(&cmd).monospace().size(10.5).color(p.term_fg));
+                        });
+                    if subtle_button(ui, p, "Copy", false).clicked() {
+                        ui.ctx().copy_text(cmd);
+                        *toast = Some("Copied NAS upload command".to_string());
+                    }
+                });
+            });
+            ui.add_space(10.0);
+        }
+    }
+
+    // Shared Folders & Files Card
+    section_card(ui, p, "SHARED FOLDERS & FILES", Some((&st.active_folder.clone(), p.primary)), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for folder in ["/office-docs", "/backups", "/cctv-recordings"] {
+                if subtle_button(ui, p, folder, st.active_folder == folder).clicked() {
+                    st.active_folder = folder.to_string();
+                    st.dirty = true;
+                    ui_st.selected_file_key = None;
+                }
+            }
+        });
+        ui.add_space(8.0);
+
+        let mut del_key: Option<(String, String)> = None;
+        let folder_cur = st.active_folder.clone();
+        let has_files = st.nas_files.iter().any(|f| f.folder == folder_cur);
+        if !has_files {
+            ui.label(RichText::new("No files in this folder yet.").size(11.5).color(p.fg_dim));
+        } else {
+            egui::Grid::new("nas_files_grid")
+                .striped(true)
+                .spacing([14.0, 5.0])
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Filename").size(11.5).strong().color(p.fg_dim));
+                    ui.label(RichText::new("Size").size(11.5).strong().color(p.fg_dim));
+                    ui.label(RichText::new("Uploaded By").size(11.5).strong().color(p.fg_dim));
+                    ui.label(RichText::new("Action").size(11.5).strong().color(p.fg_dim));
+                    ui.end_row();
+                    for f in &st.nas_files {
+                        if f.folder != folder_cur {
+                            continue;
+                        }
+                        let key = (f.folder.clone(), f.name.clone());
+                        let selected = ui_st.selected_file_key.as_ref() == Some(&key);
+                        if ui.selectable_label(selected, &f.name).clicked() {
+                            ui_st.selected_file_key = Some(key.clone());
+                        }
+                        ui.label(RichText::new(format!("{} KB", f.size_kb)).monospace().color(p.fg_muted));
+                        ui.label(RichText::new(&f.uploaded_by).color(p.fg_muted));
+                        if ui.small_button("Delete").clicked() {
+                            del_key = Some(key);
+                        }
+                        ui.end_row();
                     }
                 });
         }
-    });
-    if let Some(bay) = faulted_bay {
-        st.dirty = true;
-        st.pulse_activity("RAID WARN", ActivityTone::Warn);
-        st.push_log(format!("RAID-5 Fault: Drive Bay {bay} reported SMART failure!"));
-    }
-
-    ui.add_space(8.0);
-    if is_real_vm {
-        if let Some(ip) = st.ip_string() {
-            egui::Frame::new()
-                .fill(p.bg_elev_2)
-                .stroke(Stroke::new(1.0_f32, p.border))
-                .corner_radius(CornerRadius::same(7))
-                .inner_margin(Margin::same(7))
-                .show(ui, |ui| {
-                    ui.label(RichText::new("UPLOAD FROM REAL LINUX / KALI VM:").size(10.0).strong().color(p.info));
-                    let cmd = format!("curl -X POST --data \"Backup Data\" http://{ip}/upload/backup.txt");
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&cmd).monospace().size(10.5).color(p.fg));
-                        if ui.small_button("Copy").clicked() {
-                            ui.ctx().copy_text(cmd);
-                            *toast = Some("Copied NAS upload command".to_string());
-                        }
-                    });
-                });
-            ui.add_space(8.0);
-        }
-    }
-
-    // Shared Folders
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("SHARED FOLDER:").size(10.5).strong().color(p.fg_dim));
-        for folder in ["/office-docs", "/backups", "/cctv-recordings"] {
-            if subtle_button(ui, p, folder, st.active_folder == folder).clicked() {
-                st.active_folder = folder.to_string();
-                st.dirty = true;
+        if let Some((df, dn)) = del_key {
+            st.nas_files.retain(|f| !(f.folder == df && f.name == dn));
+            st.dirty = true;
+            st.push_log(format!("Deleted {df}/{dn}"));
+            if ui_st.selected_file_key.as_ref() == Some(&(df, dn)) {
                 ui_st.selected_file_key = None;
             }
         }
-    });
-    ui.add_space(6.0);
 
-    // File list in selected folder (tracked by stable (folder, name) key rather than shifting Vec index)
-    let mut del_key: Option<(String, String)> = None;
-    let folder_cur = st.active_folder.clone();
-    egui::Grid::new("nas_files_grid").striped(true).spacing([10.0, 4.0]).show(ui, |ui| {
-        ui.label(RichText::new("Filename").strong());
-        ui.label(RichText::new("Size").strong());
-        ui.label(RichText::new("Uploaded By").strong());
-        ui.label(RichText::new("Action").strong());
-        ui.end_row();
-        for f in &st.nas_files {
-            if f.folder != folder_cur {
-                continue;
-            }
-            let key = (f.folder.clone(), f.name.clone());
-            let selected = ui_st.selected_file_key.as_ref() == Some(&key);
-            if ui.selectable_label(selected, &f.name).clicked() {
-                ui_st.selected_file_key = Some(key.clone());
-            }
-            ui.label(format!("{} KB", f.size_kb));
-            ui.label(RichText::new(&f.uploaded_by).color(p.fg_muted));
-            if ui.small_button("Delete").clicked() {
-                del_key = Some(key);
-            }
-            ui.end_row();
-        }
-    });
-    if let Some((df, dn)) = del_key {
-        st.nas_files.retain(|f| !(f.folder == df && f.name == dn));
-        st.dirty = true;
-        st.push_log(format!("Deleted {df}/{dn}"));
-        if ui_st.selected_file_key.as_ref() == Some(&(df, dn)) {
-            ui_st.selected_file_key = None;
-        }
-    }
-
-    if let Some((sf, sn)) = ui_st.selected_file_key.as_ref() {
-        if let Some(sel) = st.nas_files.iter().find(|f| &f.folder == sf && &f.name == sn) {
-            ui.add_space(6.0);
-            ui.label(RichText::new(format!("PREVIEW: {}/{}", sel.folder, sel.name)).size(10.0).strong().color(p.fg_dim));
-            egui::Frame::new()
-                .fill(p.bg_elev_2)
-                .stroke(Stroke::new(1.0_f32, p.border))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::same(8))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.label(RichText::new(&sel.content).monospace().size(11.0));
-                });
-        }
-    }
-
-    ui.add_space(8.0);
-    ui.label(RichText::new("CREATE / UPLOAD FILE TO SHARE").size(10.5).strong().color(p.fg_dim));
-    ui.horizontal(|ui| {
-        ui.add(egui::TextEdit::singleline(&mut ui_st.new_file_name).desired_width(180.0));
-        if primary_button(ui, p, "Save File").clicked() && st.running {
-            let fname = ui_st.new_file_name.trim().to_string();
-            if !fname.is_empty() {
-                let content = ui_st.new_file_body.clone();
-                let sz = ((content.len() / 1024) as u32).max(1);
-                let folder = st.active_folder.clone();
-                st.nas_files.retain(|f| !(f.folder == folder && f.name == fname));
-                st.nas_files.insert(
-                    0,
-                    NasFile {
-                        folder: folder.clone(),
-                        name: fname.clone(),
-                        size_kb: sz,
-                        content,
-                        uploaded_by: "Web Admin".to_string(),
-                    },
+        if let Some((sf, sn)) = ui_st.selected_file_key.as_ref() {
+            if let Some(sel) = st.nas_files.iter().find(|f| &f.folder == sf && &f.name == sn) {
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(format!("PREVIEW: {}/{}", sel.folder, sel.name))
+                        .size(10.0)
+                        .strong()
+                        .color(p.fg_dim),
                 );
-                st.dirty = true;
-                st.pulse_activity("SYNC", ActivityTone::Success);
-                st.push_log(format!("Saved {folder}/{fname} ({sz} KB)"));
-                ui_st.selected_file_key = Some((folder, fname));
+                ui.add_space(3.0);
+                egui::Frame::new()
+                    .fill(p.bg_elev_2)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::same(9))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(RichText::new(&sel.content).monospace().size(11.0).color(p.fg));
+                    });
             }
         }
     });
-    ui.add(egui::TextEdit::multiline(&mut ui_st.new_file_body).desired_rows(2).desired_width(f32::INFINITY));
+
+    ui.add_space(10.0);
+    section_card(ui, p, "CREATE / UPLOAD FILE TO SHARE", None, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Filename").size(12.0).color(p.fg_muted));
+            ui.add(
+                egui::TextEdit::singleline(&mut ui_st.new_file_name)
+                    .desired_width(200.0)
+                    .margin(Margin::symmetric(8, 5)),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_enabled_ui(st.running, |ui| {
+                    if primary_button(ui, p, "Save File")
+                        .on_disabled_hover_text("Power on the NAS first")
+                        .clicked()
+                    {
+                        let fname = ui_st.new_file_name.trim().to_string();
+                        if !fname.is_empty() {
+                            let content = ui_st.new_file_body.clone();
+                            let sz = ((content.len() / 1024) as u32).max(1);
+                            let folder = st.active_folder.clone();
+                            st.nas_files.retain(|f| !(f.folder == folder && f.name == fname));
+                            st.nas_files.insert(
+                                0,
+                                NasFile {
+                                    folder: folder.clone(),
+                                    name: fname.clone(),
+                                    size_kb: sz,
+                                    content,
+                                    uploaded_by: "Web Admin".to_string(),
+                                },
+                            );
+                            st.dirty = true;
+                            st.pulse_activity("SYNC", ActivityTone::Success);
+                            st.push_log(format!("Saved {folder}/{fname} ({sz} KB)"));
+                            ui_st.selected_file_key = Some((folder, fname));
+                        }
+                    }
+                });
+            });
+        });
+        ui.add_space(6.0);
+        ui.add(
+            egui::TextEdit::multiline(&mut ui_st.new_file_body)
+                .desired_rows(2)
+                .desired_width(f32::INFINITY)
+                .margin(Margin::symmetric(9, 7)),
+        );
+    });
 }
 
 // =============================================================================
@@ -763,99 +1137,95 @@ fn render_cctv_tab(
         painter.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.2_f32, p.border_strong), egui::StrokeKind::Inside);
     }
 
-    ui.add_space(8.0);
-    // PTZ & Camera Controls
-    ui.horizontal_wrapped(|ui| {
-        if ui.checkbox(&mut st.cctv_recording, "Record Stream").changed()
-            || ui.checkbox(&mut st.cctv_night_vision, "IR Night Vision").changed()
-            || ui.checkbox(&mut st.cctv_motion_detect, "Motion Detection").changed()
-        {
-            st.dirty = true;
-        }
-        if subtle_button(ui, p, "Trigger Motion Alert", false).clicked() && st.running {
-            st.cctv_motion_alerts += 1;
-            st.dirty = true;
-            st.pulse_activity("MOTION", ActivityTone::Warn);
-            st.push_log(format!("ONVIF Alert #{}: Motion detected in Corridor Zone 1", st.cctv_motion_alerts));
-            if st.cctv_auto_nas {
-                let target = st.cctv_target_nas_id.or_else(|| nas_options.first().map(|(id, _)| *id));
-                archive_actions.push((st.node_id, target, format!("motion-alert-{}", st.cctv_motion_alerts)));
+    ui.add_space(10.0);
+    section_card(ui, p, "CAMERA & PTZ CONTROLS", None, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            if ui.checkbox(&mut st.cctv_recording, "Record Stream").changed()
+                || ui.checkbox(&mut st.cctv_night_vision, "IR Night Vision").changed()
+                || ui.checkbox(&mut st.cctv_motion_detect, "Motion Detection").changed()
+            {
+                st.dirty = true;
             }
-        }
-    });
-
-    ui.add_space(6.0);
-    // Automatic NAS Recording Storage link
-    egui::Frame::new()
-        .fill(p.bg_elev_2)
-        .stroke(Stroke::new(1.0_f32, p.border))
-        .corner_radius(CornerRadius::same(7))
-        .inner_margin(Margin::same(8))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("NAS RECORDING:").size(10.0).strong().color(p.fg_dim));
-                if nas_options.is_empty() {
-                    ui.label(RichText::new("Add a NAS Storage device to auto-save clips").size(11.0).color(p.fg_dim));
-                } else {
-                    if st.cctv_target_nas_id.is_none() {
-                        st.cctv_target_nas_id = Some(nas_options[0].0);
-                    }
-                    let cur_nas_lbl = st
-                        .cctv_target_nas_id
-                        .and_then(|id| nas_options.iter().find(|(nid, _)| *nid == id).map(|(_, l)| l.clone()))
-                        .unwrap_or_else(|| nas_options[0].1.clone());
-                    egui::ComboBox::from_id_salt(("cctv_nas_sel", st.node_id))
-                        .selected_text(cur_nas_lbl)
-                        .width(175.0)
-                        .show_ui(ui, |ui| {
-                            for (nid, lbl) in nas_options {
-                                ui.selectable_value(&mut st.cctv_target_nas_id, Some(*nid), lbl);
-                            }
-                        });
-                    ui.checkbox(&mut st.cctv_auto_nas, "Auto-save motion");
-                    if subtle_button(ui, p, "Archive Clip Now", false).clicked() && st.running {
-                        archive_actions.push((st.node_id, st.cctv_target_nas_id, "manual-clip".to_string()));
+            ui.add_enabled_ui(st.running, |ui| {
+                if subtle_button(ui, p, "Trigger Motion Alert", false).clicked() {
+                    st.cctv_motion_alerts += 1;
+                    st.dirty = true;
+                    st.pulse_activity("MOTION", ActivityTone::Warn);
+                    st.push_log(format!("ONVIF Alert #{}: Motion detected in Corridor Zone 1", st.cctv_motion_alerts));
+                    if st.cctv_auto_nas {
+                        let target = st.cctv_target_nas_id.or_else(|| nas_options.first().map(|(id, _)| *id));
+                        archive_actions.push((st.node_id, target, format!("motion-alert-{}", st.cctv_motion_alerts)));
                     }
                 }
             });
         });
-
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("PTZ Control:").strong());
-        if subtle_button(ui, p, "◀ Left", false).clicked() {
-            st.cctv_pan = (st.cctv_pan - 15.0).clamp(-60.0, 60.0);
-        }
-        if subtle_button(ui, p, "▶ Right", false).clicked() {
-            st.cctv_pan = (st.cctv_pan + 15.0).clamp(-60.0, 60.0);
-        }
-        if subtle_button(ui, p, "▲ Up", false).clicked() {
-            st.cctv_tilt = (st.cctv_tilt + 10.0).clamp(-35.0, 35.0);
-        }
-        if subtle_button(ui, p, "▼ Down", false).clicked() {
-            st.cctv_tilt = (st.cctv_tilt - 10.0).clamp(-35.0, 35.0);
-        }
-        if subtle_button(ui, p, "Zoom +", false).clicked() {
-            st.cctv_zoom = (st.cctv_zoom + 0.25).clamp(1.0, 2.0);
-        }
-        if subtle_button(ui, p, "Reset", false).clicked() {
-            st.cctv_pan = 0.0;
-            st.cctv_tilt = 0.0;
-            st.cctv_zoom = 1.0;
-        }
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("PTZ:").size(12.0).strong().color(p.fg_muted));
+            if subtle_button(ui, p, "< Left", false).clicked() {
+                st.cctv_pan = (st.cctv_pan - 15.0).clamp(-60.0, 60.0);
+            }
+            if subtle_button(ui, p, "Right >", false).clicked() {
+                st.cctv_pan = (st.cctv_pan + 15.0).clamp(-60.0, 60.0);
+            }
+            if subtle_button(ui, p, "^ Up", false).clicked() {
+                st.cctv_tilt = (st.cctv_tilt + 10.0).clamp(-35.0, 35.0);
+            }
+            if subtle_button(ui, p, "v Down", false).clicked() {
+                st.cctv_tilt = (st.cctv_tilt - 10.0).clamp(-35.0, 35.0);
+            }
+            if subtle_button(ui, p, "Zoom +", false).clicked() {
+                st.cctv_zoom = (st.cctv_zoom + 0.25).clamp(1.0, 2.0);
+            }
+            if subtle_button(ui, p, "Reset", false).clicked() {
+                st.cctv_pan = 0.0;
+                st.cctv_tilt = 0.0;
+                st.cctv_zoom = 1.0;
+            }
+        });
     });
 
-    ui.add_space(8.0);
-    let ip_str = st.ip_string().unwrap_or_else(|| "192.168.30.10".to_string());
-    let rtsp_url = format!("rtsp://{ip_str}:554/stream1");
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("RTSP Stream:").strong());
-        ui.label(RichText::new(&rtsp_url).monospace().color(p.primary));
-        if ui.small_button("Copy").clicked() {
-            ui.ctx().copy_text(rtsp_url);
-            *toast = Some("Copied RTSP stream URL".to_string());
-        }
+    ui.add_space(10.0);
+    // Automatic NAS Recording Storage & RTSP Stream Card
+    section_card(ui, p, "NAS ARCHIVE & RTSP STREAM", Some(("RTSP 554", p.info)), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            if nas_options.is_empty() {
+                ui.label(RichText::new("Add a NAS Storage device to auto-save clips.").size(11.5).color(p.fg_dim));
+            } else {
+                if st.cctv_target_nas_id.is_none() {
+                    st.cctv_target_nas_id = Some(nas_options[0].0);
+                }
+                let cur_nas_lbl = st
+                    .cctv_target_nas_id
+                    .and_then(|id| nas_options.iter().find(|(nid, _)| *nid == id).map(|(_, l)| l.clone()))
+                    .unwrap_or_else(|| nas_options[0].1.clone());
+                egui::ComboBox::from_id_salt(("cctv_nas_sel", st.node_id))
+                    .selected_text(cur_nas_lbl)
+                    .width(185.0)
+                    .show_ui(ui, |ui| {
+                        for (nid, lbl) in nas_options {
+                            ui.selectable_value(&mut st.cctv_target_nas_id, Some(*nid), lbl);
+                        }
+                    });
+                ui.checkbox(&mut st.cctv_auto_nas, "Auto-save motion");
+                ui.add_enabled_ui(st.running, |ui| {
+                    if subtle_button(ui, p, "Archive Clip Now", false).clicked() {
+                        archive_actions.push((st.node_id, st.cctv_target_nas_id, "manual-clip".to_string()));
+                    }
+                });
+            }
+        });
+        ui.add_space(8.0);
+        let ip_str = st.ip_string().unwrap_or_else(|| "192.168.30.10".to_string());
+        let rtsp_url = format!("rtsp://{ip_str}:554/stream1");
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("RTSP URL:").size(12.0).color(p.fg_muted));
+            ui.label(RichText::new(&rtsp_url).monospace().color(p.readable_accent(p.primary)));
+            if subtle_button(ui, p, "Copy", false).clicked() {
+                ui.ctx().copy_text(rtsp_url);
+                *toast = Some("Copied RTSP stream URL".to_string());
+            }
+        });
     });
 }
 
@@ -930,99 +1300,134 @@ fn render_voip_tab(
 
     ui.add_space(10.0);
 
-    ui.columns(2, |cols| {
-        // Left: Clickable numeric dialpad
-        cols[0].label(RichText::new("DIALPAD").size(10.0).strong().color(p.fg_dim));
-        let keys = [["1", "2", "3"], ["4", "5", "6"], ["7", "8", "9"], ["*", "0", "#"]];
-        for row in keys {
-            cols[0].horizontal(|ui| {
-                for k in row {
-                    if ui.add_sized(Vec2::new(56.0, 32.0), egui::Button::new(RichText::new(k).strong().size(14.0))).clicked() {
-                        st.voip_dial_buffer.push_str(k);
+    section_card(ui, p, "DIALPAD & CALL CONTROLS", None, |ui| {
+        ui.columns(2, |cols| {
+            // Left: Clickable numeric dialpad
+            cols[0].label(RichText::new("NUMERIC KEYPAD").size(10.0).strong().color(p.fg_dim));
+            cols[0].add_space(4.0);
+            let keys = [["1", "2", "3"], ["4", "5", "6"], ["7", "8", "9"], ["*", "0", "#"]];
+            for row in keys {
+                cols[0].horizontal(|ui| {
+                    for k in row {
+                        if ui
+                            .add_sized(
+                                Vec2::new(62.0, 34.0),
+                                egui::Button::new(RichText::new(k).strong().size(14.0).color(p.fg))
+                                    .fill(p.bg_elev_2)
+                                    .stroke(Stroke::new(1.0_f32, p.border_strong))
+                                    .corner_radius(CornerRadius::same(7)),
+                            )
+                            .clicked()
+                        {
+                            st.voip_dial_buffer.push_str(k);
+                        }
                     }
+                });
+            }
+            cols[0].add_space(6.0);
+            cols[0].horizontal(|ui| {
+                if subtle_button(ui, p, "Backspace", false).clicked() {
+                    st.voip_dial_buffer.pop();
+                }
+                if subtle_button(ui, p, "Clear", false).clicked() {
+                    st.voip_dial_buffer.clear();
                 }
             });
-        }
-        cols[0].add_space(4.0);
-        cols[0].horizontal(|ui| {
-            if subtle_button(ui, p, "⌫ Back", false).clicked() {
-                st.voip_dial_buffer.pop();
-            }
-            if subtle_button(ui, p, "Clear", false).clicked() {
-                st.voip_dial_buffer.clear();
-            }
-        });
 
-        // Right: Call controls & SIP settings
-        cols[1].label(RichText::new("CALL CONTROLS").size(10.0).strong().color(p.fg_dim));
-        match st.voip_call_state.clone() {
-            VoipCallState::Idle => {
-                if primary_button(&mut cols[1], p, "Call Extension").clicked() && st.running {
-                    let target = st.voip_dial_buffer.trim().to_string();
-                    if !target.is_empty() {
-                        call_actions.push((st.node_id, target));
-                    }
+            // Right: Call controls & SIP settings
+            cols[1].label(RichText::new("CALL ACTIONS").size(10.0).strong().color(p.fg_dim));
+            cols[1].add_space(4.0);
+            match st.voip_call_state.clone() {
+                VoipCallState::Idle => {
+                    cols[1].add_enabled_ui(st.running, |ui| {
+                        if primary_button(ui, p, "Call Extension")
+                            .on_disabled_hover_text("Power on the IP Phone first")
+                            .clicked()
+                        {
+                            let target = st.voip_dial_buffer.trim().to_string();
+                            if !target.is_empty() {
+                                call_actions.push((st.node_id, target));
+                            }
+                        }
+                    });
                 }
-            }
-            VoipCallState::Ringing { .. } => {
-                cols[1].horizontal(|ui| {
-                    if primary_button(ui, p, "Answer").clicked() {
-                        answer_actions.push(st.node_id);
-                    }
-                    if danger_button(ui, p, "Reject").clicked() {
+                VoipCallState::Ringing { .. } => {
+                    cols[1].horizontal(|ui| {
+                        if primary_button(ui, p, "Answer").clicked() {
+                            answer_actions.push(st.node_id);
+                        }
+                        if danger_button(ui, p, "Reject").clicked() {
+                            hangup_actions.push(st.node_id);
+                        }
+                    });
+                }
+                VoipCallState::Dialing { .. } => {
+                    if danger_button(&mut cols[1], p, "Cancel Call").clicked() {
                         hangup_actions.push(st.node_id);
                     }
-                });
-            }
-            VoipCallState::Dialing { .. } => {
-                if danger_button(&mut cols[1], p, "Cancel Call").clicked() {
-                    hangup_actions.push(st.node_id);
+                }
+                VoipCallState::Connected { .. } => {
+                    cols[1].horizontal_wrapped(|ui| {
+                        if let VoipCallState::Connected { ref mut on_hold, ref mut muted, .. } = st.voip_call_state {
+                            if subtle_button(ui, p, if *on_hold { "Resume" } else { "Hold" }, *on_hold).clicked() {
+                                *on_hold = !*on_hold;
+                            }
+                            if subtle_button(ui, p, if *muted { "Unmute" } else { "Mute" }, *muted).clicked() {
+                                *muted = !*muted;
+                            }
+                        }
+                        if danger_button(ui, p, "Hang Up").clicked() {
+                            hangup_actions.push(st.node_id);
+                        }
+                    });
                 }
             }
-            VoipCallState::Connected { .. } => {
-                cols[1].horizontal(|ui| {
-                    if let VoipCallState::Connected { ref mut on_hold, ref mut muted, .. } = st.voip_call_state {
-                        if subtle_button(ui, p, if *on_hold { "Resume" } else { "Hold" }, *on_hold).clicked() {
-                            *on_hold = !*on_hold;
-                        }
-                        if subtle_button(ui, p, if *muted { "Unmute" } else { "Mute" }, *muted).clicked() {
-                            *muted = !*muted;
-                        }
-                    }
-                    if danger_button(ui, p, "Hang Up").clicked() {
-                        hangup_actions.push(st.node_id);
-                    }
-                });
-            }
-        }
 
-        cols[1].add_space(10.0);
-        cols[1].label(RichText::new("SIP CONFIGURATION").size(10.0).strong().color(p.fg_dim));
-        cols[1].horizontal(|ui| {
-            ui.label("Ext:");
-            if ui.add(egui::TextEdit::singleline(&mut st.voip_extension).desired_width(80.0)).changed() {
-                st.dirty = true;
-            }
+            cols[1].add_space(12.0);
+            cols[1].label(RichText::new("SIP CONFIGURATION").size(10.0).strong().color(p.fg_dim));
+            cols[1].add_space(4.0);
+            egui::Grid::new("voip_sip_cfg_grid").spacing([8.0, 6.0]).show(&mut cols[1], |ui| {
+                ui.label(RichText::new("Extension").size(12.0).color(p.fg_muted));
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut st.voip_extension)
+                            .desired_width(110.0)
+                            .margin(Margin::symmetric(7, 4)),
+                    )
+                    .changed()
+                {
+                    st.dirty = true;
+                }
+                ui.end_row();
+                ui.label(RichText::new("PBX Host").size(12.0).color(p.fg_muted));
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut st.voip_sip_server)
+                            .desired_width(135.0)
+                            .margin(Margin::symmetric(7, 4)),
+                    )
+                    .changed()
+                {
+                    st.dirty = true;
+                }
+                ui.end_row();
+            });
+            cols[1].add_space(6.0);
+            cols[1].label(
+                RichText::new("Tip: Add 2 IP Phones on the lab and dial the other phone's Extension number to ring it live.")
+                    .size(11.0)
+                    .color(p.fg_dim),
+            );
         });
-        cols[1].horizontal(|ui| {
-            ui.label("PBX:");
-            if ui.add(egui::TextEdit::singleline(&mut st.voip_sip_server).desired_width(130.0)).changed() {
-                st.dirty = true;
-            }
-        });
-        cols[1].label(
-            RichText::new("Tip: Add 2 IP Phones on the lab and dial the other phone's Extension number to ring it live!")
-                .size(10.5)
-                .color(p.fg_dim),
-        );
     });
 
     if !st.voip_call_history.is_empty() {
-        ui.add_space(8.0);
-        ui.label(RichText::new("RECENT CALLS").size(10.0).strong().color(p.fg_dim));
-        for entry in st.voip_call_history.iter().rev().take(5) {
-            ui.label(RichText::new(entry).monospace().size(11.0).color(p.fg_muted));
-        }
+        ui.add_space(10.0);
+        section_card(ui, p, "RECENT CALLS", None, |ui| {
+            for entry in st.voip_call_history.iter().rev().take(5) {
+                ui.label(RichText::new(entry).monospace().size(11.5).color(p.fg_muted));
+            }
+        });
     }
 }
 
@@ -1064,116 +1469,139 @@ fn render_attendance_tab(
             ui.label(RichText::new(door_txt).monospace().strong().size(13.0).color(door_col));
         });
 
-    ui.add_space(8.0);
-    // Quick Scan Simulator
-    ui.label(RichText::new("SIMULATE EMPLOYEE PUNCH").size(10.5).strong().color(p.fg_dim));
+    ui.add_space(10.0);
+    // Quick Scan Simulator & Enrollment Card
     let cur_emp_lbl = st
         .employees
         .get(ui_st.selected_emp_idx)
         .map(|e| format!("{} — {} ({})", e.emp_id, e.name, e.dept))
         .unwrap_or_else(|| "Select employee".to_string());
 
-    ui.horizontal_wrapped(|ui| {
-        egui::ComboBox::from_id_salt("att_emp_sel")
-            .selected_text(cur_emp_lbl)
-            .width(220.0)
-            .show_ui(ui, |ui| {
-                for (idx, emp) in st.employees.iter().enumerate() {
-                    ui.selectable_value(
-                        &mut ui_st.selected_emp_idx,
-                        idx,
-                        format!("{} — {} ({})", emp.emp_id, emp.name, emp.dept),
-                    );
+    section_card(ui, p, "PUNCH SIMULATOR & ENROLLMENT", None, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            egui::ComboBox::from_id_salt("att_emp_sel")
+                .selected_text(cur_emp_lbl)
+                .width(220.0)
+                .show_ui(ui, |ui| {
+                    for (idx, emp) in st.employees.iter().enumerate() {
+                        ui.selectable_value(
+                            &mut ui_st.selected_emp_idx,
+                            idx,
+                            format!("{} — {} ({})", emp.emp_id, emp.name, emp.dept),
+                        );
+                    }
+                });
+            ui.add_enabled_ui(st.running, |ui| {
+                if primary_button(ui, p, "Scan Fingerprint").clicked() {
+                    st.record_attendance(ui_st.selected_emp_idx, "Fingerprint", now_secs);
+                }
+                if subtle_button(ui, p, "Tap RFID", false).clicked() {
+                    st.record_attendance(ui_st.selected_emp_idx, "RFID Card", now_secs);
+                }
+                if subtle_button(ui, p, "Unlock Door", false).clicked() {
+                    st.door_unlocked_until_secs = now_secs + 5.0;
+                    st.door_unlocked_until_at = Some(Instant::now() + Duration::from_secs(5));
+                    st.push_log("Manual Door Unlock button pressed (5s)".to_string());
                 }
             });
-        if primary_button(ui, p, "Scan Fingerprint").clicked() && st.running {
-            st.record_attendance(ui_st.selected_emp_idx, "Fingerprint", now_secs);
-        }
-        if subtle_button(ui, p, "Tap RFID", false).clicked() && st.running {
-            st.record_attendance(ui_st.selected_emp_idx, "RFID Card", now_secs);
-        }
-        if subtle_button(ui, p, "Unlock Door", false).clicked() && st.running {
-            st.door_unlocked_until_secs = now_secs + 5.0;
-            st.door_unlocked_until_at = Some(Instant::now() + Duration::from_secs(5));
-            st.push_log("Manual Door Unlock button pressed (5s)".to_string());
-        }
+        });
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Enroll").size(12.0).color(p.fg_muted));
+            ui.add(
+                egui::TextEdit::singleline(&mut ui_st.new_emp_name)
+                    .hint_text("Employee name")
+                    .desired_width(175.0)
+                    .margin(Margin::symmetric(8, 5)),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut ui_st.new_emp_dept)
+                    .hint_text("Dept")
+                    .desired_width(85.0)
+                    .margin(Margin::symmetric(8, 5)),
+            );
+            if subtle_button(ui, p, "+ Add Employee", false).clicked() {
+                let nm = ui_st.new_emp_name.trim().to_string();
+                if !nm.is_empty() {
+                    let id_num = st.employees.len() + 1;
+                    st.employees.push(AttendanceEmployee {
+                        emp_id: format!("EMP-{id_num:03}"),
+                        name: nm.clone(),
+                        dept: ui_st.new_emp_dept.trim().to_string(),
+                        rfid_tag: format!("D{id_num:01X}:44:AA:{id_num:02X}"),
+                    });
+                    st.dirty = true;
+                    st.push_log(format!("Enrolled employee EMP-{id_num:03} ({nm})"));
+                    ui_st.new_emp_name.clear();
+                }
+            }
+        });
     });
 
-    ui.add_space(8.0);
-    // Enroll new employee
-    ui.horizontal(|ui| {
-        ui.label("Enroll:");
-        ui.add(egui::TextEdit::singleline(&mut ui_st.new_emp_name).hint_text("Employee name").desired_width(150.0));
-        ui.add(egui::TextEdit::singleline(&mut ui_st.new_emp_dept).hint_text("Dept").desired_width(80.0));
-        if subtle_button(ui, p, "+ Add Employee", false).clicked() {
-            let nm = ui_st.new_emp_name.trim().to_string();
-            if !nm.is_empty() {
-                let id_num = st.employees.len() + 1;
-                st.employees.push(AttendanceEmployee {
-                    emp_id: format!("EMP-{id_num:03}"),
-                    name: nm.clone(),
-                    dept: ui_st.new_emp_dept.trim().to_string(),
-                    rfid_tag: format!("D{id_num:01X}:44:AA:{id_num:02X}"),
-                });
-                st.dirty = true;
-                st.push_log(format!("Enrolled employee EMP-{id_num:03} ({nm})"));
-                ui_st.new_emp_name.clear();
-            }
-        }
-    });
-
-    ui.add_space(8.0);
-    // Attendance Log Table
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(format!("ATTENDANCE LOGS ({})", st.attendance_records.len())).size(10.5).strong().color(p.fg_dim));
-        if subtle_button(ui, p, "Sync to HR Server", false).clicked() && st.running {
-            let cnt = st.attendance_records.len();
-            let host_part = st
-                .hr_server_url
-                .trim_start_matches("http://")
-                .trim_start_matches("https://")
-                .split('/')
-                .next()
-                .unwrap_or("")
-                .split(':')
-                .next()
-                .unwrap_or("")
-                .to_string();
-            let reachable = if !is_real_vm && !host_part.is_empty() {
-                simulate_ping(lab, st.node_id, &host_part, 1).success
-            } else {
-                st.ip.is_some()
-            };
-            if reachable {
-                let ts = wall_clock_hms();
-                st.last_hr_sync = format!("Synced {cnt} rec @ {ts}");
-                st.dirty = true;
-                st.pulse_activity("SYNC", ActivityTone::Success);
-                st.push_log(format!("ADMS Push: Sent {cnt} attendance records to {}", st.hr_server_url));
-                *toast = Some(format!("Synced {cnt} attendance records"));
-            } else {
-                st.last_hr_sync = "Sync failed (unreachable)".to_string();
-                st.push_log(format!("ADMS Push failed: cannot reach HR server {}", st.hr_server_url));
-                *toast = Some(format!("HR server '{}' is unreachable — check IP/routing", host_part));
-            }
-        }
-        ui.label(RichText::new(&st.last_hr_sync).size(10.5).color(p.fg_dim));
-    });
-    egui::Grid::new("att_records_grid").striped(true).spacing([10.0, 4.0]).show(ui, |ui| {
-        ui.label(RichText::new("Time").strong());
-        ui.label(RichText::new("ID").strong());
-        ui.label(RichText::new("Employee").strong());
-        ui.label(RichText::new("Method").strong());
-        ui.label(RichText::new("Status").strong());
-        ui.end_row();
-        for rec in st.attendance_records.iter().take(10) {
-            ui.label(RichText::new(&rec.time_label).monospace());
-            ui.label(&rec.emp_id);
-            ui.label(&rec.emp_name);
-            ui.label(RichText::new(&rec.method).color(p.fg_muted));
-            let col = if rec.direction == "Check-In" { p.accent } else { p.info };
-            ui.label(RichText::new(&rec.direction).color(col).strong());
-            ui.end_row();
+    ui.add_space(10.0);
+    // Attendance Log Table Card
+    let rec_badge = format!("{} record(s)", st.attendance_records.len());
+    section_card(ui, p, "ATTENDANCE LOGS & HR SYNC", Some((&rec_badge, p.primary)), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(st.running, |ui| {
+                if subtle_button(ui, p, "Sync to HR Server", false).clicked() {
+                    let cnt = st.attendance_records.len();
+                    let host_part = st
+                        .hr_server_url
+                        .trim_start_matches("http://")
+                        .trim_start_matches("https://")
+                        .split('/')
+                        .next()
+                        .unwrap_or("")
+                        .split(':')
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    let reachable = if !is_real_vm && !host_part.is_empty() {
+                        simulate_ping(lab, st.node_id, &host_part, 1).success
+                    } else {
+                        st.ip.is_some()
+                    };
+                    if reachable {
+                        let ts = wall_clock_hms();
+                        st.last_hr_sync = format!("Synced {cnt} rec @ {ts}");
+                        st.dirty = true;
+                        st.pulse_activity("SYNC", ActivityTone::Success);
+                        st.push_log(format!("ADMS Push: Sent {cnt} attendance records to {}", st.hr_server_url));
+                        *toast = Some(format!("Synced {cnt} attendance records"));
+                    } else {
+                        st.last_hr_sync = "Sync failed (unreachable)".to_string();
+                        st.push_log(format!("ADMS Push failed: cannot reach HR server {}", st.hr_server_url));
+                        *toast = Some(format!("HR server '{}' is unreachable — check IP/routing", host_part));
+                    }
+                }
+            });
+            ui.label(RichText::new(&st.last_hr_sync).size(11.0).color(p.fg_muted));
+        });
+        ui.add_space(6.0);
+        if st.attendance_records.is_empty() {
+            ui.label(RichText::new("No punches recorded yet.").size(11.5).color(p.fg_dim));
+        } else {
+            egui::Grid::new("att_records_grid").striped(true).spacing([14.0, 5.0]).show(ui, |ui| {
+                ui.label(RichText::new("Time").size(11.5).strong().color(p.fg_dim));
+                ui.label(RichText::new("ID").size(11.5).strong().color(p.fg_dim));
+                ui.label(RichText::new("Employee").size(11.5).strong().color(p.fg_dim));
+                ui.label(RichText::new("Method").size(11.5).strong().color(p.fg_dim));
+                ui.label(RichText::new("Status").size(11.5).strong().color(p.fg_dim));
+                ui.end_row();
+                for rec in st.attendance_records.iter().take(10) {
+                    ui.label(RichText::new(&rec.time_label).monospace().color(p.fg_muted));
+                    ui.label(&rec.emp_id);
+                    ui.label(&rec.emp_name);
+                    ui.label(RichText::new(&rec.method).color(p.fg_muted));
+                    let col = if rec.direction == "Check-In" { p.accent } else { p.info };
+                    soft_badge(ui, p, &rec.direction, col);
+                    ui.end_row();
+                }
+            });
         }
     });
 }
@@ -1210,187 +1638,202 @@ fn render_network_tab(
         }
     }
 
-    ui.label(RichText::new("IPv4 NETWORK INTERFACE (eth1)").size(10.5).strong().color(p.fg_dim));
-    ui.add_space(4.0);
+    section_card(ui, p, "IPv4 NETWORK INTERFACE (ETH1)", None, |ui| {
+        egui::Grid::new("office_net_grid").spacing([14.0, 8.0]).show(ui, |ui| {
+            ui.label(RichText::new("MAC Address").size(12.0).color(p.fg_muted));
+            ui.label(RichText::new(format_mac_bytes(&st.mac)).monospace().strong().color(p.fg));
+            ui.end_row();
 
-    egui::Grid::new("office_net_grid").spacing([12.0, 6.0]).show(ui, |ui| {
-        ui.label("MAC Address:");
-        ui.label(RichText::new(format_mac_bytes(&st.mac)).monospace().strong());
-        ui.end_row();
+            ui.label(RichText::new("Current IP").size(12.0).color(p.fg_muted));
+            ui.label(
+                RichText::new(st.cidr_string().unwrap_or_else(|| "Unassigned".to_string()))
+                    .monospace()
+                    .strong()
+                    .color(p.readable_accent(p.primary)),
+            );
+            ui.end_row();
 
-        ui.label("Current IP:");
-        ui.label(
-            RichText::new(st.cidr_string().unwrap_or_else(|| "Unassigned".to_string()))
-                .monospace()
-                .strong()
-                .color(p.primary),
-        );
-        ui.end_row();
-
-        ui.label("DHCP Mode:");
-        ui.horizontal(|ui| {
-            if ui.checkbox(&mut st.dhcp_enabled, "Auto DHCP Client").changed() {
-                st.dirty = true;
-                dirty = true;
-            }
-            if subtle_button(ui, p, "Request DHCP", false).clicked() && st.running {
-                if is_real_vm {
-                    if office_mgr.send_nic_command(node_id, NicCommand::SendDhcpDiscover) {
-                        *toast = Some("Sent real DHCP Discover frame onto QEMU fabric".to_string());
-                    }
-                } else {
-                    let res = crate::sim::execute_console_command(lab, node_id, "ip dhcp");
-                    let joined = res.join(" ");
-                    st.push_log(format!("DHCP: {joined}"));
-                    if let Some(n) = lab.node(node_id) {
-                        if let Some(c) = n.interfaces.first().and_then(|i| i.ip_cidr.as_deref()).and_then(Ipv4Cidr::parse) {
-                            st.ip = Some(c.ip.to_be_bytes());
-                            st.prefix_len = c.prefix;
-                            ui_st.ip_input = format!("{}/{}", format_ipv4_opt(st.ip), st.prefix_len);
-                            ui_st.last_synced_ip = Some(ui_st.ip_input.clone());
-                            st.dirty = true;
-                            dirty = true;
-                        }
-                        if let Some(g) = n.default_gateway.as_deref().and_then(parse_ipv4) {
-                            st.gateway = Some(g.to_be_bytes());
-                            ui_st.gw_input = format_ipv4_opt(st.gateway);
-                            ui_st.last_synced_gw = Some(ui_st.gw_input.clone());
-                        }
-                    }
-                    st.dhcp_status = joined;
+            ui.label(RichText::new("DHCP Mode").size(12.0).color(p.fg_muted));
+            ui.horizontal(|ui| {
+                if ui.checkbox(&mut st.dhcp_enabled, "Auto DHCP Client").changed() {
+                    st.dirty = true;
+                    dirty = true;
                 }
-            }
+                ui.add_enabled_ui(st.running, |ui| {
+                    if subtle_button(ui, p, "Request DHCP", false).clicked() {
+                        if is_real_vm {
+                            if office_mgr.send_nic_command(node_id, NicCommand::SendDhcpDiscover) {
+                                *toast = Some("Sent real DHCP Discover frame onto QEMU fabric".to_string());
+                            }
+                        } else {
+                            let res = crate::sim::execute_console_command(lab, node_id, "ip dhcp");
+                            let joined = res.join(" ");
+                            st.push_log(format!("DHCP: {joined}"));
+                            if let Some(n) = lab.node(node_id) {
+                                if let Some(c) = n.interfaces.first().and_then(|i| i.ip_cidr.as_deref()).and_then(Ipv4Cidr::parse) {
+                                    st.ip = Some(c.ip.to_be_bytes());
+                                    st.prefix_len = c.prefix;
+                                    ui_st.ip_input = format!("{}/{}", format_ipv4_opt(st.ip), st.prefix_len);
+                                    ui_st.last_synced_ip = Some(ui_st.ip_input.clone());
+                                    st.dirty = true;
+                                    dirty = true;
+                                }
+                                if let Some(g) = n.default_gateway.as_deref().and_then(parse_ipv4) {
+                                    st.gateway = Some(g.to_be_bytes());
+                                    ui_st.gw_input = format_ipv4_opt(st.gateway);
+                                    ui_st.last_synced_gw = Some(ui_st.gw_input.clone());
+                                }
+                            }
+                            st.dhcp_status = joined;
+                        }
+                    }
+                });
+            });
+            ui.end_row();
+
+            ui.label(RichText::new("DHCP Status").size(12.0).color(p.fg_muted));
+            ui.label(RichText::new(&st.dhcp_status).size(11.5).color(p.fg_muted));
+            ui.end_row();
+
+            ui.label(RichText::new("Static IP / CIDR").size(12.0).color(p.fg_muted));
+            ui.add(
+                egui::TextEdit::singleline(&mut ui_st.ip_input)
+                    .hint_text("e.g. 192.168.10.50/24")
+                    .desired_width(230.0)
+                    .margin(Margin::symmetric(8, 5)),
+            );
+            ui.end_row();
+
+            ui.label(RichText::new("Default Gateway").size(12.0).color(p.fg_muted));
+            ui.add(
+                egui::TextEdit::singleline(&mut ui_st.gw_input)
+                    .hint_text("e.g. 192.168.10.1")
+                    .desired_width(230.0)
+                    .margin(Margin::symmetric(8, 5)),
+            );
+            ui.end_row();
         });
-        ui.end_row();
 
-        ui.label("DHCP Status:");
-        ui.label(RichText::new(&st.dhcp_status).size(11.5).color(p.fg_muted));
-        ui.end_row();
-
-        ui.label("Static IP / CIDR:");
-        ui.add(
-            egui::TextEdit::singleline(&mut ui_st.ip_input)
-                .hint_text("e.g. 192.168.10.50/24")
-                .desired_width(210.0),
-        );
-        ui.end_row();
-
-        ui.label("Default Gateway:");
-        ui.add(
-            egui::TextEdit::singleline(&mut ui_st.gw_input)
-                .hint_text("e.g. 192.168.10.1")
-                .desired_width(210.0),
-        );
-        ui.end_row();
-    });
-
-    ui.add_space(6.0);
-    if primary_button(ui, p, "Apply Static IP").clicked() {
-        let ip_trim = ui_st.ip_input.trim();
-        let gw_trim = ui_st.gw_input.trim();
-        if let Some(cidr) = Ipv4Cidr::parse(ip_trim) {
-            if !gw_trim.is_empty() && parse_ipv4(gw_trim).is_none() {
-                *toast = Some("Invalid gateway IPv4 address (e.g. 192.168.10.1)".to_string());
-            } else {
-                st.ip = Some(cidr.ip.to_be_bytes());
-                st.prefix_len = cidr.prefix;
-                st.dhcp_enabled = false;
-                st.dhcp_status = format!("Static IP: {ip_trim}");
-                st.gateway = if gw_trim.is_empty() {
-                    None
+        ui.add_space(10.0);
+        if primary_button(ui, p, "Apply Static IP").clicked() {
+            let ip_trim = ui_st.ip_input.trim();
+            let gw_trim = ui_st.gw_input.trim();
+            if let Some(cidr) = Ipv4Cidr::parse(ip_trim) {
+                if !gw_trim.is_empty() && parse_ipv4(gw_trim).is_none() {
+                    *toast = Some("Invalid gateway IPv4 address (e.g. 192.168.10.1)".to_string());
                 } else {
-                    parse_ipv4(gw_trim).map(|g| g.to_be_bytes())
-                };
-                ui_st.last_synced_ip = st.cidr_string();
-                ui_st.last_synced_gw = st.gateway_string();
-                if let Some(n) = lab.node_mut(node_id) {
-                    if let Some(first) = n.interfaces.first_mut() {
-                        first.ip_cidr = Some(ip_trim.to_string());
+                    st.ip = Some(cidr.ip.to_be_bytes());
+                    st.prefix_len = cidr.prefix;
+                    st.dhcp_enabled = false;
+                    st.dhcp_status = format!("Static IP: {ip_trim}");
+                    st.gateway = if gw_trim.is_empty() {
+                        None
+                    } else {
+                        parse_ipv4(gw_trim).map(|g| g.to_be_bytes())
+                    };
+                    ui_st.last_synced_ip = st.cidr_string();
+                    ui_st.last_synced_gw = st.gateway_string();
+                    if let Some(n) = lab.node_mut(node_id) {
+                        if let Some(first) = n.interfaces.first_mut() {
+                            first.ip_cidr = Some(ip_trim.to_string());
+                        }
+                        n.default_gateway = st.gateway_string();
                     }
-                    n.default_gateway = st.gateway_string();
-                }
-                st.dirty = true;
-                dirty = true;
-                st.push_log(format!("Applied static IP {ip_trim}"));
-                *toast = Some(format!("Assigned {ip_trim} to {}", st.name));
-            }
-        } else {
-            *toast = Some("Invalid CIDR format (use e.g. 192.168.10.50/24)".to_string());
-        }
-    }
-
-    ui.add_space(12.0);
-    ui.separator();
-    ui.label(RichText::new("CONNECTIVITY TEST (ICMP PING)").size(10.5).strong().color(p.fg_dim));
-    ui.horizontal(|ui| {
-        ui.add(
-            egui::TextEdit::singleline(&mut ui_st.ping_target)
-                .hint_text("Target IP (e.g. 192.168.10.1)")
-                .desired_width(210.0),
-        );
-        if subtle_button(ui, p, "Send Ping", false).clicked() && st.running {
-            let target = ui_st.ping_target.trim().to_string();
-            if is_real_vm {
-                if let Some(ip_u32) = parse_ipv4(&target) {
-                    office_mgr.send_nic_command(node_id, NicCommand::SendPing(ip_u32.to_be_bytes()));
-                } else {
-                    st.last_ping_result = "Enter a valid IPv4 address (e.g. 192.168.10.1)".to_string();
+                    st.dirty = true;
+                    dirty = true;
+                    st.push_log(format!("Applied static IP {ip_trim}"));
+                    *toast = Some(format!("Assigned {ip_trim} to {}", st.name));
                 }
             } else {
-                let res = simulate_ping(lab, node_id, &target, 3);
-                st.last_ping_result = if res.success {
-                    format!("Reply from {} ({}): {}/{} ok, avg {:.1} ms", res.to_name, res.target_ip, res.received, res.sent, res.avg_rtt_ms)
-                } else {
-                    format!("Ping to {target} failed (unreachable)")
-                };
-                st.push_log(st.last_ping_result.clone());
+                *toast = Some("Invalid CIDR format (use e.g. 192.168.10.50/24)".to_string());
             }
         }
     });
-    if !st.last_ping_result.is_empty() {
-        ui.label(RichText::new(&st.last_ping_result).monospace().size(11.5).color(p.info));
-    }
+
+    ui.add_space(10.0);
+    section_card(ui, p, "CONNECTIVITY TEST (ICMP PING)", None, |ui| {
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut ui_st.ping_target)
+                    .hint_text("Target IP (e.g. 192.168.10.1)")
+                    .desired_width(230.0)
+                    .margin(Margin::symmetric(8, 5)),
+            );
+            ui.add_enabled_ui(st.running, |ui| {
+                if subtle_button(ui, p, "Send Ping", false).clicked() {
+                    let target = ui_st.ping_target.trim().to_string();
+                    if is_real_vm {
+                        if let Some(ip_u32) = parse_ipv4(&target) {
+                            office_mgr.send_nic_command(node_id, NicCommand::SendPing(ip_u32.to_be_bytes()));
+                        } else {
+                            st.last_ping_result = "Enter a valid IPv4 address (e.g. 192.168.10.1)".to_string();
+                        }
+                    } else {
+                        let res = simulate_ping(lab, node_id, &target, 3);
+                        st.last_ping_result = if res.success {
+                            format!("Reply from {} ({}): {}/{} ok, avg {:.1} ms", res.to_name, res.target_ip, res.received, res.sent, res.avg_rtt_ms)
+                        } else {
+                            format!("Ping to {target} failed (unreachable)")
+                        };
+                        st.push_log(st.last_ping_result.clone());
+                    }
+                }
+            });
+        });
+        if !st.last_ping_result.is_empty() {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(&st.last_ping_result)
+                    .monospace()
+                    .size(11.5)
+                    .color(p.readable_accent(p.info)),
+            );
+        }
+    });
 
     if !st.arp_cache.is_empty() {
         ui.add_space(10.0);
-        ui.label(RichText::new("LIVE ARP NEIGHBOR TABLE").size(10.0).strong().color(p.fg_dim));
-        egui::Grid::new("office_arp_grid").striped(true).spacing([14.0, 3.0]).show(ui, |ui| {
-            ui.label(RichText::new("IPv4").strong());
-            ui.label(RichText::new("MAC").strong());
-            ui.end_row();
-            for (ip, mac) in &st.arp_cache {
-                ui.label(RichText::new(format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])).monospace());
-                ui.label(RichText::new(format_mac_bytes(mac)).monospace().color(p.fg_muted));
+        section_card(ui, p, "LIVE ARP NEIGHBOR TABLE", None, |ui| {
+            egui::Grid::new("office_arp_grid").striped(true).spacing([16.0, 4.0]).show(ui, |ui| {
+                ui.label(RichText::new("IPv4").size(11.5).strong().color(p.fg_dim));
+                ui.label(RichText::new("MAC").size(11.5).strong().color(p.fg_dim));
                 ui.end_row();
-            }
+                for (ip, mac) in &st.arp_cache {
+                    ui.label(RichText::new(format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])).monospace());
+                    ui.label(RichText::new(format_mac_bytes(mac)).monospace().color(p.fg_muted));
+                    ui.end_row();
+                }
+            });
         });
     }
     dirty
 }
 
 fn render_logs_tab(ui: &mut egui::Ui, p: &ThemePalette, st: &mut OfficeDeviceState) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("LIVE DEVICE & NETWORK EVENT LOG").size(10.5).strong().color(p.fg_dim));
-        if ui.small_button("Clear").clicked() {
-            st.logs.clear();
-        }
-    });
-    ui.add_space(4.0);
-    egui::Frame::new()
-        .fill(Color32::from_rgb(0x0A, 0x0F, 0x1A))
-        .stroke(Stroke::new(1.0_f32, p.border))
-        .corner_radius(CornerRadius::same(7))
-        .inner_margin(Margin::same(8))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            if st.logs.is_empty() {
-                ui.label(RichText::new("(no events yet)").monospace().size(11.0).color(p.fg_dim));
-            } else {
-                for line in st.logs.iter().rev() {
-                    ui.label(RichText::new(line).monospace().size(11.0).color(Color32::from_rgb(0xCB, 0xD5, 0xE1)));
-                }
+    let cnt_lbl = format!("{} entries", st.logs.len());
+    section_card(ui, p, "LIVE DEVICE & NETWORK EVENT LOG", Some((&cnt_lbl, p.info)), |ui| {
+        ui.horizontal(|ui| {
+            if subtle_button(ui, p, "Clear Logs", false).clicked() {
+                st.logs.clear();
             }
         });
+        ui.add_space(6.0);
+        egui::Frame::new()
+            .fill(p.term_bg)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .corner_radius(CornerRadius::same(7))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                if st.logs.is_empty() {
+                    ui.label(RichText::new("(no events yet)").monospace().size(11.5).color(p.fg_dim));
+                } else {
+                    for line in st.logs.iter().rev() {
+                        ui.label(RichText::new(line).monospace().size(11.5).color(p.term_fg));
+                    }
+                }
+            });
+    });
 }
 
 // =============================================================================
@@ -1719,7 +2162,7 @@ fn handle_cctv_archive_to_nas(
 
     if let Some(cam_arc) = office_mgr.get_state(cam_id) {
         if let Ok(mut cam_st) = cam_arc.lock() {
-            cam_st.push_log(format!("Archived {clip_name} → {} (/cctv-recordings)", nas_node.name));
+            cam_st.push_log(format!("Archived {clip_name} -> {} (/cctv-recordings)", nas_node.name));
         }
     }
     *toast = Some(format!("Saved CCTV clip to {} (/cctv-recordings)", nas_node.name));

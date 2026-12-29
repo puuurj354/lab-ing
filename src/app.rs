@@ -2793,7 +2793,7 @@ impl eframe::App for LabingApp {
                 &mut self.consoles,
                 &mut self.workspace_dirty,
             );
-            if render_office_device_panels(
+            let office_panel_res = render_office_device_panels(
                 ctx,
                 &p,
                 &mut self.saved_labs[idx],
@@ -2801,8 +2801,17 @@ impl eframe::App for LabingApp {
                 &mut self.office_panels,
                 now,
                 &mut page_toast,
-            ) {
+            );
+            if office_panel_res.workspace_dirty {
                 self.workspace_dirty = true;
+            }
+            if !office_panel_res.power_toggle_ids.is_empty() {
+                let pwr_actions: Vec<CanvasAction> = office_panel_res
+                    .power_toggle_ids
+                    .into_iter()
+                    .map(CanvasAction::NodePowerToggle)
+                    .collect();
+                self.handle_canvas_actions(pwr_actions, now);
             }
             render_pro_tool_windows(
                 ctx,
