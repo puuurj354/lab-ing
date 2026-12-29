@@ -171,9 +171,12 @@ impl NodeKind {
     }
 
     /// Devices that support the lightweight Docker Container engine mode
-    /// (Server, PC, Printer, NAS) alongside Built-in / Real QEMU.
+    /// (Router, Switch, Server, PC, Printer, NAS) alongside Built-in / Real QEMU.
     pub fn supports_docker(&self) -> bool {
-        matches!(self, Self::Server | Self::Pc | Self::Printer | Self::Nas)
+        matches!(
+            self,
+            Self::Router | Self::Switch | Self::Server | Self::Pc | Self::Printer | Self::Nas
+        )
     }
 
     pub fn is_fiber_device(&self) -> bool {
@@ -2019,6 +2022,42 @@ impl DeviceLoginInfo {
                 .as_deref()
                 .unwrap_or("alpine:latest");
             let img_low = img_name.to_lowercase();
+            if img_low.contains("labing/frr-router") {
+                return Self {
+                    os_family: format!("Docker FRR / Alpine Router ({img_name})"),
+                    username: "root".to_string(),
+                    password: "frr".to_string(),
+                    enable_or_sudo: Some("Run 'vtysh' for Cisco-style BGP / OSPF / IS-IS CLI · IPv4 forwarding ON".to_string()),
+                    notes: "Lightweight Alpine + FRRouting container wired into L2Fabric (ether1..etherN). Runs real zebra, bgpd, ospfd, isisd, iptables NAT, dnsmasq, and SSH (:22).".to_string(),
+                };
+            }
+            if img_low.contains("labing/alpine-switch") {
+                return Self {
+                    os_family: format!("Docker Alpine L2/L3 Switch ({img_name})"),
+                    username: "root".to_string(),
+                    password: "switch".to_string(),
+                    enable_or_sudo: Some("VLAN-aware Linux bridge 'br0' + STP + LLDP + FRR 'vtysh'".to_string()),
+                    notes: "Lightweight Alpine L2/L3 switch container wired into L2Fabric (ether1..etherN). Use 'bridge vlan show', 'lldpctl', or 'vtysh'.".to_string(),
+                };
+            }
+            if img_low.contains("ceos") || img_low.contains("arista") {
+                return Self {
+                    os_family: format!("Arista cEOS-lab ({img_name})"),
+                    username: "admin".to_string(),
+                    password: "(blank — press Enter)".to_string(),
+                    enable_or_sudo: Some("Run 'Cli' then 'enable' for EOS CLI".to_string()),
+                    notes: "Arista cEOS-lab Docker container. Attach shell and execute 'Cli' to configure EOS switching, VLANs, BGP, and EVPN.".to_string(),
+                };
+            }
+            if img_low.contains("frrouting") || img_low.contains("frr") {
+                return Self {
+                    os_family: format!("Docker FRRouting ({img_name})"),
+                    username: "root".to_string(),
+                    password: "(docker exec — no password)".to_string(),
+                    enable_or_sudo: Some("Run 'vtysh' for BGP / OSPF / IS-IS routing CLI".to_string()),
+                    notes: "Official FRRouting container wired to L2Fabric. Enable protocols in /etc/frr/daemons or configure directly via 'vtysh'.".to_string(),
+                };
+            }
             if img_low.contains("labing/printer") {
                 return Self {
                     os_family: format!("Docker Printer ({img_name})"),
@@ -2189,8 +2228,34 @@ impl DeviceLoginInfo {
                 enable_or_sudo: Some("3× 2 GB Virtual RAID Disks attached (/dev/vdb–vdd)".to_string()),
                 notes: "Real QEMU NAS appliance with 3 virtual RAID disk bays attached. Access Web UI or SMB share on the forwarded host ports, or manage storage directly via SSH/serial console.".to_string(),
             }
+        } else if hay.contains("vyos") {
+            Self {
+                os_family: "VyOS Network OS".to_string(),
+                username: "vyos".to_string(),
+                password: "vyos".to_string(),
+                enable_or_sudo: Some("configure -> set interfaces ... -> commit -> save".to_string()),
+                notes: "VyOS enterprise router (JunOS-style CLI). Supports BGP, OSPF, WireGuard, VRRP, NAT, and firewall zones. Default credentials are vyos / vyos.".to_string(),
+            }
+        } else if hay.contains("veos") || hay.contains("arista") {
+            Self {
+                os_family: "Arista vEOS-lab".to_string(),
+                username: "admin".to_string(),
+                password: "(blank — press Enter)".to_string(),
+                enable_or_sudo: Some("enable · Uses Leading Mgmt1 (PCI #0) + Aboot ISO".to_string()),
+                notes: "Arista vEOS virtual switch/router. Requires Aboot-veos-serial ISO (auto-detected if placed beside the vEOS image, or set via Boot ISO in Hardware Profile). Login as 'admin' with blank password.".to_string(),
+            }
+        } else if hay.contains("frr") {
+            Self {
+                os_family: "FRRouting Linux Router".to_string(),
+                username: "root".to_string(),
+                password: "(blank or frr)".to_string(),
+                enable_or_sudo: Some("Run 'vtysh' for Cisco-style BGP / OSPF / IS-IS CLI".to_string()),
+                notes: "Lightweight FRRouting VM. Open serial console and run 'vtysh' to configure BGP, OSPF, IS-IS, static routes, and prefix-lists.".to_string(),
+            }
         } else if hay.contains("alpine") {
             let role_suffix = match node.kind {
+                NodeKind::Router => " Router",
+                NodeKind::Switch => " Switch",
                 NodeKind::Printer => " · Real QEMU Printer",
                 NodeKind::Nas => " · Real QEMU NAS",
                 NodeKind::IpCamera => " · Real QEMU IP Camera",
@@ -2199,6 +2264,8 @@ impl DeviceLoginInfo {
                 _ => "",
             };
             let extra = match node.kind {
+                NodeKind::Router => "Lightweight Alpine Linux Router VM (~60 MB). Log in as root (blank password), configure interfaces with 'ip addr' / 'sysctl net.ipv4.ip_forward=1', or install FRRouting via 'apk add frr'.",
+                NodeKind::Switch => "Lightweight Alpine Linux Switch VM. Log in as root (blank password) and configure VLAN-aware bridges with 'ip link add br0 type bridge vlan_filtering 1'.",
                 NodeKind::Printer => "Auto-forwarded ports: CUPS/IPP (:631), JetDirect RAW (:9100), HTTP (:80). Run the Lab-ing provision script if CUPS/9100 is not yet installed in this image.",
                 NodeKind::Nas => "3× 2 GB virtual RAID disks (/dev/vdb–vdd) are attached automatically. Forwarded ports: Web (:80), Samba SMB (:445), NFS (:2049).",
                 NodeKind::IpCamera => "Auto-forwarded ports: Web (:80), RTSP (:554), ONVIF/HTTP (:8080). Run the Lab-ing provision script to start the RTSP stream and status API.",
@@ -2298,6 +2365,29 @@ mod login_tests {
         ow.vm_image_label = Some("OpenWrt Router".into());
         let owc = DeviceLoginInfo::for_node(&ow, true);
         assert_eq!(owc.username, "root");
+
+        let mut vy = Node::new(4, "R-VyOS".into(), NodeKind::Router, 0.0, 0.0, 4);
+        vy.vm_image_label = Some("VyOS Router".into());
+        let vyc = DeviceLoginInfo::for_node(&vy, true);
+        assert_eq!(vyc.username, "vyos");
+        assert_eq!(vyc.password, "vyos");
+
+        let mut veos = Node::new(5, "SW-vEOS".into(), NodeKind::Switch, 0.0, 0.0, 8);
+        veos.vm_image_label = Some("Arista vEOS Switch".into());
+        let veosc = DeviceLoginInfo::for_node(&veos, true);
+        assert_eq!(veosc.username, "admin");
+        assert!(veosc.os_family.contains("Arista vEOS"));
+
+        let mut dk_frr = Node::new(6, "R-FRR".into(), NodeKind::Router, 0.0, 0.0, 4);
+        dk_frr.docker_image = Some("labing/frr-router:latest".into());
+        let frrc = DeviceLoginInfo::for_node(&dk_frr, true);
+        assert_eq!(frrc.username, "root");
+        assert_eq!(frrc.password, "frr");
+
+        let mut dk_sw = Node::new(7, "SW-ALP".into(), NodeKind::Switch, 0.0, 0.0, 8);
+        dk_sw.docker_image = Some("labing/alpine-switch:latest".into());
+        let swc = DeviceLoginInfo::for_node(&dk_sw, true);
+        assert_eq!(swc.password, "switch");
     }
 
     #[test]

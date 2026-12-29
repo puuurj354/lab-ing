@@ -2067,6 +2067,42 @@ pub fn render_images_page(
                 );
 
                 ui.add_space(SP_M);
+                page_section_card(
+                    ui,
+                    p,
+                    "Free Network OS Downloads (QEMU / ISO)",
+                    Some("Official legal download pages for popular router, switch, and server appliances. Register downloaded .qcow2 / .vmdk / .iso files above."),
+                    |_| {},
+                    |ui| {
+                        let links: &[(&str, &str, &str)] = &[
+                            ("VyOS Rolling (Free ISO/QEMU)", "JunOS-style BGP/OSPF/WireGuard router (~450 MB, no account)", "https://github.com/vyos/vyos-rolling-nightly-builds/releases"),
+                            ("Alpine Linux Virtual (Free, ~60 MB)", "Ultra-lightweight router/server — ideal for FRRouting ('apk add frr')", "https://alpinelinux.org/downloads/"),
+                            ("Arista vEOS / cEOS (Free Account)", "Enterprise EOS switch (vEOS QEMU needs Aboot ISO; cEOS uses Docker .tar)", "https://www.arista.com/en/support/software-download"),
+                            ("MikroTik RouterOS CHR (Free Tier)", "Ready-to-boot .img/.qcow2 cloud hosted router", "https://mikrotik.com/download"),
+                            ("OpenWrt x86/64 (Free)", "Lightweight Linux router & Wi-Fi AP image", "https://downloads.openwrt.org/"),
+                            ("OPNsense Firewall (Free)", "Enterprise FreeBSD firewall with Web GUI", "https://opnsense.org/download/"),
+                        ];
+                        egui::Grid::new("free_netos_downloads_grid")
+                            .striped(true)
+                            .spacing([14.0, 6.0])
+                            .show(ui, |ui| {
+                                for (title, desc, url) in links {
+                                    ui.label(RichText::new(*title).strong().size(12.0).color(p.fg));
+                                    ui.label(RichText::new(*desc).size(11.5).color(p.fg_muted));
+                                    if subtle_button(ui, p, "Open Download…", false)
+                                        .on_hover_text(*url)
+                                        .clicked()
+                                    {
+                                        ui.ctx().open_url(egui::OpenUrl::new_tab(*url));
+                                        *toast = Some(format!("Opened {url}"));
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    },
+                );
+
+                ui.add_space(SP_M);
                 notice_banner(
                     ui,
                     p,
@@ -2928,9 +2964,12 @@ pub fn render_add_node_modal(
         qemu.host.images_for_kind(modal.kind)
     };
     let is_docker_mode = is_real_vm && modal.kind.supports_docker() && modal.engine_mode == DeviceEngineMode::Docker;
+    if modal.kind == NodeKind::Switch {
+        modal.use_fabric_switch = modal.engine_mode == DeviceEngineMode::BuiltIn;
+    }
     let is_pure_fabric = matches!(modal.kind, NodeKind::Hub | NodeKind::Internet)
         || modal.kind.is_fiber_device()
-        || (modal.kind == NodeKind::Switch && modal.use_fabric_switch)
+        || (modal.kind == NodeKind::Switch && modal.engine_mode == DeviceEngineMode::BuiltIn)
         || (modal.kind.is_office_device() && modal.engine_mode == DeviceEngineMode::BuiltIn);
 
     // Ensure selected_image_path always belongs to the current Device Type when in Real QEMU mode
@@ -3028,11 +3067,11 @@ pub fn render_add_node_modal(
                 ui.end_row();
 
                 if is_real_vm {
-                    // 1. Segmented Engine Mode selector for hybrid devices (Printer/NAS: 3-way; Server/PC: Docker vs QEMU; Other Office: Built-in vs QEMU)
+                    // 1. Segmented Engine Mode selector for hybrid devices (Switch/Printer/NAS: 3-way; Router/Server/PC: Docker vs QEMU; Other Office: Built-in vs QEMU)
                     if modal.kind.supports_docker() || modal.kind.supports_real_vm_office() {
                         ui.label("Engine Mode:");
                         ui.horizontal(|ui| {
-                            if modal.kind.is_office_device()
+                            if (modal.kind.is_office_device() || modal.kind == NodeKind::Switch)
                                 && subtle_button(
                                     ui,
                                     p,
@@ -3042,6 +3081,7 @@ pub fn render_add_node_modal(
                                 .clicked()
                             {
                                 modal.engine_mode = DeviceEngineMode::BuiltIn;
+                                modal.use_fabric_switch = modal.kind == NodeKind::Switch;
                                 modal.selected_image_path = None;
                                 modal.ram_mb = 0;
                                 modal.cpus = 1;
@@ -3057,6 +3097,7 @@ pub fn render_add_node_modal(
                                 .clicked()
                             {
                                 modal.engine_mode = DeviceEngineMode::Docker;
+                                modal.use_fabric_switch = false;
                                 if let Some(prof) = default_docker_profile_for(modal.kind) {
                                     if modal.selected_docker_image.trim().is_empty() {
                                         modal.selected_docker_image = prof.image_tag.to_string();
@@ -3075,6 +3116,7 @@ pub fn render_add_node_modal(
                             .clicked()
                             {
                                 modal.engine_mode = DeviceEngineMode::RealQemu;
+                                modal.use_fabric_switch = false;
                                 if let Some(first) = matching_imgs.first() {
                                     modal.selected_image_path = Some(first.path.to_string_lossy().to_string());
                                     modal.ram_mb = first.recommended_ram_mb.max(256);
@@ -3098,41 +3140,9 @@ pub fn render_add_node_modal(
                         ui.label("Runtime:");
                         soft_badge(ui, p, "Built-in Optical PON (0 MB)", Color32::from_rgb(0xEA, 0xB3, 0x08));
                         ui.end_row();
-                    } else if modal.kind == NodeKind::Switch {
-                        ui.label("Switch Mode:");
-                        let cur_sw_label = if modal.use_fabric_switch {
-                            "Virtual Switch (Built-in, 0 MB)".to_string()
-                        } else {
-                            matching_imgs
-                                .iter()
-                                .find(|i| Some(i.path.to_string_lossy().to_string()) == modal.selected_image_path)
-                                .map(|i| format!("{} ({} MB)", i.label, i.size_mb))
-                                .unwrap_or_else(|| "Select switch disk image…".to_string())
-                        };
-                        egui::ComboBox::from_id_salt("add_node_sw_img")
-                            .selected_text(cur_sw_label)
-                            .width(290.0)
-                            .show_ui(ui, |ui| {
-                                if ui
-                                    .selectable_label(modal.use_fabric_switch, "Virtual Switch (Built-in, 0 MB)")
-                                    .clicked()
-                                {
-                                    modal.use_fabric_switch = true;
-                                    modal.selected_image_path = None;
-                                    modal.ram_mb = 0;
-                                }
-                                for img in &matching_imgs {
-                                    let pstr = img.path.to_string_lossy().to_string();
-                                    let sel = !modal.use_fabric_switch && modal.selected_image_path.as_deref() == Some(pstr.as_str());
-                                    if ui.selectable_label(sel, format!("{} ({} MB)", img.label, img.size_mb)).clicked() {
-                                        modal.use_fabric_switch = false;
-                                        modal.selected_image_path = Some(pstr);
-                                        modal.ram_mb = img.recommended_ram_mb;
-                                        modal.cpus = img.recommended_cpus;
-                                        modal.ports = img.recommended_ports;
-                                    }
-                                }
-                            });
+                    } else if modal.kind == NodeKind::Switch && modal.engine_mode == DeviceEngineMode::BuiltIn {
+                        ui.label("Runtime:");
+                        soft_badge(ui, p, "Managed 802.1Q Virtual Switch (0 MB, Instant)", p.accent);
                         ui.end_row();
                     } else if modal.kind.is_office_device() && modal.engine_mode == DeviceEngineMode::BuiltIn {
                         ui.label("Runtime:");
@@ -3346,6 +3356,7 @@ pub fn render_add_node_modal(
                                                 format!("{} ({} MB)", img.label, img.size_mb)
                                             };
                                             if ui.selectable_label(sel, lbl).clicked() {
+                                                let lower_lbl = img.label.to_ascii_lowercase();
                                                 modal.selected_image_path = Some(pstr);
                                                 modal.ram_mb = img.recommended_ram_mb.max(256);
                                                 modal.cpus = img.recommended_cpus;
@@ -3354,37 +3365,59 @@ pub fn render_add_node_modal(
                                                 } else {
                                                     img.recommended_ports
                                                 };
+                                                if lower_lbl.contains("veos") || lower_lbl.contains("arista") {
+                                                    modal.qemu_mgmt_mode = QemuMgmtNicMode::Leading;
+                                                    modal.qemu_nic_model = Some("e1000".into());
+                                                    modal.qemu_disk_if = Some("ide".into());
+                                                    modal.qemu_cpu_model = Some("qemu64".into());
+                                                } else if lower_lbl.contains("vyos")
+                                                    || lower_lbl.contains("frr")
+                                                    || lower_lbl.contains("alpine")
+                                                {
+                                                    modal.qemu_mgmt_mode = QemuMgmtNicMode::Trailing;
+                                                    modal.qemu_nic_model = Some("virtio-net-pci".into());
+                                                    modal.qemu_disk_if = Some("virtio".into());
+                                                }
                                             }
                                         }
                                     });
                             }
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 if subtle_button(ui, p, "Upload / Browse .qcow2…", file_picker.active).clicked() {
                                     if let Err(e) = file_picker.open(FilePickerContext::AddNodeModal) {
                                         *toast = Some(e);
                                     }
                                 }
-                                let official_dl = match modal.kind {
-                                    NodeKind::Router => Some(("Download Official…", "https://mikrotik.com/download")),
-                                    NodeKind::WifiAp => Some(("Download Official…", "https://downloads.openwrt.org/")),
-                                    NodeKind::Firewall => Some(("Download Official…", "https://opnsense.org/download/")),
+                                let official_dls: &[(&str, &str)] = match modal.kind {
+                                    NodeKind::Router => &[
+                                        ("CHR…", "https://mikrotik.com/download"),
+                                        ("VyOS…", "https://github.com/vyos/vyos-rolling-nightly-builds/releases"),
+                                        ("Alpine…", "https://alpinelinux.org/downloads/"),
+                                    ],
+                                    NodeKind::Switch => &[
+                                        ("Arista vEOS/cEOS…", "https://www.arista.com/en/support/software-download"),
+                                        ("Alpine…", "https://alpinelinux.org/downloads/"),
+                                    ],
+                                    NodeKind::WifiAp => &[("OpenWrt…", "https://downloads.openwrt.org/")],
+                                    NodeKind::Firewall => &[("OPNsense…", "https://opnsense.org/download/")],
                                     NodeKind::Server
                                     | NodeKind::Printer
                                     | NodeKind::Nas
                                     | NodeKind::IpCamera
                                     | NodeKind::IpPhone
-                                    | NodeKind::Fingerprint => {
-                                        Some(("Download Ubuntu Cloud…", "https://cloud-images.ubuntu.com/"))
-                                    }
-                                    NodeKind::Pc => Some(("Download Official…", "https://www.kali.org/get-kali/#kali-virtual-machines")),
-                                    _ => None,
+                                    | NodeKind::Fingerprint => &[
+                                        ("Ubuntu Cloud…", "https://cloud-images.ubuntu.com/"),
+                                        ("Alpine…", "https://alpinelinux.org/downloads/"),
+                                    ],
+                                    NodeKind::Pc => &[("Kali Linux…", "https://www.kali.org/get-kali/#kali-virtual-machines")],
+                                    _ => &[],
                                 };
-                                if let Some((lbl, url)) = official_dl {
+                                for (lbl, url) in official_dls {
                                     if subtle_button(ui, p, lbl, false)
                                         .on_hover_text(format!("Open official download page: {url}"))
                                         .clicked()
                                     {
-                                        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                                        ui.ctx().open_url(egui::OpenUrl::new_tab(*url));
                                         *toast = Some(format!("Opened {url}"));
                                     }
                                 }
@@ -3573,7 +3606,10 @@ pub fn render_edit_engine_modal(
         qemu.host.images_for_kind(modal.kind)
     };
     let is_docker_mode = modal.kind.supports_docker() && modal.engine_mode == DeviceEngineMode::Docker;
-    let is_builtin_mode = (modal.kind == NodeKind::Switch && modal.use_fabric_switch)
+    if modal.kind == NodeKind::Switch {
+        modal.use_fabric_switch = modal.engine_mode == DeviceEngineMode::BuiltIn;
+    }
+    let is_builtin_mode = (modal.kind == NodeKind::Switch && modal.engine_mode == DeviceEngineMode::BuiltIn)
         || (modal.kind.is_office_device() && modal.engine_mode == DeviceEngineMode::BuiltIn);
 
     if is_docker_mode && modal.selected_docker_image.trim().is_empty() {
@@ -3625,7 +3661,7 @@ pub fn render_edit_engine_modal(
                 if modal.kind.supports_docker() || modal.kind.supports_real_vm_office() {
                     ui.label("Engine Mode:");
                     ui.horizontal(|ui| {
-                        if modal.kind.is_office_device()
+                        if (modal.kind.is_office_device() || modal.kind == NodeKind::Switch)
                             && subtle_button(
                                 ui,
                                 p,
@@ -3635,6 +3671,7 @@ pub fn render_edit_engine_modal(
                             .clicked()
                         {
                             modal.engine_mode = DeviceEngineMode::BuiltIn;
+                            modal.use_fabric_switch = modal.kind == NodeKind::Switch;
                             modal.ram_mb = 0;
                             modal.cpus = 1;
                         }
@@ -3648,6 +3685,7 @@ pub fn render_edit_engine_modal(
                             .clicked()
                         {
                             modal.engine_mode = DeviceEngineMode::Docker;
+                            modal.use_fabric_switch = false;
                             if let Some(prof) = default_docker_profile_for(modal.kind) {
                                 if modal.selected_docker_image.trim().is_empty() {
                                     modal.selected_docker_image = prof.image_tag.to_string();
@@ -3665,6 +3703,7 @@ pub fn render_edit_engine_modal(
                         .clicked()
                         {
                             modal.engine_mode = DeviceEngineMode::RealQemu;
+                            modal.use_fabric_switch = false;
                             if let Some(first) = matching_imgs.first() {
                                 modal.selected_image_path = Some(first.path.to_string_lossy().to_string());
                                 modal.ram_mb = first.recommended_ram_mb.max(256);
@@ -3677,47 +3716,14 @@ pub fn render_edit_engine_modal(
                     ui.end_row();
                 }
 
-                if modal.kind == NodeKind::Switch {
-                    ui.label("Switch Mode:");
-                    let cur_sw_label = if modal.use_fabric_switch {
-                        "Virtual Switch (Built-in, 0 MB)".to_string()
-                    } else {
-                        matching_imgs
-                            .iter()
-                            .find(|i| Some(i.path.to_string_lossy().to_string()) == modal.selected_image_path)
-                            .map(|i| format!("{} ({} MB)", i.label, i.size_mb))
-                            .unwrap_or_else(|| "Select switch disk image…".to_string())
-                    };
-                    egui::ComboBox::from_id_salt("edit_eng_sw_img")
-                        .selected_text(cur_sw_label)
-                        .width(290.0)
-                        .show_ui(ui, |ui| {
-                            if ui
-                                .selectable_label(modal.use_fabric_switch, "Virtual Switch (Built-in, 0 MB)")
-                                .clicked()
-                            {
-                                modal.use_fabric_switch = true;
-                                modal.engine_mode = DeviceEngineMode::BuiltIn;
-                                modal.selected_image_path = None;
-                                modal.ram_mb = 0;
-                            }
-                            for img in &matching_imgs {
-                                let pstr = img.path.to_string_lossy().to_string();
-                                let sel = !modal.use_fabric_switch
-                                    && modal.selected_image_path.as_deref() == Some(pstr.as_str());
-                                if ui.selectable_label(sel, format!("{} ({} MB)", img.label, img.size_mb)).clicked() {
-                                    modal.use_fabric_switch = false;
-                                    modal.engine_mode = DeviceEngineMode::RealQemu;
-                                    modal.selected_image_path = Some(pstr);
-                                    modal.ram_mb = img.recommended_ram_mb;
-                                    modal.cpus = img.recommended_cpus;
-                                }
-                            }
-                        });
-                    ui.end_row();
-                } else if is_builtin_mode {
+                if is_builtin_mode {
                     ui.label("Runtime:");
-                    soft_badge(ui, p, "Built-in Protocol Engine (0 MB, Instant)", p.accent);
+                    let lbl = if modal.kind == NodeKind::Switch {
+                        "Managed 802.1Q Virtual Switch (0 MB, Instant)"
+                    } else {
+                        "Built-in Protocol Engine (0 MB, Instant)"
+                    };
+                    soft_badge(ui, p, lbl, p.accent);
                     ui.end_row();
                 } else if is_docker_mode {
                     ui.label("Docker Image:");

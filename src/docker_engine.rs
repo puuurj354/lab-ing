@@ -43,6 +43,26 @@ pub struct DefaultDockerProfile {
 
 const DEFAULT_PROFILES: &[DefaultDockerProfile] = &[
     DefaultDockerProfile {
+        kind: NodeKind::Router,
+        role_slug: "frr-router",
+        image_tag: "labing/frr-router:latest",
+        display_name: "Lab-ing FRR / Alpine Router (BGP + OSPF + IS-IS + vtysh)",
+        short_desc: "Alpine Linux · Real FRRouting (zebra, bgpd, ospfd, isisd, vtysh), iptables NAT, dnsmasq, tcpdump, SSH (:22)",
+        recommended_ram_mb: 128,
+        recommended_cpus: 1,
+        recommended_ports: 4,
+    },
+    DefaultDockerProfile {
+        kind: NodeKind::Switch,
+        role_slug: "alpine-switch",
+        image_tag: "labing/alpine-switch:latest",
+        display_name: "Lab-ing Alpine L2/L3 Switch (VLAN Bridge + FRR + LLDP)",
+        short_desc: "Alpine Linux · VLAN-aware Linux Bridge (br0 + STP), lldpd, FRRouting vtysh, tcpdump, SSH (:22)",
+        recommended_ram_mb: 128,
+        recommended_cpus: 1,
+        recommended_ports: 8,
+    },
+    DefaultDockerProfile {
         kind: NodeKind::Printer,
         role_slug: "printer",
         image_tag: "labing/printer:latest",
@@ -95,6 +115,14 @@ pub fn default_docker_profile_for(kind: NodeKind) -> Option<&'static DefaultDock
 /// Curated lightweight upstream Docker Hub images users can pull directly if desired.
 pub fn suggested_upstream_docker_images(kind: NodeKind) -> &'static [(&'static str, &'static str)] {
     match kind {
+        NodeKind::Router => &[
+            ("quay.io/frrouting/frr:latest", "Official FRRouting (BGP / OSPF / IS-IS)"),
+            ("alpine:latest", "Minimal Alpine Linux Router (~8 MB)"),
+        ],
+        NodeKind::Switch => &[
+            ("quay.io/frrouting/frr:latest", "FRRouting EVPN / L3 Switch"),
+            ("alpine:latest", "Minimal Alpine Bridge/VLAN Switch (~8 MB)"),
+        ],
         NodeKind::Printer => &[
             ("alpine:latest", "Minimal Alpine Linux (~8 MB)"),
             ("ubuntu:24.04", "Ubuntu 24.04 LTS Base (~78 MB)"),
@@ -105,7 +133,8 @@ pub fn suggested_upstream_docker_images(kind: NodeKind) -> &'static [(&'static s
         ],
         NodeKind::Server => &[
             ("nginx:alpine", "Official Nginx Web Server (~43 MB)"),
-            ("frrouting/frr:latest", "FRRouting (OSPF / BGP / RIP)"),
+            ("quay.io/frrouting/frr:latest", "Official FRRouting (OSPF / BGP / RIP)"),
+            ("alpine:latest", "Minimal Alpine Linux (~8 MB)"),
             ("ubuntu:24.04", "Ubuntu 24.04 LTS Server"),
         ],
         NodeKind::Pc => &[
@@ -466,6 +495,102 @@ type ImageOpHandles = (Arc<Mutex<VecDeque<String>>>, Arc<Mutex<Option<DockerImag
 pub fn build_default_docker_context_files(kind: NodeKind) -> Result<DockerContextBundle, String> {
     let mut extras: Vec<(&'static str, String)> = vec![("labing-tap-bridge.py", LABING_TAP_BRIDGE_PY.to_string())];
     match kind {
+        NodeKind::Router => {
+            extras.push((
+                "entrypoint.sh",
+                r#"#!/bin/sh
+set -eu
+mkdir -p /run/sshd /var/log/frr /run/frr
+chown -R frr:frr /var/log/frr /run/frr /etc/frr 2>/dev/null || true
+ssh-keygen -A >/dev/null 2>&1 || true
+/usr/sbin/sshd || true
+
+sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
+sysctl -w net.ipv6.conf.all.forwarding=1 >/dev/null 2>&1 || true
+
+# Bring up L2 fabric TAP interfaces (ether1, ether2, ...)
+python3 /usr/local/bin/labing-tap-bridge.py >/var/log/labing-bridge.log 2>&1 &
+sleep 0.4
+
+# Start real FRRouting daemons (zebra, bgpd, ospfd, isisd, staticd)
+if [ -x /usr/lib/frr/frrinit.sh ]; then
+    /usr/lib/frr/frrinit.sh start || true
+else
+    zebra -d -A 127.0.0.1 || true
+    staticd -d -A 127.0.0.1 || true
+    bgpd -d -A 127.0.0.1 || true
+    ospfd -d -A 127.0.0.1 || true
+fi
+
+echo "[labing/frr-router] Ready — run 'vtysh' for Cisco-style BGP/OSPF/IS-IS CLI." >> /var/log/labing-bridge.log
+exec tail -F /var/log/labing-bridge.log
+"#
+                .to_string(),
+            ));
+            let dockerfile = r#"FROM alpine:3.20
+RUN apk add --no-cache \
+      frr frr-pythontools iproute2 iptables ip6tables dnsmasq iputils \
+      traceroute tcpdump iperf3 curl openssh-server python3 bash nano \
+ && echo "root:frr" | chpasswd \
+ && sed -i 's/#PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config \
+ && sed -i 's/^bgpd=no/bgpd=yes/; s/^ospfd=no/ospfd=yes/; s/^ospf6d=no/ospf6d=yes/; s/^isisd=no/isisd=yes/; s/^ripd=no/ripd=yes/; s/^staticd=no/staticd=yes/' /etc/frr/daemons \
+ && printf 'service integrated-vtysh-config\n' > /etc/frr/vtysh.conf \
+ && printf 'export PS1="[frr@\\h \\W]\\$ "\n' > /etc/profile.d/labing.sh
+COPY labing-tap-bridge.py /usr/local/bin/labing-tap-bridge.py
+COPY entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod +x /usr/local/bin/labing-tap-bridge.py /usr/local/bin/entrypoint.sh
+EXPOSE 22 179
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+"#;
+            Ok((dockerfile.to_string(), extras))
+        }
+        NodeKind::Switch => {
+            extras.push((
+                "entrypoint.sh",
+                r#"#!/bin/sh
+set -eu
+mkdir -p /run/sshd /run/lldpd /var/log/frr /run/frr
+ssh-keygen -A >/dev/null 2>&1 || true
+/usr/sbin/sshd || true
+
+# Bring up L2 fabric TAP interfaces (ether1..etherN)
+python3 /usr/local/bin/labing-tap-bridge.py >/var/log/labing-bridge.log 2>&1 &
+sleep 0.5
+
+# Create VLAN-aware Linux bridge (br0) with STP and enslave all data ports
+ip link add name br0 type bridge vlan_filtering 1 stp_state 1 2>/dev/null || true
+OLD_IFS="$IFS"
+IFS=","
+for p in ${LABING_PORTS:-ether1}; do
+    p_trim="$(echo "$p" | tr -d ' ')"
+    if ip link show "$p_trim" >/dev/null 2>&1; then
+        ip link set "$p_trim" master br0 2>/dev/null || true
+        ip link set "$p_trim" up 2>/dev/null || true
+    fi
+done
+IFS="$OLD_IFS"
+ip link set br0 up 2>/dev/null || true
+
+lldpd >/dev/null 2>&1 || true
+echo "[labing/alpine-switch] Ready — VLAN-aware br0 active ('bridge vlan show', 'lldpctl', 'vtysh')." >> /var/log/labing-bridge.log
+exec tail -F /var/log/labing-bridge.log
+"#
+                .to_string(),
+            ));
+            let dockerfile = r#"FROM alpine:3.20
+RUN apk add --no-cache \
+      iproute2 lldpd frr iputils tcpdump openssh-server python3 bash nano \
+ && echo "root:switch" | chpasswd \
+ && sed -i 's/#PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config \
+ && printf 'export PS1="[sw@\\h \\W]\\$ "\n' > /etc/profile.d/labing.sh
+COPY labing-tap-bridge.py /usr/local/bin/labing-tap-bridge.py
+COPY entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod +x /usr/local/bin/labing-tap-bridge.py /usr/local/bin/entrypoint.sh
+EXPOSE 22
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+"#;
+            Ok((dockerfile.to_string(), extras))
+        }
         NodeKind::Printer => {
             extras.push(("printer-web.py", PRINTER_WEB_PY.to_string()));
             extras.push((
@@ -1339,7 +1464,7 @@ impl DockerRuntimeManager {
             .status();
 
         // Spawn L2 fabric relays + Unix-Stream <-> UDP shims for every canvas port
-        let data_ports = node.interfaces.len().min(8);
+        let data_ports = node.interfaces.len().min(16);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let mut relay_handles = Vec::with_capacity(data_ports * 2);
         for port_idx in 0..data_ports {
@@ -1675,8 +1800,16 @@ impl DockerRuntimeManager {
         let safe_name = sanitize_path_component(node_name);
         let cname = &rc.info.container_name;
         let title = format!("Lab-ing Docker Shell — {safe_name} ({})", rc.info.image);
+        let img_low = rc.info.image.to_lowercase();
+        let cli_tip = if img_low.contains("ceos") || img_low.contains("arista") {
+            "Arista cEOS: type 'Cli' then 'enable' for EOS CLI\\n"
+        } else if img_low.contains("frr") {
+            "FRRouting: type 'vtysh' for Cisco-style BGP / OSPF / IS-IS CLI\\n"
+        } else {
+            ""
+        };
         let inner_cmd = format!(
-            "printf '\\033[1;36mLab-ing Docker Console -> {safe_name} ({})\\033[0m\\n'; \
+            "printf '\\033[1;36mLab-ing Docker Console -> {safe_name} ({})\\033[0m\\n{cli_tip}'; \
              '{}' exec -it '{cname}' sh -c 'if command -v bash >/dev/null 2>&1; then exec bash -l; else exec sh; fi'; \
              printf '\\nContainer shell exited. Press Enter to close... '; read _dummy",
             rc.info.image,
@@ -1707,14 +1840,14 @@ pub fn build_docker_run_args(
     let ports_csv: String = node
         .interfaces
         .iter()
-        .take(8)
+        .take(16)
         .map(|i| i.name.as_str())
         .collect::<Vec<_>>()
         .join(",");
     let macs_csv: String = node
         .interfaces
         .iter()
-        .take(8)
+        .take(16)
         .map(|i| i.mac.as_str())
         .collect::<Vec<_>>()
         .join(",");
@@ -1762,6 +1895,11 @@ pub fn build_docker_run_args(
         _ => {}
     }
 
+    // Enable kernel IP forwarding for Router / Switch containers
+    if matches!(node.kind, NodeKind::Router | NodeKind::Switch) {
+        args.extend(["--sysctl".into(), "net.ipv4.ip_forward=1".into()]);
+    }
+
     // Forward localhost management & service ports cleanly
     if let Some(op) = node.office_vm_ports() {
         match node.kind {
@@ -1796,14 +1934,12 @@ pub fn build_docker_run_args(
                 ]);
             }
         }
-    } else if node.kind == NodeKind::Server {
+    } else if matches!(node.kind, NodeKind::Server | NodeKind::Router | NodeKind::Switch) {
         let base = node.management_port();
-        args.extend([
-            "-p".into(),
-            format!("127.0.0.1:{}:22", base + 1),
-            "-p".into(),
-            format!("127.0.0.1:{}:80", base + 2),
-        ]);
+        args.extend(["-p".into(), format!("127.0.0.1:{}:22", base + 1)]);
+        if node.kind == NodeKind::Server {
+            args.extend(["-p".into(), format!("127.0.0.1:{}:80", base + 2)]);
+        }
     }
 
     // Keep bare third-party base images (alpine/ubuntu) alive if they default to an interactive shell
@@ -2029,5 +2165,34 @@ mod tests {
         assert_eq!(parse_docker_mem_to_mb("800KiB"), 1);
         assert_eq!(parse_docker_mem_to_mb("0B"), 0);
         assert!(parse_docker_stats_line("   ").is_none());
+    }
+
+    #[test]
+    fn default_docker_templates_cover_frr_router_and_alpine_switch() {
+        let r_prof = default_docker_profile_for(NodeKind::Router).expect("FRR router default profile");
+        assert_eq!(r_prof.image_tag, "labing/frr-router:latest");
+        let (r_df, r_ex) = build_default_docker_context_files(NodeKind::Router).unwrap();
+        assert!(r_df.contains("frr"));
+        assert!(r_df.contains("bgpd=yes"));
+        assert!(r_ex.iter().any(|(n, c)| *n == "entrypoint.sh" && c.contains("ip_forward=1")));
+
+        let sw_prof = default_docker_profile_for(NodeKind::Switch).expect("Alpine switch default profile");
+        assert_eq!(sw_prof.image_tag, "labing/alpine-switch:latest");
+        let (sw_df, sw_ex) = build_default_docker_context_files(NodeKind::Switch).unwrap();
+        assert!(sw_df.contains("lldpd"));
+        assert!(sw_ex.iter().any(|(n, c)| *n == "entrypoint.sh" && c.contains("vlan_filtering 1")));
+
+        let mut rtr = Node::new(20, "R-FRR".into(), NodeKind::Router, 0.0, 0.0, 12);
+        rtr.docker_image = Some("labing/frr-router:latest".into());
+        let args = build_docker_run_args(
+            &rtr,
+            "labing-test-n20",
+            "labing/frr-router:latest",
+            Path::new("/tmp/sock-20"),
+            Path::new("/tmp/data-20"),
+        );
+        assert!(args.iter().any(|a| a == "net.ipv4.ip_forward=1"));
+        assert!(args.iter().any(|a| a.contains("ether12")), "Router Docker should pass up to 16 ports");
+        assert!(args.iter().any(|a| a.ends_with(":22")), "Router Docker should forward SSH port");
     }
 }

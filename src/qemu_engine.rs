@@ -158,7 +158,7 @@ impl HostQemuInfo {
             return Ok(existing);
         }
 
-        let (nic_model, disk_if, rec_ram, rec_cpus, rec_ports) = default_hw_for_kind(kind);
+        let (nic_model, disk_if, rec_ram, rec_cpus, rec_ports) = default_hw_for_image(&path, kind);
         let next_custom_num = self
             .images
             .iter()
@@ -317,6 +317,65 @@ pub(crate) fn find_binary(name: &str, extras: &[&str]) -> Option<PathBuf> {
     None
 }
 
+/// Returns per-image smart QEMU hardware defaults (NIC, Disk Bus, RAM, vCPU, Ports) based on filename + kind.
+pub fn default_hw_for_image(path: &Path, kind: NodeKind) -> (&'static str, &'static str, u32, u8, usize) {
+    let lower = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if lower.contains("veos") || lower.contains("arista") {
+        ("e1000", "ide", 2048, 2, 8)
+    } else if lower.contains("vyos") {
+        ("virtio-net-pci", "virtio", 512, 1, 4)
+    } else if lower.contains("frr") {
+        ("virtio-net-pci", "virtio", 256, 1, 4)
+    } else if lower.contains("alpine") {
+        let ports = if kind == NodeKind::Router {
+            4
+        } else if kind == NodeKind::Switch {
+            8
+        } else {
+            2
+        };
+        ("virtio-net-pci", "virtio", 256, 1, ports)
+    } else {
+        default_hw_for_kind(kind)
+    }
+}
+
+/// Searches beside an Arista vEOS disk image and standard Lab-ing image directories for `Aboot*.iso`.
+pub fn find_aboot_iso_near(image_path: &Path, data_dir: &Path) -> Option<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(parent) = image_path.parent() {
+        dirs.push(parent.to_path_buf());
+    }
+    dirs.push(data_dir.join("images"));
+    dirs.push(PathBuf::from("/var/lib/silab/images/arista"));
+    dirs.push(PathBuf::from("/var/lib/silab/images/veos"));
+
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if !p.is_file() {
+                continue;
+            }
+            let lower = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if lower.ends_with(".iso") && lower.contains("aboot") {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
 fn default_hw_for_kind(kind: NodeKind) -> (&'static str, &'static str, u32, u8, usize) {
     match kind {
         NodeKind::Router => ("virtio-net-pci", "virtio", 256, 1, 4),
@@ -379,7 +438,7 @@ fn scan_image_dir(dir: &Path, source_note: &str, out: &mut Vec<DiscoveredImage>)
         }
         let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("disk").to_string();
         let kind = infer_kind_from_filename(&p);
-        let (nic, dif, ram, cpus, ports) = default_hw_for_kind(kind);
+        let (nic, dif, ram, cpus, ports) = default_hw_for_image(&p, kind);
         let size_mb = ent.metadata().map(|m| (m.len() / (1024 * 1024)).max(1)).unwrap_or(1);
         out.push(DiscoveredImage {
             id: format!("local-{fname}"),
@@ -453,8 +512,12 @@ fn scan_silab_images(root: &Path, out: &mut Vec<DiscoveredImage>) {
         ("cisco/ios.qcow2", "Cisco IOSv Router", NodeKind::Router, "15.9", "e1000", "virtio", 512, 1, 4),
         ("cisco/iosl2.qcow2", "Cisco IOSvL2 Switch", NodeKind::Switch, "L2", "e1000", "virtio", 768, 1, 8),
         ("vyos/vyos.qcow2", "VyOS Router", NodeKind::Router, "1.4 LTS", "virtio-net-pci", "virtio", 512, 1, 4),
+        ("vyos/vyos.iso", "VyOS Rolling Live ISO", NodeKind::Router, "Rolling", "virtio-net-pci", "virtio", 512, 1, 4),
         ("frr/frr.qcow2", "FRRouting Appliance", NodeKind::Router, "10.0", "virtio-net-pci", "virtio", 256, 1, 4),
-        ("arista/veos.qcow2", "Arista vEOS Switch", NodeKind::Switch, "4.31", "e1000", "virtio", 2048, 2, 8),
+        ("arista/veos.qcow2", "Arista vEOS Switch", NodeKind::Switch, "4.31", "e1000", "ide", 2048, 2, 8),
+        ("arista/vEOS-lab.vmdk", "Arista vEOS Switch", NodeKind::Switch, "4.31", "e1000", "ide", 2048, 2, 8),
+        ("veos/vEOS-lab.vmdk", "Arista vEOS Switch", NodeKind::Switch, "4.31", "e1000", "ide", 2048, 2, 8),
+        ("alpine/alpine-router.qcow2", "Alpine Linux Router", NodeKind::Router, "3.20", "virtio-net-pci", "virtio", 256, 1, 4),
         ("alpine/alpine.qcow2", "Alpine Linux Server", NodeKind::Server, "3.20", "virtio-net-pci", "virtio", 256, 1, 2),
         ("ubuntu/kali.qcow2", "Kali Linux Workstation", NodeKind::Pc, "Rolling", "virtio-net-pci", "virtio", 2048, 2, 1),
     ];
@@ -1480,6 +1543,23 @@ impl QemuRuntimeManager {
             has_desktop.then_some(vnc_disp),
         );
         args.extend(hw_args);
+
+        // Auto-attach Arista vEOS Aboot bootloader ISO when present beside the vEOS image
+        let img_low = image_path.to_string_lossy().to_ascii_lowercase();
+        let has_manual_iso = node
+            .qemu_iso_path
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_manual_iso && (img_low.contains("veos") || img_low.contains("arista")) {
+            if let Some(aboot) = find_aboot_iso_near(&image_path, &self.host.data_dir) {
+                args.extend([
+                    "-drive".into(),
+                    format!("file={},media=cdrom,readonly=on", aboot.display()),
+                    "-boot".into(),
+                    "order=dc".into(),
+                ]);
+            }
+        }
 
         args.extend([
             "-chardev".into(),
@@ -4239,5 +4319,25 @@ mod tests {
         assert_eq!(lab.node_mut(fw).unwrap().resize_ports(10, &links).unwrap(), 10);
         let macs: HashSet<_> = lab.node(fw).unwrap().interfaces.iter().map(|i| i.mac.clone()).collect();
         assert_eq!(macs.len(), 10, "All resized ports must have unique MAC addresses");
+    }
+
+    #[test]
+    fn default_hw_for_image_sets_optimal_profiles_for_veos_vyos_frr_alpine() {
+        assert_eq!(
+            default_hw_for_image(Path::new("vEOS-lab-4.31.vmdk"), NodeKind::Switch),
+            ("e1000", "ide", 2048, 2, 8)
+        );
+        assert_eq!(
+            default_hw_for_image(Path::new("vyos-1.4-rolling.qcow2"), NodeKind::Router),
+            ("virtio-net-pci", "virtio", 512, 1, 4)
+        );
+        assert_eq!(
+            default_hw_for_image(Path::new("frr-10.qcow2"), NodeKind::Router),
+            ("virtio-net-pci", "virtio", 256, 1, 4)
+        );
+        assert_eq!(
+            default_hw_for_image(Path::new("alpine-router.qcow2"), NodeKind::Router),
+            ("virtio-net-pci", "virtio", 256, 1, 4)
+        );
     }
 }
