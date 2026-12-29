@@ -526,6 +526,7 @@ fn render_node_tools(
     }
     tools.push(("Rename".to_string(), CanvasAction::OpenRenameNode(nid)));
     if !node.kind.is_l2_transparent() && node.kind != NodeKind::Internet {
+        tools.push(("Traffic Test (iperf3)".to_string(), CanvasAction::OpenTrafficGen(Some(nid))));
         tools.push(("Nmap Scan".to_string(), CanvasAction::OpenNmap(Some(nid))));
     }
     if node.kind == NodeKind::WifiAp {
@@ -772,13 +773,17 @@ fn render_lab_summary(
     });
     ui.add_space(SP_XS);
     ui.columns(2, |cols| {
-        if action_button(&mut cols[0], p, "Snapshot", BtnKind::Ghost, true).clicked() {
+        if action_button(&mut cols[0], p, "Traffic (iperf3)", BtnKind::Ghost, true).clicked() {
+            actions.push(CanvasAction::OpenTrafficGen(None));
+        }
+        if action_button(&mut cols[1], p, "Snapshot", BtnKind::Ghost, true).clicked() {
             actions.push(CanvasAction::TakeSnapshot);
         }
-        if action_button(&mut cols[1], p, "Add Zone", BtnKind::Ghost, true).clicked() {
-            actions.push(CanvasAction::OpenAddZoneModal);
-        }
     });
+    ui.add_space(SP_XS);
+    if action_button(ui, p, "+ Add Zone", BtnKind::Ghost, true).clicked() {
+        actions.push(CanvasAction::OpenAddZoneModal);
+    }
 
     ui.add_space(SP_M);
     caption(ui, p, "Click a device or cable on the canvas to inspect and control it here.");

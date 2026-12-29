@@ -21,6 +21,7 @@ use crate::qemu_engine::{
 };
 use crate::sim::{compute_routing_summary, generate_capture_frames, simulate_ping, simulate_traceroute};
 use crate::theme::{apply_theme, badge, primary_button, subtle_button, ThemeMode, ThemePalette};
+use crate::traffic_gen::{render_traffic_gen_window, TrafficGenState};
 use crate::ui_kit::{notice_banner, segmented_tabs, status_dot_pill};
 use egui::{Align2, Color32, CornerRadius, Margin, Pos2, Rect, RichText, Stroke, Vec2};
 use std::collections::HashMap;
@@ -141,6 +142,7 @@ pub struct LabingApp {
     pub pro: ProToolsUiState,
     pub subnet_planner: SubnetPlannerState,
     pub chaos_failover: ChaosFailoverState,
+    pub traffic_gen: TrafficGenState,
     pub file_picker: AsyncFilePicker,
     pub custom_img_input: CustomImageInputState,
 
@@ -223,6 +225,7 @@ impl LabingApp {
             pro: ProToolsUiState::default(),
             subnet_planner: SubnetPlannerState::default(),
             chaos_failover: ChaosFailoverState::default(),
+            traffic_gen: TrafficGenState::default(),
             file_picker: AsyncFilePicker::default(),
             custom_img_input: CustomImageInputState::default(),
             canvas_view: CanvasViewState::default(),
@@ -340,6 +343,7 @@ impl LabingApp {
         self.docker_logs_loading = false;
         self.capture_win.open = false;
         self.capture_win.frames.clear();
+        self.traffic_gen.reset_for_lab_switch();
         self.pro.rf_antenna_node_id = None;
         self.pro.rf_wall_tool_active = false;
         self.pro.rf_wall_start_world = None;
@@ -587,6 +591,12 @@ impl LabingApp {
                     self.chaos_failover.open = true;
                     if let Some(lid) = link_opt {
                         self.chaos_failover.target_link_id = Some(lid);
+                    }
+                }
+                CanvasAction::OpenTrafficGen(src_opt) => {
+                    self.traffic_gen.open = true;
+                    if let Some(nid) = src_opt {
+                        self.traffic_gen.src_node_id = Some(nid);
                     }
                 }
                 CanvasAction::OpenOfficePanel(nid) => {
@@ -3279,6 +3289,18 @@ impl eframe::App for LabingApp {
                     self.workspace_dirty = true;
                 }
             }
+            if self.traffic_gen.running {
+                if let Some(path_links) = self.traffic_gen.tick(
+                    &mut self.saved_labs[idx],
+                    now,
+                    &self.qemu.fabric,
+                    self.qemu.fabric_started_at(),
+                ) {
+                    if self.traffic_gen.highlight_path_on_canvas {
+                        self.canvas_view.highlighted_links = path_links;
+                    }
+                }
+            }
         }
 
         let canvas_activities = self
@@ -3296,6 +3318,7 @@ impl eframe::App for LabingApp {
                 || !active_captures.is_empty()
                 || !chaos_badges.is_empty()
                 || self.chaos_failover.probe_running
+                || self.traffic_gen.running
             {
                 ctx.request_repaint_after(std::time::Duration::from_millis(60));
             }
@@ -3590,6 +3613,14 @@ impl eframe::App for LabingApp {
                 }
                 self.workspace_dirty = true;
             }
+            render_traffic_gen_window(
+                ctx,
+                &p,
+                &mut self.saved_labs[idx],
+                &mut self.traffic_gen,
+                now,
+                &mut page_toast,
+            );
             render_add_node_modal(
                 ctx,
                 &p,

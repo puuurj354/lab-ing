@@ -1931,7 +1931,7 @@ fn mask_to_prefix(mask: [u8; 4]) -> u8 {
     u32::from_be_bytes(mask).leading_ones() as u8
 }
 
-fn internet_checksum(data: &[u8]) -> u16 {
+pub(crate) fn internet_checksum(data: &[u8]) -> u16 {
     let mut sum: u32 = 0;
     let mut i = 0;
     while i + 1 < data.len() {

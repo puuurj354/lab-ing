@@ -1947,6 +1947,75 @@ pub fn spawn_fabric_port_relay(
     Some(handle)
 }
 
+/// Injects a synthetic Ethernet frame (e.g. from the built-in `iperf3` traffic generator)
+/// into the in-app packet sniffer and any active live Wireshark taps covering `link_ids`.
+pub fn emit_synthetic_fabric_frames(
+    fabric: &Arc<Mutex<FabricShared>>,
+    started_at: Instant,
+    link_ids: &[u32],
+    eth_frame: &[u8],
+) {
+    if link_ids.is_empty() || eth_frame.len() < 14 {
+        return;
+    }
+    let Ok(mut shared) = fabric.lock() else {
+        return;
+    };
+    let mut sent_live_targets: HashSet<CaptureTarget> = HashSet::new();
+    for &lid in link_ids {
+        *shared.link_bytes.entry(lid).or_insert(0) += eth_frame.len() as u64;
+        if shared.capture_link_id == Some(lid) {
+            shared.frame_counter = shared.frame_counter.wrapping_add(1);
+            let frame = decode_ethernet_frame(
+                shared.frame_counter,
+                started_at.elapsed().as_secs_f32(),
+                eth_frame,
+            );
+            shared.captured_frames.push_back(frame);
+            while shared.captured_frames.len() > 120 {
+                shared.captured_frames.pop_front();
+            }
+            shared
+                .captured_raw_packets
+                .push_back(RawCapturedPacket::now(eth_frame.to_vec()));
+            while shared.captured_raw_packets.len() > 2048 {
+                shared.captured_raw_packets.pop_front();
+            }
+        }
+
+        if !shared.live_captures.is_empty() {
+            let matching: Vec<CaptureTarget> = shared
+                .live_captures
+                .iter()
+                .filter(|(t, sink)| !sent_live_targets.contains(t) && sink.link_ids.contains(&lid))
+                .map(|(&t, _)| t)
+                .collect();
+            for target in matching {
+                sent_live_targets.insert(target);
+                let seq = shared.wifi_seq_counter;
+                shared.wifi_seq_counter = shared.wifi_seq_counter.wrapping_add(1);
+                if let Some(sink) = shared.live_captures.get(&target) {
+                    let payload = match sink.encapsulation {
+                        CaptureEncapsulation::Ethernet => Some(eth_frame.to_vec()),
+                        CaptureEncapsulation::WifiRadiotap => wrap_ethernet_as_wifi_radiotap(
+                            eth_frame,
+                            sink.ap_bssid,
+                            sink.ap_channel,
+                            sink.ap_rssi_dbm,
+                            seq,
+                        ),
+                    };
+                    if let Some(bytes) = payload {
+                        if sink.tx.try_send(RawCapturedPacket::now(bytes)).is_err() {
+                            sink.dropped.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn decode_ethernet_frame(seq: u32, time_s: f32, data: &[u8]) -> PacketFrame {
     let dst_mac = format_mac(&data[0..6]);
     let src_mac = format_mac(&data[6..12]);

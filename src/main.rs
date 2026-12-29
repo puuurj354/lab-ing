@@ -14,6 +14,7 @@ mod pro_tools;
 mod qemu_engine;
 mod sim;
 mod theme;
+mod traffic_gen;
 mod ui_kit;
 
 use app::LabingApp;

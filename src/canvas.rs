@@ -54,6 +54,7 @@ pub enum CanvasAction {
     OpenNmap(Option<u32>),
     OpenSubnetPlanner,
     OpenChaosTester(Option<u32>),
+    OpenTrafficGen(Option<u32>),
     OpenConsole(u32),
     OpenDesktop(u32),
     OpenOfficePanel(u32),
@@ -461,6 +462,10 @@ pub fn render_topology_toolbar(
                             }
                             if ui.button("Network Chaos & Failover Tester").clicked() {
                                 actions.push(CanvasAction::OpenChaosTester(None));
+                                ui.close_menu();
+                            }
+                            if ui.button("Traffic Generator / iperf3 Benchmark").clicked() {
+                                actions.push(CanvasAction::OpenTrafficGen(None));
                                 ui.close_menu();
                             }
                             if ui.button("Nmap Security Scanner").clicked() {
