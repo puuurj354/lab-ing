@@ -810,6 +810,7 @@ impl OfficeDeviceState {
 
 /// Commands pushed from the UI into a running live Office NIC worker thread.
 #[derive(Debug, Clone)]
+#[allow(clippy::enum_variant_names)]
 pub enum NicCommand {
     SendDhcpDiscover,
     SendPing([u8; 4]),
@@ -1091,6 +1092,7 @@ fn parse_http_content_length(headers: &str) -> Option<usize> {
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_segmented_tcp_response(
     my_mac: [u8; 6],
     peer_mac: [u8; 6],
@@ -1393,8 +1395,8 @@ fn run_virtual_nic_loop(
 
         // 4. Poll ALL bound NIC ports for incoming Ethernet frames
         let mut received_any = false;
-        for port_idx in 0..nic_sockets.len() {
-            while let Ok((len, _)) = nic_sockets[port_idx].0.recv_from(&mut buf) {
+        for (port_idx, (sock, _)) in nic_sockets.iter().enumerate() {
+            while let Ok((len, _)) = sock.recv_from(&mut buf) {
                 received_any = true;
                 if len < 14 {
                     continue;
@@ -2021,6 +2023,7 @@ fn wrap_ipv4_eth(
     frame
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_icmp_echo(
     src_mac: [u8; 6],
     dst_mac: [u8; 6],
@@ -2044,6 +2047,7 @@ pub fn build_icmp_echo(
     wrap_ipv4_eth(src_mac, dst_mac, src_ip, dst_ip, 1, ip_id, &icmp)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_udp_ipv4_frame(
     src_mac: [u8; 6],
     dst_mac: [u8; 6],

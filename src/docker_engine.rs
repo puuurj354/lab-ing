@@ -428,8 +428,14 @@ if __name__ == "__main__":
     HTTPServer(("0.0.0.0", 80), NasHandler).serve_forever()
 "#;
 
+/// Type alias for async `docker logs` result handoff between background worker and UI.
+pub type DockerLogSlot = Arc<Mutex<Option<(u32, Result<String, String>)>>>;
+
+type DockerContextBundle = (String, Vec<(&'static str, String)>);
+type ImageOpHandles = (Arc<Mutex<VecDeque<String>>>, Arc<Mutex<Option<DockerImageOpResult>>>);
+
 /// Returns `(dockerfile_content, extra_files)` for building a realistic Lab-ing default image.
-pub fn build_default_docker_context_files(kind: NodeKind) -> Result<(String, Vec<(&'static str, String)>), String> {
+pub fn build_default_docker_context_files(kind: NodeKind) -> Result<DockerContextBundle, String> {
     let mut extras: Vec<(&'static str, String)> = vec![("labing-tap-bridge.py", LABING_TAP_BRIDGE_PY.to_string())];
     match kind {
         NodeKind::Printer => {
@@ -848,7 +854,7 @@ impl AsyncDockerImageOp {
         finished
     }
 
-    fn begin(&mut self, label: String) -> Result<(Arc<Mutex<VecDeque<String>>>, Arc<Mutex<Option<DockerImageOpResult>>>), String> {
+    fn begin(&mut self, label: String) -> Result<ImageOpHandles, String> {
         if self.active {
             return Err(format!("Another Docker image task is running: {}", self.label));
         }
@@ -1526,7 +1532,7 @@ impl DockerRuntimeManager {
         &self,
         node_id: u32,
         tail: usize,
-        slot: Arc<Mutex<Option<(u32, Result<String, String>)>>>,
+        slot: DockerLogSlot,
     ) -> Result<(), String> {
         let rc = self
             .containers
@@ -1835,7 +1841,7 @@ fn spawn_docker_unix_udp_bridge(
             // 2. VirtualFabric -> Container (UDP vm_port -> Unix stream length-prefixed frame)
             while let Ok((len, _)) = udp.recv_from(&mut udp_buf) {
                 did_work = true;
-                if len >= 14 && len <= 9216 {
+                if (14..=9216).contains(&len) {
                     if let Some(stream) = client.as_mut() {
                         let hdr = (len as u16).to_be_bytes();
                         if stream.write_all(&hdr).is_err() || stream.write_all(&udp_buf[..len]).is_err() {

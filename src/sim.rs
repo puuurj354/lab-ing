@@ -1634,7 +1634,7 @@ fn run_pc_dhcp(lab: &mut Lab, pc_id: u32) -> Vec<String> {
             continue;
         }
         let offset = if host_space > 12 {
-            10 + (pc_id % (host_space - 10).min(200).max(1))
+            10 + (pc_id % (host_space - 10).clamp(1, 200))
         } else {
             2 + (pc_id % (host_space - 1).max(1))
         };

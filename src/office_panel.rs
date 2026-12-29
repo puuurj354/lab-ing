@@ -1182,21 +1182,24 @@ fn render_voip_tab(
     answer_actions: &mut Vec<u32>,
     hangup_actions: &mut Vec<u32>,
 ) {
-    // Desk Phone Backlit LCD
+    // Desk Phone Backlit LCD (fixed dark navy LCD bezel with bright high-contrast digits)
+    let lcd_cyan = Color32::from_rgb(0x38, 0xBD, 0xF8);
+    let lcd_green = Color32::from_rgb(0x34, 0xD3, 0x99);
+    let lcd_amber = Color32::from_rgb(0xFB, 0xBF, 0x24);
     egui::Frame::new()
         .fill(Color32::from_rgb(0x0B, 0x1E, 0x36))
-        .stroke(Stroke::new(1.5_f32, p.info))
+        .stroke(Stroke::new(1.5_f32, lcd_cyan))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::same(12))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("EXT {}", st.voip_extension)).monospace().strong().size(14.0).color(p.info));
+                ui.label(RichText::new(format!("EXT {}", st.voip_extension)).monospace().strong().size(14.0).color(lcd_cyan));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let reg = if st.running && st.voip_registered {
-                        ("SIP REGISTERED", p.accent)
+                        ("SIP REGISTERED", lcd_green)
                     } else {
-                        ("NO SERVICE", p.fg_dim)
+                        ("NO SERVICE", Color32::from_rgb(0x94, 0xA3, 0xB8))
                     };
                     ui.label(RichText::new(reg.0).monospace().size(11.0).color(reg.1));
                 });
@@ -1212,10 +1215,10 @@ fn render_voip_tab(
                     ui.label(RichText::new(disp).monospace().size(18.0).strong().color(Color32::WHITE));
                 }
                 VoipCallState::Dialing { peer_ext, peer_ip } => {
-                    ui.label(RichText::new(format!("Calling Ext {peer_ext} ({peer_ip})…")).monospace().size(15.0).color(p.warn));
+                    ui.label(RichText::new(format!("Calling Ext {peer_ext} ({peer_ip})…")).monospace().size(15.0).color(lcd_amber));
                 }
                 VoipCallState::Ringing { from_ext, from_ip } => {
-                    ui.label(RichText::new(format!("INCOMING CALL: Ext {from_ext} ({from_ip})")).monospace().strong().size(15.0).color(p.accent));
+                    ui.label(RichText::new(format!("INCOMING CALL: Ext {from_ext} ({from_ip})")).monospace().strong().size(15.0).color(lcd_green));
                 }
                 VoipCallState::Connected { peer_ext, on_hold, muted, .. } => {
                     let dur = st.call_duration_secs(now_secs);
@@ -1233,7 +1236,7 @@ fn render_voip_tab(
                         .monospace()
                         .strong()
                         .size(15.0)
-                        .color(p.accent),
+                        .color(lcd_green),
                     );
                 }
             }
@@ -1404,7 +1407,11 @@ fn render_attendance_tab(
             ui.horizontal(|ui| {
                 ui.label(RichText::new("BIOMETRIC TERMINAL").size(10.0).strong().color(p.fg_dim));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(format!("{} Enrolled", st.employees.len())).size(10.5).color(p.accent));
+                    ui.label(
+                        RichText::new(format!("{} Enrolled", st.employees.len()))
+                            .size(10.5)
+                            .color(Color32::from_rgb(0x34, 0xD3, 0x99)),
+                    );
                 });
             });
             ui.label(RichText::new(door_txt).monospace().strong().size(13.0).color(door_col));

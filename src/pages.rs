@@ -80,6 +80,7 @@ impl Default for BulkPageState {
     }
 }
 
+#[derive(Default)]
 pub struct ProfilePageState {
     pub current_pw: String,
     pub new_pw: String,
@@ -88,21 +89,9 @@ pub struct ProfilePageState {
     pub new_acc_display: String,
     pub new_acc_pw: String,
     pub feedback: Option<(bool, String)>,
+    pub confirm_delete_user: Option<String>,
 }
 
-impl Default for ProfilePageState {
-    fn default() -> Self {
-        Self {
-            current_pw: String::new(),
-            new_pw: String::new(),
-            confirm_pw: String::new(),
-            new_acc_user: String::new(),
-            new_acc_display: String::new(),
-            new_acc_pw: String::new(),
-            feedback: None,
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceEngineMode {
@@ -249,6 +238,7 @@ pub enum LabsFilter {
 pub struct LabsPageState {
     pub search: String,
     pub filter: LabsFilter,
+    pub confirm_delete_id: Option<String>,
 }
 
 impl Default for LabsPageState {
@@ -256,6 +246,7 @@ impl Default for LabsPageState {
         Self {
             search: String::new(),
             filter: LabsFilter::All,
+            confirm_delete_id: None,
         }
     }
 }
@@ -285,6 +276,7 @@ impl Default for CustomImageInputState {
     }
 }
 
+#[derive(Default)]
 pub struct YamlModalState {
     pub open: bool,
     pub title: String,
@@ -293,17 +285,6 @@ pub struct YamlModalState {
     pub error: Option<String>,
 }
 
-impl Default for YamlModalState {
-    fn default() -> Self {
-        Self {
-            open: false,
-            title: String::new(),
-            is_import: false,
-            text: String::new(),
-            error: None,
-        }
-    }
-}
 
 pub struct LinkImpairModalState {
     pub open: bool,
@@ -355,22 +336,15 @@ impl Default for QuickConfigModalState {
     }
 }
 
+#[derive(Default)]
 pub struct RenameModalState {
     pub open: bool,
     pub node_id: u32,
     pub new_name: String,
 }
 
-impl Default for RenameModalState {
-    fn default() -> Self {
-        Self {
-            open: false,
-            node_id: 0,
-            new_name: String::new(),
-        }
-    }
-}
 
+#[derive(Default)]
 pub struct CaptureWindowState {
     pub open: bool,
     pub link_id: u32,
@@ -379,17 +353,6 @@ pub struct CaptureWindowState {
     pub frames: Vec<PacketFrame>,
 }
 
-impl Default for CaptureWindowState {
-    fn default() -> Self {
-        Self {
-            open: false,
-            link_id: 0,
-            paused: false,
-            filter: String::new(),
-            frames: Vec::new(),
-        }
-    }
-}
 
 /// Renders the Bulk Actions & Lab-Wide Tables page (adapts automatically between Simulation and Real VM QEMU mode).
 #[allow(clippy::too_many_arguments)]
@@ -1162,6 +1125,7 @@ fn render_whole_lab_tables(ui: &mut egui::Ui, p: &ThemePalette, lab: &Lab, state
 }
 
 /// Renders a clean, centered empty-workspace state when an account has no lab open yet.
+#[allow(clippy::too_many_arguments)]
 pub fn render_empty_workspace_card(
     ui: &mut egui::Ui,
     p: &ThemePalette,
@@ -1240,6 +1204,7 @@ pub fn render_empty_workspace_card(
 }
 
 /// Renders the Profile & Account Management page (modeled on SILAB's profile.html + multi-account support).
+#[allow(clippy::too_many_arguments)]
 pub fn render_profile_page(
     ui: &mut egui::Ui,
     p: &ThemePalette,
@@ -1440,9 +1405,20 @@ pub fn render_profile_page(
                         soft_badge(ui, p, &acc.role, p.primary);
                         ui.label(RichText::new(format!("{} lab(s)", store.account_lab_count(&acc.username))).monospace());
                         if acc.username != "admin" && acc.username != user.username {
-                            if action_button(ui, p, "Delete", BtnKind::Danger, false).clicked() {
-                                to_delete = Some(acc.username.clone());
-                            }
+                            let confirming = state.confirm_delete_user.as_deref() == Some(acc.username.as_str());
+                            ui.horizontal(|ui| {
+                                if confirming {
+                                    if danger_button(ui, p, "Confirm?").clicked() {
+                                        to_delete = Some(acc.username.clone());
+                                        state.confirm_delete_user = None;
+                                    }
+                                    if action_button(ui, p, "Cancel", BtnKind::Ghost, false).clicked() {
+                                        state.confirm_delete_user = None;
+                                    }
+                                } else if action_button(ui, p, "Delete", BtnKind::Danger, false).clicked() {
+                                    state.confirm_delete_user = Some(acc.username.clone());
+                                }
+                            });
                         } else {
                             ui.label(RichText::new("—").color(p.fg_dim));
                         }
@@ -1709,8 +1685,17 @@ pub fn render_labs_page(
                             if action_button(ui, p, "Duplicate", BtnKind::Ghost, false).clicked() {
                                 duplicate_idx = Some(i);
                             }
-                            if action_button(ui, p, "Delete", BtnKind::Danger, false).clicked() {
-                                delete_idx = Some(i);
+                            let confirming = labs_state.confirm_delete_id.as_deref() == Some(l.id.as_str());
+                            if confirming {
+                                if danger_button(ui, p, "Confirm?").clicked() {
+                                    delete_idx = Some(i);
+                                    labs_state.confirm_delete_id = None;
+                                }
+                                if action_button(ui, p, "Cancel", BtnKind::Ghost, false).clicked() {
+                                    labs_state.confirm_delete_id = None;
+                                }
+                            } else if action_button(ui, p, "Delete", BtnKind::Danger, false).clicked() {
+                                labs_state.confirm_delete_id = Some(l.id.clone());
                             }
                         });
                         ui.end_row();
@@ -2333,6 +2318,8 @@ pub fn render_snapshots_page(
                         "Open a lab and click 'Save Checkpoint Snapshot' under Tools (or '+ Take Snapshot' above) to save a restore point.",
                     );
                 } else {
+                    let confirm_mem_id = egui::Id::new("snap_confirm_del_id");
+                    let mut confirming_snap: Option<u32> = ui.ctx().data_mut(|d| d.get_temp(confirm_mem_id));
                     let mut restore_idx: Option<usize> = None;
                     let mut delete_idx: Option<usize> = None;
                     egui::Grid::new("snap_tbl").striped(true).spacing([20.0, 9.0]).show(ui, |ui| {
@@ -2358,11 +2345,26 @@ pub fn render_snapshots_page(
                                 if has_active_lab && primary_button(ui, p, "Restore").clicked() {
                                     restore_idx = Some(i);
                                 }
-                                if action_button(ui, p, "Delete", BtnKind::Danger, false).clicked() {
-                                    delete_idx = Some(i);
+                                if confirming_snap == Some(s.id) {
+                                    if danger_button(ui, p, "Confirm?").clicked() {
+                                        delete_idx = Some(i);
+                                        confirming_snap = None;
+                                    }
+                                    if action_button(ui, p, "Cancel", BtnKind::Ghost, false).clicked() {
+                                        confirming_snap = None;
+                                    }
+                                } else if action_button(ui, p, "Delete", BtnKind::Danger, false).clicked() {
+                                    confirming_snap = Some(s.id);
                                 }
                             });
                             ui.end_row();
+                        }
+                    });
+                    ui.ctx().data_mut(|d| {
+                        if let Some(id) = confirming_snap {
+                            d.insert_temp(confirm_mem_id, id);
+                        } else {
+                            d.remove_temp::<u32>(confirm_mem_id);
                         }
                     });
                     if let (Some(i), Some(lab)) = (restore_idx, active_lab) {
@@ -2386,6 +2388,7 @@ pub fn render_snapshots_page(
 }
 
 /// Renders the Settings page.
+#[allow(clippy::too_many_arguments)]
 pub fn render_settings_page(
     ui: &mut egui::Ui,
     p: &ThemePalette,
@@ -2584,6 +2587,7 @@ pub fn render_console_windows(
         egui::Window::new(title)
             .id(egui::Id::new(("console_win", cons.node_id)))
             .open(&mut is_open)
+            .collapsible(false)
             .default_size([560.0, 340.0])
             .resizable(true)
             .show(ctx, |ui| {
@@ -2597,11 +2601,10 @@ pub fn render_console_windows(
                         &["ip address print", "ip route print", "interface print", "routing ospf neighbor print", "export"]
                     };
                     for &qc in quick_cmds {
-                        if ui.small_button(qc).clicked() {
-                            if run_console_line(lab, cons, &node_info.0, node_info.1, qc) {
+                        if ui.small_button(qc).clicked()
+                            && run_console_line(lab, cons, &node_info.0, node_info.1, qc) {
                                 *workspace_dirty = true;
                             }
-                        }
                     }
                 });
 
@@ -3188,7 +3191,7 @@ pub fn render_add_node_modal(
                                 ui.label(
                                     RichText::new(format!("No {} image installed yet.", modal.kind.label()))
                                         .size(11.5)
-                                        .color(p.warn),
+                                        .color(p.readable_accent(p.warn)),
                                 );
                             } else {
                                 let cur_label = matching_imgs
@@ -3698,7 +3701,7 @@ pub fn render_edit_engine_modal(
                             ui.label(
                                 RichText::new(format!("No {} image installed yet.", modal.kind.label()))
                                     .size(11.5)
-                                    .color(p.warn),
+                                    .color(p.readable_accent(p.warn)),
                             );
                         } else {
                             let cur_lbl = matching_imgs

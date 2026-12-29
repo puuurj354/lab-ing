@@ -415,7 +415,18 @@ fn scan_silab_images(root: &Path, out: &mut Vec<DiscoveredImage>) {
         }
     }
 
-    let known: &[(&str, &str, NodeKind, &str, &str, &str, u32, u8, usize)] = &[
+    type KnownImageSpec = (
+        &'static str,
+        &'static str,
+        NodeKind,
+        &'static str,
+        &'static str,
+        &'static str,
+        u32,
+        u8,
+        usize,
+    );
+    let known: &[KnownImageSpec] = &[
         ("openwrt/openwrt.qcow2", "OpenWrt Router", NodeKind::WifiAp, "25.12", "virtio-net-pci", "virtio", 128, 1, 2),
         ("ubuntu/ubuntu.qcow2", "Ubuntu Server 24.04", NodeKind::Server, "24.04 LTS", "virtio-net-pci", "virtio", 512, 2, 2),
         ("opnsense/opnsense.qcow2", "OPNsense Firewall", NodeKind::Firewall, "24.7", "e1000", "virtio", 1024, 2, 4),

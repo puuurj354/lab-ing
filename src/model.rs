@@ -223,16 +223,13 @@ pub struct StaticRoute {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default)]
 pub enum LabMode {
+    #[default]
     Simulation,
     RealQemu,
 }
 
-impl Default for LabMode {
-    fn default() -> Self {
-        Self::Simulation
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PrintJob {
@@ -375,17 +372,14 @@ impl RfWallMaterial {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default)]
 pub enum RfBand {
     Band24,
+    #[default]
     Band5,
     Band6,
 }
 
-impl Default for RfBand {
-    fn default() -> Self {
-        Self::Band5
-    }
-}
 
 impl RfBand {
     pub fn label(&self) -> &'static str {
@@ -414,18 +408,15 @@ impl RfBand {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default)]
 pub enum RfAntennaType {
+    #[default]
     Omni,
     Sector,
     Panel,
     Dish,
 }
 
-impl Default for RfAntennaType {
-    fn default() -> Self {
-        Self::Omni
-    }
-}
 
 impl RfAntennaType {
     pub const ALL: &'static [RfAntennaType] = &[Self::Omni, Self::Sector, Self::Panel, Self::Dish];
@@ -1039,6 +1030,7 @@ impl Lab {
             .collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn add_node(&mut self, name: String, kind: NodeKind, x: f32, y: f32, ports: usize, ram_mb: u32, cpus: u8) -> u32 {
         let id = self.next_node_id;
         self.next_node_id += 1;

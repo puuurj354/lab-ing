@@ -224,7 +224,8 @@ pub fn compute_pon_paths_for_lab(lab: &Lab, wavelength_nm: u16) -> Vec<PonOptica
 
     for olt in olts {
         // BFS from OLT strictly through fiber devices (Splitters -> ONUs)
-        let mut queue: VecDeque<(u32, Vec<u32>, f32, f32, f32, f32, Option<f32>, Vec<OtdrEvent>)> = VecDeque::new();
+        type PonBfsState = (u32, Vec<u32>, f32, f32, f32, f32, Option<f32>, Vec<OtdrEvent>);
+        let mut queue: VecDeque<PonBfsState> = VecDeque::new();
         queue.push_back((
             olt.id,
             vec![olt.id],
@@ -846,6 +847,7 @@ fn render_rf_world_window(
     egui::Window::new("RF Radio World — Wi-Fi Coverage & Walls")
         .id(egui::Id::new("pro_rf_world_win"))
         .open(&mut open)
+        .collapsible(false)
         .default_size([390.0, 380.0])
         .resizable(false)
         .show(ctx, |ui| {
@@ -1005,6 +1007,7 @@ fn render_rf_antenna_window(
     egui::Window::new(format!("Antenna & RF Power — {}", node_snap.name))
         .id(egui::Id::new(("pro_rf_ant", nid)))
         .open(&mut open)
+        .collapsible(false)
         .default_size([420.0, 380.0])
         .resizable(false)
         .show(ctx, |ui| {
@@ -1128,6 +1131,7 @@ fn render_pon_status_window(
     egui::Window::new(format!("PON Optical Status — {}", node.name))
         .id(egui::Id::new(("pro_pon_status", nid)))
         .open(&mut open)
+        .collapsible(false)
         .default_size([560.0, 320.0])
         .resizable(true)
         .show(ctx, |ui| {
@@ -1164,7 +1168,12 @@ fn render_pon_status_window(
                 .collect();
 
             if relevant.is_empty() {
-                ui.label(RichText::new("No OLT -> ONU optical path connected yet. Cable OLT -> Splitter -> ONU using Connect.").color(p.warn));
+                crate::ui_kit::notice_banner(
+                    ui,
+                    p,
+                    "No OLT -> ONU optical path connected yet. Cable OLT -> Splitter -> ONU using Connect.",
+                    p.warn,
+                );
             } else {
                 egui::Grid::new("pon_status_tbl").striped(true).spacing([12.0, 6.0]).show(ui, |ui| {
                     ui.label(RichText::new("OLT -> ONU").strong());
@@ -1298,6 +1307,7 @@ fn render_pon_otdr_window(
     egui::Window::new("FTTH OTDR & VFL Optical Analyzer")
         .id(egui::Id::new("pro_pon_otdr_win"))
         .open(&mut open)
+        .collapsible(false)
         .default_size([620.0, 460.0])
         .resizable(true)
         .show(ctx, |ui| {
@@ -1346,7 +1356,12 @@ fn render_pon_otdr_window(
                 .and_then(|id| paths.iter().find(|pt| pt.onu_id == id))
                 .or_else(|| paths.first())
             else {
-                ui.label(RichText::new("Connect an FTTH OLT -> Splitter -> FTTH ONU with fiber cables to run an OTDR trace.").color(p.warn));
+                crate::ui_kit::notice_banner(
+                    ui,
+                    p,
+                    "Connect an FTTH OLT -> Splitter -> FTTH ONU with fiber cables to run an OTDR trace.",
+                    p.warn,
+                );
                 return;
             };
 
@@ -1571,7 +1586,7 @@ fn render_fiber_link_modal(
                     ))
                     .monospace()
                     .size(11.5)
-                    .color(p.info),
+                    .color(p.readable_accent(p.info)),
                 );
 
                 ui.add_space(10.0);
@@ -1639,6 +1654,7 @@ fn render_nmap_window(
     egui::Window::new(format!("Nmap Security Scanner — {src_name}"))
         .id(egui::Id::new("pro_nmap_win"))
         .open(&mut open)
+        .collapsible(false)
         .default_size([780.0, 500.0])
         .min_width(620.0)
         .resizable(true)
@@ -1676,7 +1692,12 @@ fn render_nmap_window(
                                 ui.set_min_width(ui.available_width());
                                 ui.label(RichText::new(pr.label).strong().size(12.0));
                                 ui.label(RichText::new(pr.explain).size(10.5).color(p.fg_dim));
-                                ui.label(RichText::new(format!("nmap {}", pr.options)).monospace().size(10.5).color(p.info));
+                                ui.label(
+                                    RichText::new(format!("nmap {}", pr.options))
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(p.readable_accent(p.info)),
+                                );
                             })
                             .response
                             .interact(Sense::click());
@@ -1743,11 +1764,22 @@ fn render_nmap_window(
                                 .corner_radius(CornerRadius::same(7))
                                 .inner_margin(Margin::symmetric(8, 5))
                                 .show(ui, |ui| {
-                                    ui.label(RichText::new(&h.label).monospace().strong().size(11.0).color(p.primary));
+                                    ui.label(
+                                        RichText::new(&h.label)
+                                            .monospace()
+                                            .strong()
+                                            .size(11.0)
+                                            .color(p.readable_accent(p.primary)),
+                                    );
                                     if h.open_ports.is_empty() {
-                                        ui.label(RichText::new("Host Up").size(10.0).color(p.accent));
+                                        ui.label(RichText::new("Host Up").size(10.0).color(p.readable_accent(p.accent)));
                                     } else {
-                                        ui.label(RichText::new(h.open_ports.join(" · ")).monospace().size(10.0).color(p.accent));
+                                        ui.label(
+                                            RichText::new(h.open_ports.join(" · "))
+                                                .monospace()
+                                                .size(10.0)
+                                                .color(p.readable_accent(p.accent)),
+                                        );
                                     }
                                 });
                         }
@@ -1792,8 +1824,7 @@ mod tests {
 
     #[test]
     fn rf_wall_attenuates_wifi_signal_realistically() {
-        let mut cfg = RfLabConfig::default();
-        cfg.enabled = true;
+        let mut cfg = RfLabConfig { enabled: true, ..Default::default() };
         let tx_rf = RfNodeConfig { radio_enabled: true, band: RfBand::Band5, tx_power_dbm: 20.0, ..Default::default() };
         let open_sig = compute_rf_signal_at_point(&cfg, Pos2::new(0.0, 0.0), &tx_rf, Pos2::new(200.0, 0.0), None);
 

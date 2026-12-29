@@ -3,7 +3,7 @@ use crate::canvas::{
     render_topology_canvas, render_topology_toolbar, zone_accent_color, CanvasAction,
     CanvasViewState,
 };
-use crate::docker_engine::{default_docker_profile_for, DockerRuntimeManager};
+use crate::docker_engine::{default_docker_profile_for, DockerLogSlot, DockerRuntimeManager};
 use crate::inspector::{render_inspector_panel, InspectorCtx};
 use crate::model::*;
 use crate::net_tools::{
@@ -86,6 +86,21 @@ struct ZoneModalState {
     color_idx: u8,
 }
 
+#[derive(Debug, Clone)]
+enum PendingConfirmAction {
+    DeleteNode {
+        node_id: u32,
+        name: String,
+        cables: usize,
+    },
+    WipeNode {
+        node_id: u32,
+        name: String,
+        is_real: bool,
+        is_docker: bool,
+    },
+}
+
 impl Default for ZoneModalState {
     fn default() -> Self {
         Self {
@@ -144,7 +159,7 @@ pub struct LabingApp {
     docker_logs_node_id: Option<u32>,
     docker_logs_text: String,
     docker_logs_loading: bool,
-    docker_logs_slot: std::sync::Arc<std::sync::Mutex<Option<(u32, Result<String, String>)>>>,
+    docker_logs_slot: DockerLogSlot,
 
     pub add_node_modal: AddNodeModalState,
     pub edit_engine_modal: EditEngineModalState,
@@ -154,6 +169,7 @@ pub struct LabingApp {
     pub quick_cfg_modal: QuickConfigModalState,
     pub rename_modal: RenameModalState,
     zone_modal: ZoneModalState,
+    pending_confirm: Option<PendingConfirmAction>,
     pub capture_win: CaptureWindowState,
 
     pub toast: Option<(String, f64)>,
@@ -231,6 +247,7 @@ impl LabingApp {
             quick_cfg_modal: QuickConfigModalState::default(),
             rename_modal: RenameModalState::default(),
             zone_modal: ZoneModalState::default(),
+            pending_confirm: None,
             capture_win: CaptureWindowState::default(),
             toast: None,
             sim_tick: 0,
@@ -278,7 +295,7 @@ impl LabingApp {
             .active_lab_id
             .as_ref()
             .and_then(|id| self.saved_labs.iter().position(|l| &l.id == id))
-            .or_else(|| if self.saved_labs.is_empty() { None } else { Some(0) });
+            .or(if self.saved_labs.is_empty() { None } else { Some(0) });
         self.snapshots = ws.snapshots;
         self.next_snap_id = ws.next_snap_id.max(1);
         self.theme = ws.theme;
@@ -580,9 +597,9 @@ impl LabingApp {
                             continue;
                         }
                         let st_arc = self.office_mgr.ensure_state(&n);
-                        if !self.office_panels.contains_key(&nid) {
+                        if let std::collections::hash_map::Entry::Vacant(e) = self.office_panels.entry(nid) {
                             if let Ok(st) = st_arc.lock() {
-                                self.office_panels.insert(nid, OfficePanelUiState::new(nid, &st));
+                                e.insert(OfficePanelUiState::new(nid, &st));
                             }
                         }
                     }
@@ -940,73 +957,33 @@ impl LabingApp {
                 }
                 CanvasAction::NodeWipe(nid) => {
                     let is_real = self.active_lab().map(|l| l.mode == LabMode::RealQemu).unwrap_or(false);
-                    let is_docker = self
-                        .active_lab()
-                        .and_then(|l| l.node(nid))
-                        .map(|n| n.is_docker_node())
-                        .unwrap_or(false);
-                    if is_real && is_docker {
-                        if let Some(lid) = self.active_lab().map(|l| l.id.clone()) {
-                            match self.docker.wipe_node_data(&lid, nid) {
-                                Ok(m) => {
-                                    if let Some(n) = self.active_lab_mut().and_then(|l| l.node_mut(nid)) {
-                                        n.state = NodeState::Stopped;
-                                    }
-                                    self.set_toast(m, now);
-                                }
-                                Err(e) => self.set_toast(e, now),
-                            }
-                        }
-                    } else if is_real {
-                        if let Some(lid) = self.active_lab().map(|l| l.id.clone()) {
-                            match self.qemu.wipe_node_disk(&lid, nid) {
-                                Ok(m) => {
-                                    if let Some(n) = self.active_lab_mut().and_then(|l| l.node_mut(nid)) {
-                                        n.state = NodeState::Stopped;
-                                    }
-                                    self.set_toast(m, now);
-                                }
-                                Err(e) => self.set_toast(e, now),
-                            }
-                        }
-                    } else if let Some(n) = self.active_lab_mut().and_then(|l| l.node_mut(nid)) {
-                        let nm = n.name.clone();
-                        for i in &mut n.interfaces {
-                            i.ip_cidr = None;
-                            i.enabled = true;
-                        }
-                        n.loopback_ip = None;
-                        n.static_routes.clear();
-                        n.default_gateway = None;
-                        n.ospf_enabled = false;
-                        self.workspace_dirty = true;
-                        self.set_toast(format!("Wiped configuration on {nm}"), now);
+                    if let Some(node) = self.active_lab().and_then(|l| l.node(nid)) {
+                        self.pending_confirm = Some(PendingConfirmAction::WipeNode {
+                            node_id: nid,
+                            name: node.name.clone(),
+                            is_real,
+                            is_docker: node.is_docker_node(),
+                        });
                     }
                 }
                 CanvasAction::DeleteNode(nid) => {
-                    let is_real = self.active_lab().map(|l| l.mode == LabMode::RealQemu).unwrap_or(false);
-                    if is_real {
-                        self.qemu.stop_node(nid, false);
-                    }
-                    self.office_mgr.remove_device(nid);
-                    self.office_panels.remove(&nid);
-                    let name = self
-                        .active_lab()
-                        .and_then(|l| l.node(nid))
-                        .map(|n| n.name.clone())
-                        .unwrap_or_default();
-                    if let Some(lab) = self.active_lab_mut() {
-                        lab.delete_node(nid);
-                    }
-                    if is_real {
-                        if let Some(lab) = self.active_lab() {
-                            self.qemu.sync_fabric(lab);
+                    if let Some(lab) = self.active_lab() {
+                        if let Some(node) = lab.node(nid) {
+                            let cables = lab
+                                .links
+                                .iter()
+                                .filter(|l| l.a_node == nid || l.b_node == nid)
+                                .count();
+                            self.pending_confirm = Some(PendingConfirmAction::DeleteNode {
+                                node_id: nid,
+                                name: node.name.clone(),
+                                cables,
+                            });
                         }
                     }
-                    self.consoles.retain(|c| c.node_id != nid);
-                    self.canvas_view.selected_node = None;
-                    self.workspace_dirty = true;
-                    self.set_toast(format!("Deleted {name}"), now);
+                }
+                CanvasAction::ToggleInspector => {
+                    self.inspector_open = !self.inspector_open;
                 }
                 CanvasAction::ToggleLinkUp(lid) => {
                     let is_real = self.active_lab().map(|l| l.mode == LabMode::RealQemu).unwrap_or(false);
@@ -1982,6 +1959,86 @@ impl LabingApp {
             });
     }
 
+    fn execute_wipe_node(&mut self, nid: u32, now: f64) {
+        let is_real = self.active_lab().map(|l| l.mode == LabMode::RealQemu).unwrap_or(false);
+        let is_docker = self
+            .active_lab()
+            .and_then(|l| l.node(nid))
+            .map(|n| n.is_docker_node())
+            .unwrap_or(false);
+        if is_real && is_docker {
+            if let Some(lid) = self.active_lab().map(|l| l.id.clone()) {
+                match self.docker.wipe_node_data(&lid, nid) {
+                    Ok(m) => {
+                        if let Some(n) = self.active_lab_mut().and_then(|l| l.node_mut(nid)) {
+                            n.state = NodeState::Stopped;
+                        }
+                        self.set_toast(m, now);
+                    }
+                    Err(e) => self.set_toast(e, now),
+                }
+            }
+        } else if is_real {
+            if let Some(lid) = self.active_lab().map(|l| l.id.clone()) {
+                match self.qemu.wipe_node_disk(&lid, nid) {
+                    Ok(m) => {
+                        if let Some(n) = self.active_lab_mut().and_then(|l| l.node_mut(nid)) {
+                            n.state = NodeState::Stopped;
+                        }
+                        self.set_toast(m, now);
+                    }
+                    Err(e) => self.set_toast(e, now),
+                }
+            }
+        } else if let Some(n) = self.active_lab_mut().and_then(|l| l.node_mut(nid)) {
+            let nm = n.name.clone();
+            for i in &mut n.interfaces {
+                i.ip_cidr = None;
+                i.enabled = true;
+            }
+            n.loopback_ip = None;
+            n.static_routes.clear();
+            n.default_gateway = None;
+            n.ospf_enabled = false;
+            self.workspace_dirty = true;
+            self.set_toast(format!("Wiped configuration on {nm}"), now);
+        }
+    }
+
+    fn execute_delete_node(&mut self, nid: u32, now: f64) {
+        let is_real = self.active_lab().map(|l| l.mode == LabMode::RealQemu).unwrap_or(false);
+        if self.wireshark.is_capturing(CaptureTarget::WifiAp(nid)) {
+            self.wireshark
+                .stop_capture(CaptureTarget::WifiAp(nid), &self.qemu.fabric);
+        }
+        if is_real {
+            self.qemu.stop_node(nid, false);
+            self.docker.stop_node(nid);
+        }
+        self.office_mgr.remove_device(nid);
+        self.office_panels.remove(&nid);
+        let name = self
+            .active_lab()
+            .and_then(|l| l.node(nid))
+            .map(|n| n.name.clone())
+            .unwrap_or_default();
+        if let Some(lab) = self.active_lab_mut() {
+            lab.delete_node(nid);
+        }
+        if let Some(lab) = self.active_lab() {
+            if is_real {
+                self.qemu.sync_fabric(lab);
+            }
+            self.wireshark.sync_wifi_links(lab, &self.qemu.fabric);
+        }
+        self.consoles.retain(|c| c.node_id != nid);
+        if self.canvas_view.selected_node == Some(nid) {
+            self.canvas_view.selected_node = None;
+        }
+        self.workspace_dirty = true;
+        self.set_toast(format!("Deleted {name}"), now);
+    }
+
     fn render_auxiliary_popups(&mut self, ctx: &egui::Context, p: &ThemePalette, now: f64) {
         // Ping result popup
         let mut close_ping = false;
@@ -2502,7 +2559,7 @@ impl LabingApp {
                                                 RichText::new("Fetching docker logs…")
                                                     .monospace()
                                                     .size(11.0)
-                                                    .color(p.info),
+                                                    .color(p.readable_accent(p.info)),
                                             );
                                         });
                                     } else {
@@ -2534,11 +2591,10 @@ impl LabingApp {
 
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
-                            if node.is_builtin_office() {
-                                if primary_button(ui, p, "Open Device Panel").clicked() {
+                            if node.is_builtin_office()
+                                && primary_button(ui, p, "Open Device Panel").clicked() {
                                     launch_office_panel = true;
                                 }
-                            }
                             if is_vm || is_docker {
                                 if is_desktop_pc {
                                     let d_lbl = if node.state == NodeState::Running {
@@ -2642,6 +2698,10 @@ impl LabingApp {
         // Rename Node modal
         if self.rename_modal.open {
             let mut open = true;
+            let mut submit_rename = false;
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                open = false;
+            }
             egui::Window::new("Rename Device")
                 .id(egui::Id::new("rename_node_modal"))
                 .open(&mut open)
@@ -2650,38 +2710,44 @@ impl LabingApp {
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
                     ui.label("New device label:");
-                    ui.add(egui::TextEdit::singleline(&mut self.rename_modal.new_name).desired_width(240.0));
+                    let resp = ui.add(egui::TextEdit::singleline(&mut self.rename_modal.new_name).desired_width(240.0));
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        submit_rename = true;
+                    }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if primary_button(ui, p, "Rename").clicked() {
-                            let new_n = self.rename_modal.new_name.trim().to_string();
-                            let rename_id = self.rename_modal.node_id;
-                            if !new_n.is_empty() {
-                                let dup = self
-                                    .active_lab()
-                                    .map(|l| {
-                                        l.nodes
-                                            .iter()
-                                            .any(|other| other.id != rename_id && other.name.eq_ignore_ascii_case(&new_n))
-                                    })
-                                    .unwrap_or(false);
-                                if dup {
-                                    self.set_toast(format!("Another device is already named '{new_n}'"), now);
-                                } else {
-                                    if let Some(n) = self.active_lab_mut().and_then(|l| l.node_mut(rename_id)) {
-                                        n.name = new_n.clone();
-                                    }
-                                    self.workspace_dirty = true;
-                                    self.set_toast(format!("Renamed device to {new_n}"), now);
-                                    self.rename_modal.open = false;
-                                }
-                            }
+                            submit_rename = true;
                         }
                         if ui.button("Cancel").clicked() {
                             self.rename_modal.open = false;
                         }
                     });
                 });
+            if submit_rename {
+                let new_n = self.rename_modal.new_name.trim().to_string();
+                let rename_id = self.rename_modal.node_id;
+                if !new_n.is_empty() {
+                    let dup = self
+                        .active_lab()
+                        .map(|l| {
+                            l.nodes
+                                .iter()
+                                .any(|other| other.id != rename_id && other.name.eq_ignore_ascii_case(&new_n))
+                        })
+                        .unwrap_or(false);
+                    if dup {
+                        self.set_toast(format!("Another device is already named '{new_n}'"), now);
+                    } else {
+                        if let Some(n) = self.active_lab_mut().and_then(|l| l.node_mut(rename_id)) {
+                            n.name = new_n.clone();
+                        }
+                        self.workspace_dirty = true;
+                        self.set_toast(format!("Renamed device to {new_n}"), now);
+                        self.rename_modal.open = false;
+                    }
+                }
+            }
             if !open {
                 self.rename_modal.open = false;
             }
@@ -2690,6 +2756,10 @@ impl LabingApp {
         // New Lab modal
         if self.new_lab_modal.open {
             let mut open = true;
+            let mut submit_new_lab = false;
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                open = false;
+            }
             egui::Window::new("Create New Lab")
                 .id(egui::Id::new("new_lab_modal"))
                 .open(&mut open)
@@ -2711,47 +2781,56 @@ impl LabingApp {
                     );
                     ui.add_space(10.0);
                     ui.label(RichText::new("Lab Name").size(12.0).color(p.fg_muted));
-                    ui.add(
+                    let name_resp = ui.add(
                         egui::TextEdit::singleline(&mut self.new_lab_modal.name)
                             .hint_text("e.g. My RouterOS OSPF Lab")
                             .desired_width(360.0),
                     );
+                    if name_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        submit_new_lab = true;
+                    }
                     ui.add_space(8.0);
                     ui.label(RichText::new("Description (optional)").size(12.0).color(p.fg_muted));
-                    ui.add(
+                    let desc_resp = ui.add(
                         egui::TextEdit::singleline(&mut self.new_lab_modal.description)
                             .hint_text("What this topology practices")
                             .desired_width(360.0),
                     );
+                    if desc_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        submit_new_lab = true;
+                    }
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if primary_button(ui, p, "Create & Open").clicked() {
-                            let name = self.new_lab_modal.name.trim().to_string();
-                            if !name.is_empty() {
-                                self.reset_lab_runtime_state(true);
-                                let id = unique_lab_id(&self.saved_labs, "lab");
-                                let mut new_lab = Lab::empty(
-                                    id,
-                                    name.clone(),
-                                    self.new_lab_modal.description.trim().to_string(),
-                                );
-                                new_lab.mode = self.new_lab_modal.mode;
-                                new_lab.running = self.new_lab_modal.mode == LabMode::Simulation;
-                                self.saved_labs.push(new_lab);
-                                self.active_lab_idx = Some(self.saved_labs.len() - 1);
-                                self.preferred_mode = self.new_lab_modal.mode;
-                                self.page = Page::Topology;
-                                self.canvas_view.needs_fit = true;
-                                self.new_lab_modal.open = false;
-                                self.workspace_dirty = true;
-                                self.set_toast(format!("Created clean lab '{name}'"), now);
-                            }
+                            submit_new_lab = true;
                         }
                         if ui.button("Cancel").clicked() {
                             self.new_lab_modal.open = false;
                         }
                     });
                 });
+            if submit_new_lab {
+                let name = self.new_lab_modal.name.trim().to_string();
+                if !name.is_empty() {
+                    self.reset_lab_runtime_state(true);
+                    let id = unique_lab_id(&self.saved_labs, "lab");
+                    let mut new_lab = Lab::empty(
+                        id,
+                        name.clone(),
+                        self.new_lab_modal.description.trim().to_string(),
+                    );
+                    new_lab.mode = self.new_lab_modal.mode;
+                    new_lab.running = self.new_lab_modal.mode == LabMode::Simulation;
+                    self.saved_labs.push(new_lab);
+                    self.active_lab_idx = Some(self.saved_labs.len() - 1);
+                    self.preferred_mode = self.new_lab_modal.mode;
+                    self.page = Page::Topology;
+                    self.canvas_view.needs_fit = true;
+                    self.new_lab_modal.open = false;
+                    self.workspace_dirty = true;
+                    self.set_toast(format!("Created clean lab '{name}'"), now);
+                }
+            }
             if !open {
                 self.new_lab_modal.open = false;
             }
@@ -2832,6 +2911,10 @@ impl LabingApp {
         // Add / Edit Room Zone Modal
         if self.zone_modal.open {
             let mut open = true;
+            let mut submit_zone = false;
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                open = false;
+            }
             let is_edit = self.zone_modal.editing_zone_id.is_some();
             egui::Window::new(if is_edit { "Edit Room / Network Zone" } else { "Add Room / Network Zone" })
                 .id(egui::Id::new("canvas_zone_modal"))
@@ -2842,7 +2925,10 @@ impl LabingApp {
                 .show(ctx, |ui| {
                     ui.set_min_width(340.0);
                     ui.label("Room / Zone Name:");
-                    ui.add(egui::TextEdit::singleline(&mut self.zone_modal.label).desired_width(310.0));
+                    let zresp = ui.add(egui::TextEdit::singleline(&mut self.zone_modal.label).desired_width(310.0));
+                    if zresp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        submit_zone = true;
+                    }
                     ui.add_space(6.0);
                     ui.label(RichText::new("Quick Presets:").size(11.0).color(p.fg_dim));
                     ui.horizontal_wrapped(|ui| {
@@ -2880,32 +2966,100 @@ impl LabingApp {
                     ui.horizontal(|ui| {
                         let btn_lbl = if is_edit { "Save Zone" } else { "+ Add Zone" };
                         if primary_button(ui, p, btn_lbl).clicked() {
-                            let lbl = self.zone_modal.label.trim().to_string();
-                            if !lbl.is_empty() {
-                                let cidx = self.zone_modal.color_idx;
-                                if let Some(zid) = self.zone_modal.editing_zone_id {
-                                    if let Some(z) = self.active_lab_mut().and_then(|l| l.zone_mut(zid)) {
-                                        z.label = lbl.clone();
-                                        z.color_idx = cidx;
-                                    }
-                                    self.workspace_dirty = true;
-                                    self.set_toast(format!("Updated zone '{lbl}'"), now);
-                                } else if let Some(lab) = self.active_lab_mut() {
-                                    let offset = (lab.zones.len() as f32) * 35.0;
-                                    lab.add_zone(lbl.clone(), 80.0 + offset, 70.0 + offset, 360.0, 220.0, cidx);
-                                    self.workspace_dirty = true;
-                                    self.set_toast(format!("Added zone '{lbl}' — drag header to move, corner to resize"), now);
-                                }
-                                self.zone_modal.open = false;
-                            }
+                            submit_zone = true;
                         }
                         if ui.button("Cancel").clicked() {
                             self.zone_modal.open = false;
                         }
                     });
                 });
+            if submit_zone {
+                let lbl = self.zone_modal.label.trim().to_string();
+                if !lbl.is_empty() {
+                    let cidx = self.zone_modal.color_idx;
+                    if let Some(zid) = self.zone_modal.editing_zone_id {
+                        if let Some(z) = self.active_lab_mut().and_then(|l| l.zone_mut(zid)) {
+                            z.label = lbl.clone();
+                            z.color_idx = cidx;
+                        }
+                        self.workspace_dirty = true;
+                        self.set_toast(format!("Updated zone '{lbl}'"), now);
+                    } else if let Some(lab) = self.active_lab_mut() {
+                        let offset = (lab.zones.len() as f32) * 35.0;
+                        lab.add_zone(lbl.clone(), 80.0 + offset, 70.0 + offset, 360.0, 220.0, cidx);
+                        self.workspace_dirty = true;
+                        self.set_toast(format!("Added zone '{lbl}' — drag header to move, corner to resize"), now);
+                    }
+                    self.zone_modal.open = false;
+                }
+            }
             if !open {
                 self.zone_modal.open = false;
+            }
+        }
+
+        // Destructive action confirmation dialog (Delete Device / Wipe Disk or Config)
+        if let Some(pending) = self.pending_confirm.clone() {
+            let mut open = true;
+            let mut confirmed = false;
+            let mut cancelled = false;
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                cancelled = true;
+            }
+            if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+                confirmed = true;
+            }
+            let (title, body, cta) = match &pending {
+                PendingConfirmAction::DeleteNode { name, cables, .. } => {
+                    let cable_note = if *cables == 0 {
+                        "This device has no connected cables.".to_string()
+                    } else {
+                        format!("This will also remove {cables} connected cable(s) and stop any active VM/container.")
+                    };
+                    (
+                        format!("Delete Device — {name}"),
+                        format!("Remove '{name}' from this lab? {cable_note}"),
+                        "Delete Device",
+                    )
+                }
+                PendingConfirmAction::WipeNode { name, is_real, is_docker, .. } => {
+                    let detail = if *is_real && *is_docker {
+                        format!("Reset all persistent container storage on '{name}' back to a clean image?")
+                    } else if *is_real {
+                        format!("Reset the QEMU overlay disk on '{name}' back to a fresh factory boot?")
+                    } else {
+                        format!("Clear all IP addresses, routes, and OSPF settings on '{name}'?")
+                    };
+                    (format!("Confirm Reset — {name}"), detail, "Reset Now")
+                }
+            };
+            egui::Window::new(title)
+                .id(egui::Id::new("labing_confirm_modal"))
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_min_width(360.0);
+                    notice_banner(ui, p, &body, p.danger);
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if crate::theme::danger_button(ui, p, cta).clicked() {
+                            confirmed = true;
+                        }
+                        if subtle_button(ui, p, "Cancel", false).clicked() {
+                            cancelled = true;
+                        }
+                    });
+                });
+            if confirmed {
+                self.pending_confirm = None;
+                match pending {
+                    PendingConfirmAction::DeleteNode { node_id, .. } => self.execute_delete_node(node_id, now),
+                    PendingConfirmAction::WipeNode { node_id, .. } => self.execute_wipe_node(node_id, now),
+                }
+            } else if cancelled || !open {
+                self.pending_confirm = None;
             }
         }
 

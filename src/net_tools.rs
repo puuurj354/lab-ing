@@ -765,7 +765,7 @@ impl ChaosFailoverState {
     }
 
     pub fn heal_all(&mut self, lab: &mut Lab) -> usize {
-        let faults: Vec<ActiveChaosFault> = self.active_faults.drain(..).collect();
+        let faults: Vec<ActiveChaosFault> = std::mem::take(&mut self.active_faults);
         let count = faults.len();
         for f in faults {
             if let Some(link) = lab.link_mut(f.link_id) {
@@ -1482,7 +1482,7 @@ pub fn render_chaos_failover_window(
                                     })
                                     .unwrap_or_else(|| "Select cable…".to_string())
                             };
-                            let cur_link_txt = st.target_link_id.map(&link_label).unwrap_or_else(|| "Select cable…".to_string());
+                            let cur_link_txt = st.target_link_id.map(link_label).unwrap_or_else(|| "Select cable…".to_string());
 
                             ui.horizontal_wrapped(|ui| {
                                 ui.label("Target Cable:");
@@ -1871,10 +1871,12 @@ mod tests {
         let _l43 = lab.add_link(r4, "ether2".into(), r3, "ether2".into()).unwrap();
         lab.start_all();
 
-        let mut chaos = ChaosFailoverState::default();
-        chaos.probe_src_node_id = Some(r1);
-        chaos.probe_dst_node_id = Some(r3);
-        chaos.probe_running = true;
+        let mut chaos = ChaosFailoverState {
+            probe_src_node_id: Some(r1),
+            probe_dst_node_id: Some(r3),
+            probe_running: true,
+            ..Default::default()
+        };
 
         // Baseline probe before fault
         chaos.tick(&mut lab, 1.0);

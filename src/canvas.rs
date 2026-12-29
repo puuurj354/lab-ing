@@ -83,6 +83,7 @@ pub enum CanvasAction {
     CreateLink { a_node: u32, a_port: String, b_node: u32, b_port: String },
     SelectNode(u32),
     SelectLink(u32),
+    ToggleInspector,
     ToggleLabPower,
     TakeSnapshot,
     MarkWorkspaceDirty,
@@ -188,6 +189,7 @@ impl CanvasViewState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_topology_toolbar(
     ui: &mut egui::Ui,
     p: &ThemePalette,
@@ -519,6 +521,46 @@ pub fn render_topology_canvas(
         pro.rf_wall_start_world = None;
     }
 
+    // Power-user canvas shortcuts (only when no text box has keyboard focus)
+    if !ui.ctx().wants_keyboard_input() {
+        let (k_fit, k_reset_zoom, k_connect, k_insp, k_del) = ui.input(|i| {
+            let no_mods = !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command;
+            (
+                no_mods && i.key_pressed(egui::Key::F),
+                no_mods && i.key_pressed(egui::Key::Num0),
+                no_mods && i.key_pressed(egui::Key::C),
+                no_mods && i.key_pressed(egui::Key::I),
+                i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace),
+            )
+        });
+        if k_fit {
+            view.needs_fit = true;
+        }
+        if k_reset_zoom {
+            view.zoom = 1.0;
+        }
+        if k_connect {
+            view.tool = if matches!(view.tool, CanvasTool::Connect { .. }) {
+                CanvasTool::Select
+            } else {
+                CanvasTool::Connect {
+                    first: None,
+                    picking_port_for: None,
+                }
+            };
+        }
+        if k_insp {
+            actions.push(CanvasAction::ToggleInspector);
+        }
+        if k_del {
+            if let Some(nid) = view.selected_node {
+                actions.push(CanvasAction::DeleteNode(nid));
+            } else if let Some(lid) = view.selected_link {
+                actions.push(CanvasAction::DeleteLink(lid));
+            }
+        }
+    }
+
     // Zoom with scroll wheel centered on pointer
     if response.hovered() {
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
@@ -548,7 +590,7 @@ pub fn render_topology_canvas(
         let idx = *pair_counts.get(&pair).unwrap_or(&0);
         pair_counts.insert(pair, idx + 1);
         let sign = if idx % 2 == 0 { 1.0 } else { -1.0 };
-        let mag = ((idx + 1) / 2) as f32 * 18.0;
+        let mag = idx.div_ceil(2) as f32 * 18.0;
         link_offsets.insert(l.id, if idx == 0 { 0.0 } else { sign * mag });
     }
 
@@ -1200,7 +1242,8 @@ pub fn render_topology_canvas(
 
     if let Some(banner) = mode_banner {
         let banner_pos = rect.min + Vec2::new(14.0, 14.0);
-        let galley = painter.layout_no_wrap(banner, FontId::proportional(12.0), p.primary);
+        let accent_fg = p.readable_accent(p.primary);
+        let galley = painter.layout_no_wrap(banner, FontId::proportional(12.0), accent_fg);
         let pill = Rect::from_min_size(banner_pos, galley.size() + Vec2::new(20.0, 10.0));
         painter.rect(
             pill,
@@ -1209,15 +1252,15 @@ pub fn render_topology_canvas(
             Stroke::new(1.2_f32, p.primary),
             egui::StrokeKind::Middle,
         );
-        painter.galley(banner_pos + Vec2::new(10.0, 5.0), galley, p.primary);
+        painter.galley(banner_pos + Vec2::new(10.0, 5.0), galley, accent_fg);
     }
 
-    // 10. Bottom-right canvas status pill
+    // 10. Bottom-right canvas status & shortcut hint pill
     let legend_pos = Pos2::new(rect.max.x - 14.0, rect.max.y - 14.0);
     let dev_word = if lab.nodes.len() == 1 { "device" } else { "devices" };
     let lnk_word = if lab.links.len() == 1 { "cable" } else { "cables" };
     let legend_text = format!(
-        "{} {dev_word} · {} {lnk_word} · Double-click to open · Right-click for menu",
+        "{} {dev_word} · {} {lnk_word} · F Fit · C Connect · I Inspector · Del Remove",
         lab.nodes.len(),
         lab.links.len()
     );
@@ -1602,12 +1645,11 @@ pub fn render_topology_canvas(
                                             close_menu = true;
                                         }
                                     }
-                                    if !node.kind.is_l2_transparent() && node.kind != NodeKind::Internet {
-                                        if ctx_menu_item(ui, p, CtxIcon::Capture, "Nmap Security Scanner…", false) {
+                                    if !node.kind.is_l2_transparent() && node.kind != NodeKind::Internet
+                                        && ctx_menu_item(ui, p, CtxIcon::Capture, "Nmap Security Scanner…", false) {
                                             actions.push(CanvasAction::OpenNmap(Some(node_id)));
                                             close_menu = true;
                                         }
-                                    }
                                     ui.separator();
                                     if ctx_menu_item(ui, p, CtxIcon::Trash, "Delete Device", true) {
                                         actions.push(CanvasAction::DeleteNode(node_id));

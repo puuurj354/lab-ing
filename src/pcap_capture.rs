@@ -844,7 +844,7 @@ mod tests {
             ),
         };
         let tmp = std::env::temp_dir().join(format!("labing-test-pcap-{}.pcap", std::process::id()));
-        let count = write_pcap_file(&tmp, LINKTYPE_ETHERNET, &[pkt.clone()]).expect("write pcap");
+        let count = write_pcap_file(&tmp, LINKTYPE_ETHERNET, std::slice::from_ref(&pkt)).expect("write pcap");
         assert_eq!(count, 1);
         let bytes = fs::read(&tmp).expect("read pcap");
         assert_eq!(bytes.len(), 24 + 16 + pkt.data.len());
