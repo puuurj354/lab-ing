@@ -308,10 +308,18 @@ impl Default for LinkImpairModalState {
     }
 }
 
+pub struct QuickConfigPortRow {
+    pub port: String,
+    pub ip: String,
+    pub vlan: String,
+    pub tagged: bool,
+    pub enabled: bool,
+}
+
 pub struct QuickConfigModalState {
     pub open: bool,
     pub node_id: u32,
-    pub port_ips: Vec<(String, String, String, bool)>, // (port_name, ip_cidr, vlan_id, enabled)
+    pub port_ips: Vec<QuickConfigPortRow>,
     pub loopback: String,
     pub default_gw: String,
     pub ospf_enabled: bool,
@@ -3975,30 +3983,33 @@ pub fn render_quick_config_modal(
         .resizable(true)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
-            ui.set_min_width(470.0);
+            ui.set_min_width(540.0);
             ui.label(RichText::new("INTERFACES").size(11.0).strong().color(p.fg_dim));
             ui.separator();
-            egui::Grid::new("qcfg_ifs").num_columns(4).spacing([10.0, 6.0]).show(ui, |ui| {
+            egui::Grid::new("qcfg_ifs").num_columns(5).spacing([10.0, 6.0]).show(ui, |ui| {
                 ui.label(RichText::new("PORT").size(10.0).strong().color(p.fg_dim));
                 ui.label(RichText::new("IP / CIDR").size(10.0).strong().color(p.fg_dim));
                 ui.label(RichText::new("VLAN").size(10.0).strong().color(p.fg_dim));
+                ui.label(RichText::new("MODE").size(10.0).strong().color(p.fg_dim));
                 ui.label(RichText::new("LINK").size(10.0).strong().color(p.fg_dim));
                 ui.end_row();
-                for (port, ip, vlan, en) in &mut modal.port_ips {
-                    ui.label(RichText::new(port.as_str()).monospace().strong());
+                for row in &mut modal.port_ips {
+                    ui.label(RichText::new(row.port.as_str()).monospace().strong());
                     ui.add(
-                        egui::TextEdit::singleline(ip)
+                        egui::TextEdit::singleline(&mut row.ip)
                             .font(egui::TextStyle::Monospace)
                             .hint_text("e.g. 10.10.0.1/30")
-                            .desired_width(175.0),
+                            .desired_width(170.0),
                     );
                     ui.add(
-                        egui::TextEdit::singleline(vlan)
+                        egui::TextEdit::singleline(&mut row.vlan)
                             .font(egui::TextStyle::Monospace)
                             .hint_text("none")
-                            .desired_width(58.0),
+                            .desired_width(56.0),
                     );
-                    ui.checkbox(en, "UP");
+                    ui.checkbox(&mut row.tagged, "Trunk")
+                        .on_hover_text("Checked = 802.1Q Tagged/Trunk port (empty VLAN carries all VLANs). Unchecked = Access port.");
+                    ui.checkbox(&mut row.enabled, "UP");
                     ui.end_row();
                 }
             });
@@ -4047,19 +4058,19 @@ pub fn render_quick_config_modal(
                 if primary_button(ui, p, "Save Changes").clicked() {
                     let mut bad = None;
                     let mut parsed_vlans: Vec<Option<u16>> = Vec::with_capacity(modal.port_ips.len());
-                    for (port, ip, vlan, _) in &modal.port_ips {
-                        if !ip.trim().is_empty() && Ipv4Cidr::parse(ip).is_none() {
-                            bad = Some(format!("Invalid IPv4/CIDR on {port}: '{ip}'"));
+                    for row in &modal.port_ips {
+                        if !row.ip.trim().is_empty() && Ipv4Cidr::parse(&row.ip).is_none() {
+                            bad = Some(format!("Invalid IPv4/CIDR on {}: '{}'", row.port, row.ip));
                             break;
                         }
-                        let v_trim = vlan.trim();
+                        let v_trim = row.vlan.trim();
                         if v_trim.is_empty() {
                             parsed_vlans.push(None);
                         } else {
                             match v_trim.parse::<u16>() {
                                 Ok(v) if (1..=4094).contains(&v) => parsed_vlans.push(Some(v)),
                                 _ => {
-                                    bad = Some(format!("Invalid VLAN ID on {port}: '{v_trim}' (use 1-4094)"));
+                                    bad = Some(format!("Invalid VLAN ID on {}: '{}' (use 1-4094)", row.port, v_trim));
                                     break;
                                 }
                             }
@@ -4074,11 +4085,16 @@ pub fn render_quick_config_modal(
                     if let Some(msg) = bad {
                         modal.error = Some(msg);
                     } else if let Some(n) = lab.node_mut(modal.node_id) {
-                        for ((port, ip, _, en), vid) in modal.port_ips.iter().zip(parsed_vlans) {
-                            if let Some(iface) = n.interface_mut(port) {
-                                iface.ip_cidr = if ip.trim().is_empty() { None } else { Some(ip.trim().to_string()) };
+                        for (row, vid) in modal.port_ips.iter().zip(parsed_vlans) {
+                            if let Some(iface) = n.interface_mut(&row.port) {
+                                iface.ip_cidr = if row.ip.trim().is_empty() {
+                                    None
+                                } else {
+                                    Some(row.ip.trim().to_string())
+                                };
                                 iface.vlan_id = vid;
-                                iface.enabled = *en;
+                                iface.vlan_tagged = row.tagged;
+                                iface.enabled = row.enabled;
                             }
                         }
                         n.default_gateway = if modal.default_gw.trim().is_empty() {

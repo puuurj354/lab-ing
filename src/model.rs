@@ -678,6 +678,8 @@ pub struct Node {
     pub default_gateway: Option<String>,
     pub ospf_enabled: bool,
     pub ospf_area: String,
+    /// Reserved for future BGP multi-AS simulation (not yet active in the sim engine).
+    #[serde(default)]
     pub bgp_as: Option<u32>,
     pub nat_masquerade: bool,
     pub dhcp_server: bool,

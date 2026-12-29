@@ -69,20 +69,94 @@ pub fn rf_wall_color(mat: RfWallMaterial) -> Color32 {
     }
 }
 
-fn orient(px: f32, py: f32, qx: f32, qy: f32, rx: f32, ry: f32) -> i8 {
-    let v = (qx - px) * (ry - py) - (qy - py) * (rx - px);
-    if v > 1e-5 {
-        1
-    } else if v < -1e-5 {
-        -1
+/// Returns the intersection parameter `t` in `[0.0, 1.0]` along segment `a -> b` when it crosses
+/// segment `c -> d`, or `None` if parallel/non-intersecting.
+fn segment_intersection_t(a: Pos2, b: Pos2, c: Pos2, d: Pos2) -> Option<f32> {
+    let r = b - a;
+    let s = d - c;
+    let denom = r.x * s.y - r.y * s.x;
+    if denom.abs() < 1e-6 {
+        return None;
+    }
+    let ca = c - a;
+    let t = (ca.x * s.y - ca.y * s.x) / denom;
+    let u = (ca.x * r.y - ca.y * r.x) / denom;
+    if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
+        Some(t)
     } else {
-        0
+        None
     }
 }
 
-pub fn segments_cross(a: Pos2, b: Pos2, c: Pos2, d: Pos2) -> bool {
-    orient(a.x, a.y, b.x, b.y, c.x, c.y) != orient(a.x, a.y, b.x, b.y, d.x, d.y)
-        && orient(c.x, c.y, d.x, d.y, a.x, a.y) != orient(c.x, c.y, d.x, d.y, b.x, b.y)
+/// Returns whether an RF wall on `w.floor` intersects a 3D radio ray between
+/// `(tx_pos, tx_floor)` and `(rx_pos, rx_floor)`.
+/// Walls on floors outside `[min(tx_floor, rx_floor), max(tx_floor, rx_floor)]` never attenuate.
+fn wall_blocks_ray(w: &RfWall, tx_pos: Pos2, tx_floor: u8, rx_pos: Pos2, rx_floor: u8) -> bool {
+    let lo = tx_floor.min(rx_floor);
+    let hi = tx_floor.max(rx_floor);
+    if w.floor < lo || w.floor > hi {
+        return false;
+    }
+    let Some(t) = segment_intersection_t(tx_pos, rx_pos, Pos2::new(w.x1, w.y1), Pos2::new(w.x2, w.y2)) else {
+        return false;
+    };
+    if lo == hi {
+        return true;
+    }
+    let spans = (hi - lo + 1) as f32;
+    let step = if tx_floor < rx_floor {
+        w.floor - lo
+    } else {
+        hi - w.floor
+    } as f32;
+    let u_lo = step / spans;
+    let u_hi = (step + 1.0) / spans;
+    t >= u_lo && t <= u_hi
+}
+
+/// Recomputes SNR, range status, and highest sustainable 802.11 MCS rate on a link budget.
+fn refresh_budget_mcs(budget: &mut RfLinkBudget, band: RfBand) {
+    budget.snr_db = budget.dbm - band.noise_floor_dbm();
+    budget.in_range = budget.dbm >= -92.0 && budget.snr_db >= 5.0;
+    budget.mcs_mbps = 0.0;
+    budget.mcs_label = None;
+    if budget.in_range {
+        for &(min_snr, idx, mbps) in MCS_TABLE {
+            if budget.snr_db >= min_snr {
+                budget.mcs_mbps = mbps;
+                budget.mcs_label = Some(format!("MCS {idx} · {mbps:.1} Mbps"));
+            }
+        }
+    }
+}
+
+/// Applies 3D vertical distance and reinforced-concrete floor slab attenuation when `tx_floor != rx_floor`.
+fn apply_inter_floor_attenuation(
+    rf_cfg: &RfLabConfig,
+    band: RfBand,
+    tx_floor: u8,
+    rx_floor: u8,
+    budget: &mut RfLinkBudget,
+) {
+    let floor_diff = (tx_floor as i16 - rx_floor as i16).unsigned_abs();
+    if floor_diff == 0 {
+        return;
+    }
+    let vert_m = (floor_diff as f32) * 3.5;
+    let dist_3d = (budget.distance_m * budget.distance_m + vert_m * vert_m).sqrt();
+    let slab_db_per_floor = match band {
+        RfBand::Band24 => 14.0_f32,
+        RfBand::Band5 => 18.0_f32,
+        RfBand::Band6 => 22.0_f32,
+    };
+    let slab_loss = (floor_diff as f32) * slab_db_per_floor;
+    let extra_dist_loss =
+        (10.0 * rf_cfg.path_loss_exp * (dist_3d.max(1.0) / budget.distance_m.max(1.0)).log10()).max(0.0);
+    budget.distance_m = dist_3d;
+    budget.wall_loss_db += slab_loss;
+    budget.walls_crossed += floor_diff as usize;
+    budget.dbm = (budget.dbm - slab_loss - extra_dist_loss).clamp(-115.0, -20.0);
+    refresh_budget_mcs(budget, band);
 }
 
 fn bearing_deg(a: Pos2, b: Pos2) -> f32 {
@@ -99,12 +173,27 @@ fn antenna_gain_toward(rf: &RfNodeConfig, bearing: f32) -> f32 {
     rf.gain_dbi - pen
 }
 
+#[cfg(test)]
 pub fn compute_rf_signal_at_point(
     rf_cfg: &RfLabConfig,
     tx_pos: Pos2,
     tx_rf: &RfNodeConfig,
     rx_pos: Pos2,
     rx_rf: Option<&RfNodeConfig>,
+) -> RfLinkBudget {
+    compute_rf_signal_between_floors(rf_cfg, tx_pos, tx_rf, 0, rx_pos, rx_rf, 0)
+}
+
+/// Computes full 3D RF link budget between `(tx_pos, tx_floor)` and `(rx_pos, rx_floor)`,
+/// counting only RF obstacle walls intersecting the ray on traversed floors plus inter-floor slab loss.
+pub fn compute_rf_signal_between_floors(
+    rf_cfg: &RfLabConfig,
+    tx_pos: Pos2,
+    tx_rf: &RfNodeConfig,
+    tx_floor: u8,
+    rx_pos: Pos2,
+    rx_rf: Option<&RfNodeConfig>,
+    rx_floor: u8,
 ) -> RfLinkBudget {
     let band = tx_rf.band;
     let dx = rx_pos.x - tx_pos.x;
@@ -117,7 +206,7 @@ pub fn compute_rf_signal_at_point(
     let mut wall_loss = 0.0_f32;
     let mut walls_crossed = 0usize;
     for w in &rf_cfg.walls {
-        if segments_cross(tx_pos, rx_pos, Pos2::new(w.x1, w.y1), Pos2::new(w.x2, w.y2)) {
+        if wall_blocks_ray(w, tx_pos, tx_floor, rx_pos, rx_floor) {
             wall_loss += w.material.loss_db(band);
             walls_crossed += 1;
         }
@@ -133,21 +222,7 @@ pub fn compute_rf_signal_at_point(
 
     let system_loss = 2.0_f32;
     let dbm = (tx_rf.tx_power_dbm + tx_gain + rx_gain - pl - wall_loss - system_loss).clamp(-115.0, -20.0);
-    let snr = dbm - band.noise_floor_dbm();
-    let in_range = dbm >= -92.0 && snr >= 5.0;
-
-    let mut mcs_label = None;
-    let mut mcs_mbps = 0.0_f32;
-    if in_range {
-        for &(min_snr, idx, mbps) in MCS_TABLE {
-            if snr >= min_snr {
-                mcs_mbps = mbps;
-                mcs_label = Some(format!("MCS {idx} · {mbps:.1} Mbps"));
-            }
-        }
-    }
-
-    RfLinkBudget {
+    let mut budget = RfLinkBudget {
         dbm,
         distance_m: dist_m,
         path_loss_db: pl,
@@ -155,11 +230,14 @@ pub fn compute_rf_signal_at_point(
         walls_crossed,
         tx_gain_db: tx_gain,
         rx_gain_db: rx_gain,
-        snr_db: snr,
-        mcs_mbps,
-        mcs_label,
-        in_range,
-    }
+        snr_db: 0.0,
+        mcs_mbps: 0.0,
+        mcs_label: None,
+        in_range: false,
+    };
+    refresh_budget_mcs(&mut budget, band);
+    apply_inter_floor_attenuation(rf_cfg, band, tx_floor, rx_floor, &mut budget);
+    budget
 }
 
 /// Computes the live effective bandwidth, delay, jitter, and packet loss of `link`,
@@ -213,38 +291,15 @@ pub fn effective_link_physics(lab: &Lab, link: &Link) -> EffectiveLinkPhysics {
     let tx_pos = Pos2::new(tx.x + NODE_W * 0.5, tx.y + NODE_H * 0.5);
     let rx_pos = Pos2::new(rx.x + NODE_W * 0.5, rx.y + NODE_H * 0.5);
     let rx_rf = if rx.rf.radio_enabled { Some(&rx.rf) } else { None };
-    let mut budget = compute_rf_signal_at_point(&lab.rf_cfg, tx_pos, &tx.rf, rx_pos, rx_rf);
-
-    // Inter-floor vertical distance & reinforced concrete floor slab attenuation (3D building physics!)
-    let floor_diff = (tx.floor as i16 - rx.floor as i16).unsigned_abs();
-    if floor_diff > 0 {
-        let vert_m = (floor_diff as f32) * 3.5;
-        let dist_3d = (budget.distance_m * budget.distance_m + vert_m * vert_m).sqrt();
-        let slab_db_per_floor = match tx.rf.band {
-            RfBand::Band24 => 14.0_f32,
-            RfBand::Band5 => 18.0_f32,
-            RfBand::Band6 => 22.0_f32,
-        };
-        let slab_loss = (floor_diff as f32) * slab_db_per_floor;
-        let extra_dist_loss =
-            (10.0 * lab.rf_cfg.path_loss_exp * (dist_3d.max(1.0) / budget.distance_m.max(1.0)).log10()).max(0.0);
-        budget.distance_m = dist_3d;
-        budget.wall_loss_db += slab_loss;
-        budget.walls_crossed += floor_diff as usize;
-        budget.dbm = (budget.dbm - slab_loss - extra_dist_loss).clamp(-115.0, -20.0);
-        budget.snr_db = budget.dbm - tx.rf.band.noise_floor_dbm();
-        budget.in_range = budget.dbm >= -92.0 && budget.snr_db >= 5.0;
-        budget.mcs_mbps = 0.0;
-        budget.mcs_label = None;
-        if budget.in_range {
-            for &(min_snr, idx, mbps) in MCS_TABLE {
-                if budget.snr_db >= min_snr {
-                    budget.mcs_mbps = mbps;
-                    budget.mcs_label = Some(format!("MCS {idx} · {mbps:.1} Mbps"));
-                }
-            }
-        }
-    }
+    let budget = compute_rf_signal_between_floors(
+        &lab.rf_cfg,
+        tx_pos,
+        &tx.rf,
+        tx.floor,
+        rx_pos,
+        rx_rf,
+        rx.floor,
+    );
 
     if !budget.in_range || budget.mcs_mbps <= 0.0 {
         return EffectiveLinkPhysics {
@@ -1231,7 +1286,15 @@ fn render_rf_antenna_window(
                             continue;
                         }
                         let op = Pos2::new(other.x + NODE_W * 0.5, other.y + NODE_H * 0.5);
-                        let b = compute_rf_signal_at_point(&lab.rf_cfg, my_pos, &me.rf, op, Some(&other.rf));
+                        let b = compute_rf_signal_between_floors(
+                            &lab.rf_cfg,
+                            my_pos,
+                            &me.rf,
+                            me.floor,
+                            op,
+                            Some(&other.rf),
+                            other.floor,
+                        );
                         ui.label(&other.name);
                         ui.label(format!("{:.1} m", b.distance_m));
                         ui.label(format!("{} (-{:.0} dB)", b.walls_crossed, b.wall_loss_db));
@@ -1980,6 +2043,44 @@ mod tests {
         let walled_sig = compute_rf_signal_at_point(&cfg, Pos2::new(0.0, 0.0), &tx_rf, Pos2::new(200.0, 0.0), None);
         assert_eq!(walled_sig.walls_crossed, 1);
         assert!(walled_sig.dbm < open_sig.dbm - 12.0);
+    }
+
+    #[test]
+    fn rf_walls_are_isolated_per_floor_and_respect_vertical_slices() {
+        let mut cfg = RfLabConfig::default();
+        cfg.walls.push(RfWall {
+            id: 1,
+            x1: 100.0,
+            y1: -80.0,
+            x2: 100.0,
+            y2: 80.0,
+            material: RfWallMaterial::Concrete,
+            floor: 0,
+        });
+        let tx_rf = RfNodeConfig::default();
+        let a = Pos2::new(0.0, 0.0);
+        let b = Pos2::new(200.0, 0.0);
+
+        // Same floor 0 hits the concrete wall on floor 0
+        let f0 = compute_rf_signal_between_floors(&cfg, a, &tx_rf, 0, b, None, 0);
+        assert_eq!(f0.walls_crossed, 1);
+
+        // Same floor 1 must COMPLETELY ignore the wall sitting on floor 0
+        let f1 = compute_rf_signal_between_floors(&cfg, a, &tx_rf, 1, b, None, 1);
+        assert_eq!(f1.walls_crossed, 0);
+        assert!(f1.wall_loss_db.abs() < 0.01);
+        assert!(f1.dbm > f0.dbm + 10.0);
+
+        // Multi-floor ray from floor 1 to floor 2 must ignore floor 0 wall completely
+        let f1_to_f2 = compute_rf_signal_between_floors(&cfg, a, &tx_rf, 1, b, None, 2);
+        // Only the single floor slab crossing counts (no horizontal wall on floor 0!)
+        assert_eq!(f1_to_f2.walls_crossed, 1);
+
+        // A wall near TX on floor 0 (x=40, t=0.2 < 0.5) DOES intersect ray from floor 0 -> floor 1
+        cfg.walls[0].x1 = 40.0;
+        cfg.walls[0].x2 = 40.0;
+        let f0_to_f1_hit = compute_rf_signal_between_floors(&cfg, a, &tx_rf, 0, b, None, 1);
+        assert_eq!(f0_to_f1_hit.walls_crossed, 2); // 1 horizontal concrete wall on F0 + 1 floor slab
     }
 
     #[test]

@@ -2,7 +2,8 @@ use crate::model::*;
 use crate::office_engine::{ActivityTone, OfficeCanvasActivity};
 use crate::pcap_capture::CaptureTarget;
 use crate::pro_tools::{
-    compute_rf_signal_at_point, rf_signal_color, rf_tone_solid, rf_wall_color, ProToolsUiState,
+    compute_rf_signal_between_floors, rf_signal_color, rf_tone_solid, rf_wall_color,
+    ProToolsUiState,
 };
 use crate::qemu_engine::QemuRuntimeManager;
 use crate::sim::{compute_routing_summary, is_link_operational, Ipv4Cidr};
@@ -1124,14 +1125,25 @@ pub fn render_topology_canvas(
         draw_rf_heatmap_layer(&painter, rect, origin, view, lab);
     }
     if lab.rf_cfg.enabled || !lab.rf_cfg.walls.is_empty() {
+        let multi_floor = lab.floor_count() > 1;
+        let ls = view.label_scale.clamp(0.80, 1.80);
         for w in &lab.rf_cfg.walls {
+            if let Some(af) = view.active_floor {
+                if w.floor != af {
+                    continue;
+                }
+            }
             let a = view.world_to_screen(origin, Pos2::new(w.x1, w.y1));
             let b = view.world_to_screen(origin, Pos2::new(w.x2, w.y2));
             let col = rf_wall_color(w.material);
             painter.line_segment([a, b], Stroke::new((4.5 * view.zoom).clamp(2.5, 7.0), col));
             let mid = Pos2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5 - 8.0);
-            let ls = view.label_scale.clamp(0.80, 1.80);
-            draw_pill_label(&painter, mid, w.material.label(), col, p.surface, (9.0 * view.zoom * ls).clamp(8.0, 17.0));
+            let lbl = if multi_floor && view.active_floor.is_none() {
+                format!("{} (F{})", w.material.label(), w.floor + 1)
+            } else {
+                w.material.label().to_string()
+            };
+            draw_pill_label(&painter, mid, &lbl, col, p.surface, (9.0 * view.zoom * ls).clamp(8.0, 17.0));
         }
     }
     if pro.rf_wall_tool_active {
@@ -2690,7 +2702,7 @@ fn draw_rf_heatmap_layer(
     view: &mut CanvasViewState,
     lab: &Lab,
 ) {
-    let emitters: Vec<(Pos2, &RfNodeConfig)> = lab
+    let emitters: Vec<(Pos2, &RfNodeConfig, u8)> = lab
         .nodes
         .iter()
         .filter(|n| {
@@ -2699,7 +2711,7 @@ fn draw_rf_heatmap_layer(
             let matches_sel = lab.rf_cfg.heatmap_node_id.map(|id| id == n.id).unwrap_or(true);
             is_running && is_radio && matches_sel
         })
-        .map(|n| (Pos2::new(n.x + NODE_W * 0.5, n.y + NODE_H * 0.5), &n.rf))
+        .map(|n| (Pos2::new(n.x + NODE_W * 0.5, n.y + NODE_H * 0.5), &n.rf, n.floor))
         .collect();
 
     if emitters.is_empty() {
@@ -2715,20 +2727,23 @@ fn draw_rf_heatmap_layer(
     (view.pan.x.round() as i32).hash(&mut hasher);
     (view.pan.y.round() as i32).hash(&mut hasher);
     view.zoom.to_bits().hash(&mut hasher);
+    view.active_floor.hash(&mut hasher);
     lab.rf_cfg.path_loss_exp.to_bits().hash(&mut hasher);
     lab.rf_cfg.scale_m_per_100px.to_bits().hash(&mut hasher);
     lab.rf_cfg.heatmap_node_id.hash(&mut hasher);
     for w in &lab.rf_cfg.walls {
         w.id.hash(&mut hasher);
+        w.floor.hash(&mut hasher);
         (w.x1.round() as i32).hash(&mut hasher);
         (w.y1.round() as i32).hash(&mut hasher);
         (w.x2.round() as i32).hash(&mut hasher);
         (w.y2.round() as i32).hash(&mut hasher);
         (w.material as u8).hash(&mut hasher);
     }
-    for &(epos, erf) in &emitters {
+    for &(epos, erf, efloor) in &emitters {
         (epos.x.round() as i32).hash(&mut hasher);
         (epos.y.round() as i32).hash(&mut hasher);
+        efloor.hash(&mut hasher);
         (erf.band as u8).hash(&mut hasher);
         (erf.antenna as u8).hash(&mut hasher);
         erf.tx_power_dbm.to_bits().hash(&mut hasher);
@@ -2747,8 +2762,17 @@ fn draw_rf_heatmap_layer(
             while sy < rect.max.y {
                 let world_pt = view.screen_to_world(origin, Pos2::new(sx + step * 0.5, sy + step * 0.5));
                 let mut best_dbm = -120.0_f32;
-                for &(epos, erf) in &emitters {
-                    let sig = compute_rf_signal_at_point(&lab.rf_cfg, epos, erf, world_pt, None);
+                for &(epos, erf, efloor) in &emitters {
+                    let target_floor = view.active_floor.unwrap_or(efloor);
+                    let sig = compute_rf_signal_between_floors(
+                        &lab.rf_cfg,
+                        epos,
+                        erf,
+                        efloor,
+                        world_pt,
+                        None,
+                        target_floor,
+                    );
                     if sig.dbm > best_dbm {
                         best_dbm = sig.dbm;
                     }
@@ -2807,9 +2831,22 @@ fn draw_rf_walk_links(
             if !a.rf.walk_mode && !b.rf.walk_mode && !lab.rf_cfg.enabled {
                 continue;
             }
+            if let Some(af) = view.active_floor {
+                if a.floor != af || b.floor != af {
+                    continue;
+                }
+            }
             let wa = Pos2::new(a.x + NODE_W * 0.5, a.y + NODE_H * 0.5);
             let wb = Pos2::new(b.x + NODE_W * 0.5, b.y + NODE_H * 0.5);
-            let sig = compute_rf_signal_at_point(&lab.rf_cfg, wa, &a.rf, wb, Some(&b.rf));
+            let sig = compute_rf_signal_between_floors(
+                &lab.rf_cfg,
+                wa,
+                &a.rf,
+                a.floor,
+                wb,
+                Some(&b.rf),
+                b.floor,
+            );
             if !sig.in_range {
                 continue;
             }

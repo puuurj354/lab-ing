@@ -1,7 +1,8 @@
 use crate::model::*;
+#[cfg(test)]
 use crate::qemu_engine::HostQemuInfo;
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn build_real_qemu_starter_lab(host: &HostQemuInfo) -> Lab {
     let mut lab = Lab::empty(
         "qemu-real-starter".to_string(),
@@ -383,187 +384,81 @@ pub fn catalog_items() -> Vec<CatalogItem> {
             complaint_preview: None,
             prefers_3d: false,
         },
-    ]
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Clone)]
-pub struct CatalogEntry {
-    pub id: String,
-    pub code: String,
-    pub title: String,
-    pub kind: LabOriginKind,
-    pub level: &'static str,
-    pub topic: &'static str,
-    pub minutes: u16,
-    pub summary: String,
-    pub faults: usize,
-    pub installed: bool,
-    pub completed: bool,
-}
-
-#[allow(dead_code)]
-pub fn default_device_images() -> Vec<DeviceImage> {
-    vec![
-        DeviceImage {
-            name: "NetOS CHR Router".to_string(),
-            kind: NodeKind::Router,
-            version: "7.24.4".to_string(),
-            size_mb: 128,
-            verified: true,
-            installed: true,
-            is_default: true,
+        CatalogItem {
+            id: "l03-campus-core",
+            code: "TPL-04",
+            title: "Campus Core & Server Network",
+            kind: CatalogKind::Blueprint,
+            difficulty: DifficultyLevel::Easy,
+            priority: None,
+            domain: ProblemDomain::RoutingFailover,
+            department: "Architecture Blueprint",
+            requester: "Reference Design",
+            symptom: "Clean Dual-Router Campus",
+            scale: TopologyScale::WanBranch,
+            devices: vec![NodeKind::Router, NodeKind::Switch, NodeKind::Pc, NodeKind::Server],
+            recommended_tools: vec!["Ping", "Traceroute", "Console CLI", "VLSM / IPAM"],
+            sla_minutes: 15,
+            summary: "Topologi kampus dua router inti OSPF dengan akses switch terpisah untuk staf dan server aplikasi.",
+            complaint_preview: None,
+            prefers_3d: false,
         },
-        DeviceImage {
-            name: "NetOS Managed Switch".to_string(),
-            kind: NodeKind::Switch,
-            version: "7.24.4".to_string(),
-            size_mb: 112,
-            verified: true,
-            installed: true,
-            is_default: true,
+        CatalogItem {
+            id: "l04-firewall-wifi",
+            code: "TPL-05",
+            title: "Edge Firewall & Wi-Fi Office",
+            kind: CatalogKind::Blueprint,
+            difficulty: DifficultyLevel::Medium,
+            priority: None,
+            domain: ProblemDomain::VlanSecurity,
+            department: "Architecture Blueprint",
+            requester: "Reference Design",
+            symptom: "Clean Perimeter & AP Lab",
+            scale: TopologyScale::SingleRoom,
+            devices: vec![NodeKind::Internet, NodeKind::Firewall, NodeKind::Switch, NodeKind::WifiAp, NodeKind::Pc],
+            recommended_tools: vec!["Wireshark", "RF Heatmap", "Nmap", "Ping"],
+            sla_minutes: 20,
+            summary: "Firewall perimeter yang menghubungkan LAN kabel kantor dan Access Point Wi-Fi 6 GHz dengan NAT ke Internet.",
+            complaint_preview: None,
+            prefers_3d: false,
         },
-        DeviceImage {
-            name: "Edge Firewall OS".to_string(),
-            kind: NodeKind::Firewall,
-            version: "24.7.1".to_string(),
-            size_mb: 340,
-            verified: true,
-            installed: true,
-            is_default: true,
+        CatalogItem {
+            id: "d01-cut-mask",
+            code: "INC-103",
+            title: "Broken Subnet Mask & Cut Backbone Cable",
+            kind: CatalogKind::Ticket,
+            difficulty: DifficultyLevel::Easy,
+            priority: Some(TicketPriority::P2High),
+            domain: ProblemDomain::SubnettingIpam,
+            department: "Network Ops (Backbone)",
+            requester: "Rina — Junior NetOps",
+            symptom: "Subnet Mismatch / Link Down",
+            scale: TopologyScale::WanBranch,
+            devices: vec![NodeKind::Router, NodeKind::Pc],
+            recommended_tools: vec!["Address Check", "Ping", "Console CLI", "Quick Config"],
+            sla_minutes: 15,
+            summary: "PC1 tidak dapat menghubungi PC2 melewati backbone karena kabel terputus dan subnet mask salah di R2.",
+            complaint_preview: Some("PC1 dan PC2 mendadak tidak bisa saling ping setelah maintenance backbone tadi malam. Bisa cek kabel & mask-nya?"),
+            prefers_3d: false,
         },
-        DeviceImage {
-            name: "Ubuntu Server (VPS)".to_string(),
-            kind: NodeKind::Server,
-            version: "24.04 LTS".to_string(),
-            size_mb: 580,
-            verified: true,
-            installed: true,
-            is_default: true,
-        },
-        DeviceImage {
-            name: "LabPC Workstation".to_string(),
-            kind: NodeKind::Pc,
-            version: "2.1.0".to_string(),
-            size_mb: 38,
-            verified: true,
-            installed: true,
-            is_default: true,
-        },
-        DeviceImage {
-            name: "Wi-Fi 6/7 Radio AP".to_string(),
-            kind: NodeKind::WifiAp,
-            version: "7.24.4-wifi".to_string(),
-            size_mb: 144,
-            verified: true,
-            installed: true,
-            is_default: true,
-        },
-        DeviceImage {
-            name: "FTTH PON Chassis (OLT/ONU)".to_string(),
-            kind: NodeKind::Olt,
-            version: "4.2.0".to_string(),
-            size_mb: 96,
-            verified: true,
-            installed: true,
-            is_default: true,
-        },
-    ]
-}
-
-#[allow(dead_code)]
-pub fn built_in_catalog() -> Vec<CatalogEntry> {
-    vec![
-        CatalogEntry {
-            id: "l01-branch-ospf".to_string(),
-            code: "L01".to_string(),
-            title: "Branch Office OSPF & Internet NAT".to_string(),
-            kind: LabOriginKind::Learning,
-            level: "Beginner",
-            topic: "OSPF",
-            minutes: 20,
-            summary: "Two core routers running OSPF Area 0, a branch switch with workstations, and an upstream Internet NAT gateway.".to_string(),
-            faults: 0,
-            installed: true,
-            completed: false,
-        },
-        CatalogEntry {
-            id: "l02-ospf-triangle".to_string(),
-            code: "L02".to_string(),
-            title: "OSPF Redundant Triangle".to_string(),
-            kind: LabOriginKind::Learning,
-            level: "Beginner",
-            topic: "OSPF",
-            minutes: 25,
-            summary: "Build a three-router resilient ring with loopbacks and watch OSPF reroute instantly when you unplug a link.".to_string(),
-            faults: 0,
-            installed: true,
-            completed: false,
-        },
-        CatalogEntry {
-            id: "l03-campus-core".to_string(),
-            code: "L03".to_string(),
-            title: "Campus Core, Switches & Server".to_string(),
-            kind: LabOriginKind::Learning,
-            level: "Intermediate",
-            topic: "Switching",
-            minutes: 30,
-            summary: "Dual-router campus edge connected to access switches, an Ubuntu application server, and client PCs.".to_string(),
-            faults: 0,
-            installed: false,
-            completed: false,
-        },
-        CatalogEntry {
-            id: "l04-firewall-wifi".to_string(),
-            code: "L04".to_string(),
-            title: "Edge Firewall & Enterprise Wi-Fi".to_string(),
-            kind: LabOriginKind::Learning,
-            level: "Intermediate",
-            topic: "Security",
-            minutes: 30,
-            summary: "Segment wired and wireless offices behind a perimeter firewall appliance connected to the Internet.".to_string(),
-            faults: 0,
-            installed: false,
-            completed: false,
-        },
-        CatalogEntry {
-            id: "l05-ftth-pon".to_string(),
-            code: "L05".to_string(),
-            title: "FTTH Access Network (OLT & ONUs)".to_string(),
-            kind: LabOriginKind::Learning,
-            level: "Intermediate",
-            topic: "FTTH",
-            minutes: 25,
-            summary: "Explore fiber access from an ISP router through an OLT, passive optical splitter, and two subscriber ONUs.".to_string(),
-            faults: 0,
-            installed: false,
-            completed: false,
-        },
-        CatalogEntry {
-            id: "d01-cut-mask".to_string(),
-            code: "D01".to_string(),
-            title: "Broken Subnet Mask & Unplugged Cable".to_string(),
-            kind: LabOriginKind::Diagnosis,
-            level: "Beginner",
-            topic: "Troubleshooting",
-            minutes: 15,
-            summary: "PC1 cannot ping PC2 across the backbone. Two faults are hidden in the cabling and IP mask configuration.".to_string(),
-            faults: 2,
-            installed: true,
-            completed: false,
-        },
-        CatalogEntry {
-            id: "d02-ospf-mismatch".to_string(),
-            code: "D02".to_string(),
-            title: "OSPF Area Mismatch & Missing Default".to_string(),
-            kind: LabOriginKind::Diagnosis,
-            level: "Intermediate",
-            topic: "OSPF",
-            minutes: 25,
-            summary: "R2 refuses to form an OSPF adjacency with R1 and clients cannot reach the Internet. Diagnose and repair both faults.".to_string(),
-            faults: 2,
-            installed: true,
-            completed: false,
+        CatalogItem {
+            id: "d02-ospf-mismatch",
+            code: "INC-203",
+            title: "OSPF Area Mismatch & Missing Default Route",
+            kind: CatalogKind::Ticket,
+            difficulty: DifficultyLevel::Medium,
+            priority: Some(TicketPriority::P2High),
+            domain: ProblemDomain::RoutingFailover,
+            department: "Branch Office (WAN)",
+            requester: "Dimas — Branch Support",
+            symptom: "No Internet / OSPF Stuck",
+            scale: TopologyScale::WanBranch,
+            devices: vec![NodeKind::Internet, NodeKind::Router, NodeKind::Pc],
+            recommended_tools: vec!["Console CLI", "Protocol Neighbors", "Ping", "Traceroute"],
+            sla_minutes: 25,
+            summary: "R2 gagal membentuk adjacency OSPF dengan R1 dan default route ke Internet hilang pada R1.",
+            complaint_preview: Some("Klien PC2 di cabang tidak bisa akses Internet (8.8.8.8), dan neighbor OSPF antara R1 & R2 tidak muncul!"),
+            prefers_3d: false,
         },
     ]
 }
@@ -576,19 +471,19 @@ pub fn try_build_catalog_lab(catalog_id: &str, solved: bool) -> Option<Lab> {
         "inc-202-guest-vlan-leak" => Some(build_inc_202_guest_vlan_leak(solved)),
         "inc-301-branch-failover" => Some(build_inc_301_branch_failover(solved)),
         "inc-302-ftth-los" => Some(build_inc_302_ftth_los(solved)),
+        "d01-cut-mask" => Some(build_d01_cut_mask(solved)),
+        "d02-ospf-mismatch" => Some(build_d02_ospf_mismatch(solved)),
         "tpl-3floor-office" => Some(build_tpl_3floor_office()),
         "l01-branch-ospf" => Some(build_l01_branch_ospf()),
         "l02-ospf-triangle" => Some(build_l02_ospf_triangle()),
         "l03-campus-core" => Some(build_l03_campus_core()),
         "l04-firewall-wifi" => Some(build_l04_firewall_wifi()),
         "l05-ftth-pon" => Some(build_l05_ftth_pon()),
-        "d01-cut-mask" => Some(build_d01_cut_mask(solved)),
-        "d02-ospf-mismatch" => Some(build_d02_ospf_mismatch(solved)),
         _ => None,
     }
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn build_catalog_lab(catalog_id: &str, solved: bool) -> Lab {
     try_build_catalog_lab(catalog_id, solved).unwrap_or_else(build_l01_branch_ospf)
 }
@@ -1003,6 +898,31 @@ fn build_d01_cut_mask(solved: bool) -> Lab {
         ],
         faults_count: 2,
     });
+    lab.ticket = Some(TicketMetadata {
+        ticket_id: "INC-103".into(),
+        catalog_id: "d01-cut-mask".into(),
+        priority: TicketPriority::P2High,
+        department: "Network Ops (Backbone)".into(),
+        requester_name: "Rina".into(),
+        requester_role: "Junior NetOps".into(),
+        symptom_tag: "Subnet Mismatch / Link Down".into(),
+        user_complaint: "PC1 dan PC2 mendadak tidak bisa saling ping setelah maintenance backbone tadi malam. Bisa cek kabel dan subnet mask antara R1 & R2?".into(),
+        constraints: vec![
+            "Jangan ubah IP PC1 (192.168.1.10/24) maupun PC2 (192.168.2.10/24).".into(),
+            "Gunakan subnet /30 untuk link point-to-point R1 — R2.".into(),
+        ],
+        sla_minutes: 15,
+        recommended_tools: vec!["Address Check".into(), "Ping".into(), "Console CLI".into(), "Quick Config".into()],
+        root_cause_options: vec![
+            "Kabel backbone R1 — R2 tercabut dan subnet mask R2:ether1 salah (/24 vs /30)".into(),
+            "OSPF Area R2 tidak cocok dengan R1".into(),
+            "NAT Masquerade di R1 nonaktif".into(),
+        ],
+        correct_root_cause_idx: 0,
+        resolved: false,
+        selected_root_cause_idx: None,
+        revealed_hints: 0,
+    });
     lab.start_all();
     lab
 }
@@ -1079,6 +999,31 @@ fn build_d02_ospf_mismatch(solved: bool) -> Lab {
             },
         ],
         faults_count: 2,
+    });
+    lab.ticket = Some(TicketMetadata {
+        ticket_id: "INC-203".into(),
+        catalog_id: "d02-ospf-mismatch".into(),
+        priority: TicketPriority::P2High,
+        department: "Branch Office (WAN)".into(),
+        requester_name: "Dimas".into(),
+        requester_role: "Branch Support".into(),
+        symptom_tag: "No Internet / OSPF Stuck".into(),
+        user_complaint: "Klien PC2 di cabang tidak bisa akses Internet (8.8.8.8), dan neighbor OSPF antara R1 & R2 tidak muncul setelah perubahan konfigurasi.".into(),
+        constraints: vec![
+            "Pertahankan backbone OSPF di Area 0.0.0.0.".into(),
+            "Jangan matikan NAT Masquerade pada R1.".into(),
+        ],
+        sla_minutes: 25,
+        recommended_tools: vec!["Console CLI".into(), "Protocol Neighbors".into(), "Ping".into(), "Traceroute".into()],
+        root_cause_options: vec![
+            "OSPF Area mismatch di R2 (0.0.0.10 vs 0.0.0.0) dan R1 kehilangan default route (0.0.0.0/0)".into(),
+            "Subnet mask PC2 salah sehingga tidak satu jaringan dengan R2".into(),
+            "Kabel WAN antara R1 dan Internet terputus secara fisik".into(),
+        ],
+        correct_root_cause_idx: 0,
+        resolved: false,
+        selected_root_cause_idx: None,
+        revealed_hints: 0,
     });
     lab.start_all();
     lab
@@ -2123,8 +2068,10 @@ mod tests {
         let ticket_ids = [
             "inc-101-finance-printer",
             "inc-102-hrd-ip-conflict",
+            "d01-cut-mask",
             "inc-201-creative-slow-download",
             "inc-202-guest-vlan-leak",
+            "d02-ospf-mismatch",
             "inc-301-branch-failover",
             "inc-302-ftth-los",
         ];

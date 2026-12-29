@@ -100,21 +100,75 @@ pub fn is_link_operational(lab: &Lab, link: &Link) -> bool {
     a_up && b_up
 }
 
-/// Returns whether an interface is compatible with an active VLAN tag on an L2 segment.
-fn vlan_ports_compatible(traffic_vlan: Option<u16>, iface: Option<&InterfaceConfig>) -> (bool, Option<u16>) {
+/// Checks whether an interface admits an incoming or outgoing frame under 802.1Q rules.
+/// - Dumb L2 passthrough (`Hub`, `Splitter`, `Onu`) forwards transparently preserving `traffic_vlan`.
+/// - `Switch` ports enforce strict isolation:
+///   - `vlan_tagged == true, vlan_id == None`: Trunk carrying all VLANs (preserves tag).
+///   - `vlan_tagged == true, vlan_id == Some(vid)`: Tagged-only port allowing solely `Some(vid)`.
+///   - `vlan_tagged == false, vlan_id == Some(vid)`: Access port for VLAN `vid` (untagged ingress gets tagged `vid`;
+///     mismatched VLANs are dropped; egress to untagged peer strips or preserves segment tag within the same LAN).
+///   - `vlan_tagged == false, vlan_id == None`: Default access port (VLAN 1 / untagged); drops non-default VLANs!
+/// - L3 endpoints/routers honor `vlan_tagged` when set, otherwise accept untagged/access-stripped frames.
+fn vlan_switch_ingress(traffic_vlan: Option<u16>, iface: Option<&InterfaceConfig>) -> (bool, Option<u16>) {
     let Some(if_cfg) = iface else {
-        return (true, traffic_vlan);
+        return (traffic_vlan.is_none() || traffic_vlan == Some(1), traffic_vlan);
     };
-    match (traffic_vlan, if_cfg.vlan_id) {
-        (None, None) => (true, None),
-        (None, Some(vid)) => (true, Some(vid)),
-        (Some(tv), None) => (true, Some(tv)),
-        (Some(tv), Some(vid)) => (tv == vid, Some(tv)),
+    if if_cfg.vlan_tagged {
+        match (traffic_vlan, if_cfg.vlan_id) {
+            (tv, None) => (true, tv),
+            (Some(tv), Some(vid)) => (tv == vid, Some(vid)),
+            (None, Some(_)) => (false, None),
+        }
+    } else {
+        match (traffic_vlan, if_cfg.vlan_id) {
+            (None, None) => (true, None),
+            (Some(tv), None) => (tv == 1, Some(1)),
+            (None, Some(vid)) => (true, Some(vid)),
+            (Some(tv), Some(vid)) => (tv == vid, Some(vid)),
+        }
+    }
+}
+
+fn vlan_switch_egress(seg_vlan: Option<u16>, iface: Option<&InterfaceConfig>) -> (bool, Option<u16>) {
+    let Some(if_cfg) = iface else {
+        return (seg_vlan.is_none() || seg_vlan == Some(1), seg_vlan);
+    };
+    if if_cfg.vlan_tagged {
+        match (seg_vlan, if_cfg.vlan_id) {
+            (sv, None) => (true, sv),
+            (Some(sv), Some(vid)) => (sv == vid, Some(vid)),
+            (None, Some(_)) => (false, None),
+        }
+    } else {
+        match (seg_vlan, if_cfg.vlan_id) {
+            (None, None) => (true, None),
+            (Some(sv), None) => (sv == 1, None),
+            (None, Some(vid)) => (vid == 1, None),
+            (Some(sv), Some(vid)) => (sv == vid, None),
+        }
+    }
+}
+
+fn vlan_endpoint_accepts(traffic_vlan: Option<u16>, iface: Option<&InterfaceConfig>) -> bool {
+    let Some(if_cfg) = iface else {
+        return true;
+    };
+    if if_cfg.vlan_tagged {
+        match (traffic_vlan, if_cfg.vlan_id) {
+            (_, None) => true,
+            (Some(tv), Some(vid)) => tv == vid,
+            (None, Some(_)) => false,
+        }
+    } else {
+        match (traffic_vlan, if_cfg.vlan_id) {
+            (_, None) | (None, Some(_)) => true,
+            (Some(tv), Some(vid)) => tv == vid,
+        }
     }
 }
 
 /// Find all L3 peer endpoints reachable across L2 switches/hubs/splitters from (node_id, port_name),
-/// respecting interface VLAN IDs when configured.
+/// strictly enforcing 802.1Q Access & Trunk VLAN rules.
 /// Returns Vec<(peer_node_id, peer_port_name, link_ids_traversed)>.
 fn l2_reachable_l3_peers(lab: &Lab, start_node: u32, start_port: &str) -> Vec<(u32, String, Vec<u32>)> {
     let mut results = Vec::new();
@@ -148,14 +202,19 @@ fn l2_reachable_l3_peers(lab: &Lab, start_node: u32, start_port: &str) -> Vec<(u
         let Some(curr_node) = lab.node(curr_id) else {
             continue;
         };
-        let (ok, seg_vlan) = vlan_ports_compatible(in_vlan, curr_node.interface(&curr_port));
-        if !ok {
-            continue;
-        }
-        if !visited_nodes.insert(curr_id) {
-            continue;
-        }
         if curr_node.kind.is_l2_transparent() {
+            let (in_ok, seg_vlan) = if curr_node.kind == NodeKind::Switch {
+                vlan_switch_ingress(in_vlan, curr_node.interface(&curr_port))
+            } else {
+                // Dumb hub / splitter / ONU forwards frames transparently without stripping tags
+                (true, in_vlan)
+            };
+            if !in_ok {
+                continue;
+            }
+            if !visited_nodes.insert(curr_id) {
+                continue;
+            }
             // Flood out all other operational, VLAN-compatible links on this L2 node
             for l in &lab.links {
                 if !is_link_operational(lab, l) {
@@ -169,7 +228,11 @@ fn l2_reachable_l3_peers(lab: &Lab, start_node: u32, start_port: &str) -> Vec<(u
                     None
                 };
                 if let Some((out_port, nid, nport)) = neighbor {
-                    let (out_ok, out_vlan) = vlan_ports_compatible(seg_vlan, curr_node.interface(out_port));
+                    let (out_ok, out_vlan) = if curr_node.kind == NodeKind::Switch {
+                        vlan_switch_egress(seg_vlan, curr_node.interface(out_port))
+                    } else {
+                        (true, seg_vlan)
+                    };
                     if out_ok && !visited_nodes.contains(&nid) {
                         let mut next_path = path_links.clone();
                         next_path.push(l.id);
@@ -178,6 +241,12 @@ fn l2_reachable_l3_peers(lab: &Lab, start_node: u32, start_port: &str) -> Vec<(u
                 }
             }
         } else {
+            if !vlan_endpoint_accepts(in_vlan, curr_node.interface(&curr_port)) {
+                continue;
+            }
+            if !visited_nodes.insert(curr_id) {
+                continue;
+            }
             results.push((curr_id, curr_port, path_links));
         }
     }
@@ -2209,6 +2278,37 @@ mod tests {
         lab.node_mut(sw).unwrap().interface_mut("ether1").unwrap().vlan_id = Some(10);
         lab.node_mut(sw).unwrap().interface_mut("ether2").unwrap().vlan_id = Some(20);
         assert!(!simulate_ping(&lab, pc1, "PC2", 2).success);
+
+        // Unconfigured default access port (vlan_id=None, vlan_tagged=false) must NOT leak VLAN 10 traffic
+        let pc3 = lab.add_node("PC3".into(), NodeKind::Pc, 0.0, 0.0, 1, 64, 1);
+        lab.add_link(sw, "ether3".into(), pc3, "eth1".into());
+        lab.node_mut(pc3).unwrap().set_ip("eth1", "192.168.10.30/24");
+        lab.node_mut(pc3).unwrap().state = NodeState::Running;
+        assert!(!simulate_ping(&lab, pc1, "PC3", 2).success);
+
+        // 802.1Q Trunk port carrying all VLANs connects SW1 -> SW2 and preserves VLAN 10 isolation
+        let sw2 = lab.add_node("SW2".into(), NodeKind::Switch, 0.0, 0.0, 4, 0, 1);
+        let pc4 = lab.add_node("PC4".into(), NodeKind::Pc, 0.0, 0.0, 1, 64, 1);
+        let pc5 = lab.add_node("PC5".into(), NodeKind::Pc, 0.0, 0.0, 1, 64, 1);
+        lab.add_link(sw, "ether4".into(), sw2, "ether1".into());
+        lab.add_link(sw2, "ether2".into(), pc4, "eth1".into());
+        lab.add_link(sw2, "ether3".into(), pc5, "eth1".into());
+        lab.node_mut(sw).unwrap().interface_mut("ether4").unwrap().vlan_tagged = true;
+        lab.node_mut(sw2).unwrap().interface_mut("ether1").unwrap().vlan_tagged = true;
+        lab.node_mut(sw2).unwrap().interface_mut("ether2").unwrap().vlan_id = Some(10);
+        lab.node_mut(sw2).unwrap().interface_mut("ether3").unwrap().vlan_id = Some(20);
+        lab.node_mut(pc4).unwrap().set_ip("eth1", "192.168.10.40/24");
+        lab.node_mut(pc5).unwrap().set_ip("eth1", "192.168.10.50/24");
+        lab.node_mut(sw2).unwrap().state = NodeState::Running;
+        lab.node_mut(pc4).unwrap().state = NodeState::Running;
+        lab.node_mut(pc5).unwrap().state = NodeState::Running;
+
+        // VLAN 10 reaches PC4 across trunk, NEVER PC5 (VLAN 20)
+        assert!(simulate_ping(&lab, pc1, "PC4", 2).success);
+        assert!(!simulate_ping(&lab, pc1, "PC5", 2).success);
+        // VLAN 20 reaches PC5 across trunk, NEVER PC4 (VLAN 10)
+        assert!(simulate_ping(&lab, pc2, "PC5", 2).success);
+        assert!(!simulate_ping(&lab, pc2, "PC4", 2).success);
     }
 
     #[test]

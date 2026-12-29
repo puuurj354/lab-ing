@@ -811,13 +811,12 @@ impl LabingApp {
                             port_ips: n
                                 .interfaces
                                 .iter()
-                                .map(|i| {
-                                    (
-                                        i.name.clone(),
-                                        i.ip_cidr.clone().unwrap_or_default(),
-                                        i.vlan_id.map(|v| v.to_string()).unwrap_or_default(),
-                                        i.enabled,
-                                    )
+                                .map(|i| QuickConfigPortRow {
+                                    port: i.name.clone(),
+                                    ip: i.ip_cidr.clone().unwrap_or_default(),
+                                    vlan: i.vlan_id.map(|v| v.to_string()).unwrap_or_default(),
+                                    tagged: i.vlan_tagged,
+                                    enabled: i.enabled,
                                 })
                                 .collect(),
                             loopback: n.loopback_ip.clone().unwrap_or_default(),
