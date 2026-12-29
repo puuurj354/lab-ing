@@ -1,5 +1,9 @@
 use crate::accounts::{AccountRecord, AccountStore};
 use crate::canvas::draw_device_symbol;
+use crate::docker_engine::{
+    default_docker_profile_for, default_docker_profiles, suggested_upstream_docker_images,
+    validate_docker_image_ref, DockerRuntimeManager,
+};
 use crate::model::*;
 use crate::office_engine::{ActivityTone, OfficeDeviceManager};
 use crate::qemu_engine::{AsyncFilePicker, FilePickerContext, QemuRuntimeManager};
@@ -19,7 +23,7 @@ pub fn unique_lab_id(existing: &[Lab], base: &str) -> String {
     }
     format!("{prefix}-{}", existing.len() + 1)
 }
-use crate::theme::{badge, card_frame, danger_button, primary_button, subtle_button, ThemeMode, ThemePalette};
+use crate::theme::{badge, card_frame, danger_button, primary_button, soft_badge, subtle_button, ThemeMode, ThemePalette};
 use egui::{Align2, Color32, CornerRadius, Margin, RichText, Stroke};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +99,13 @@ impl Default for ProfilePageState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceEngineMode {
+    BuiltIn,
+    Docker,
+    RealQemu,
+}
+
 pub struct AddNodeModalState {
     pub open: bool,
     pub kind: NodeKind,
@@ -105,7 +116,9 @@ pub struct AddNodeModalState {
     pub cpus: u8,
     pub selected_image_path: Option<String>,
     pub use_fabric_switch: bool,
-    pub use_builtin_office: bool,
+    pub engine_mode: DeviceEngineMode,
+    pub selected_docker_image: String,
+    pub docker_pull_input: String,
 }
 
 impl Default for AddNodeModalState {
@@ -120,7 +133,9 @@ impl Default for AddNodeModalState {
             cpus: 1,
             selected_image_path: None,
             use_fabric_switch: true,
-            use_builtin_office: true,
+            engine_mode: DeviceEngineMode::RealQemu,
+            selected_docker_image: String::new(),
+            docker_pull_input: String::new(),
         }
     }
 }
@@ -146,6 +161,7 @@ impl Default for NewLabModalState {
 pub struct CustomImageInputState {
     pub path: String,
     pub kind: NodeKind,
+    pub docker_pull_ref: String,
 }
 
 impl Default for CustomImageInputState {
@@ -153,6 +169,7 @@ impl Default for CustomImageInputState {
         Self {
             path: String::new(),
             kind: NodeKind::Router,
+            docker_pull_ref: String::new(),
         }
     }
 }
@@ -270,13 +287,14 @@ pub fn render_bulk_page(
     p: &ThemePalette,
     lab: &mut Lab,
     qemu: &mut QemuRuntimeManager,
+    docker: &mut DockerRuntimeManager,
     state: &mut BulkPageState,
     go_topology: &mut bool,
     workspace_dirty: &mut bool,
     toast: &mut Option<String>,
 ) {
     if lab.mode == LabMode::RealQemu {
-        render_qemu_bulk_page(ui, p, lab, qemu, state, go_topology, workspace_dirty, toast);
+        render_qemu_bulk_page(ui, p, lab, qemu, docker, state, go_topology, workspace_dirty, toast);
         return;
     }
 
@@ -523,6 +541,7 @@ fn render_qemu_bulk_page(
     p: &ThemePalette,
     lab: &mut Lab,
     qemu: &mut QemuRuntimeManager,
+    docker: &mut DockerRuntimeManager,
     state: &mut BulkPageState,
     go_topology: &mut bool,
     workspace_dirty: &mut bool,
@@ -534,7 +553,12 @@ fn render_qemu_bulk_page(
         }
         badge(
             ui,
-            &format!("QEMU Batch Control · {} · {} running", qemu.host.accel_label(), qemu.running_count()),
+            &format!(
+                "QEMU {} · {} VM(s) · {} Docker",
+                qemu.host.accel_label(),
+                qemu.running_count(),
+                docker.running_count()
+            ),
             p.violet,
             p.tint(p.violet, 28),
         );
@@ -543,32 +567,49 @@ fn render_qemu_bulk_page(
 
     egui::ScrollArea::vertical().show(ui, |ui| {
         card_frame(p).show(ui, |ui| {
-            ui.label(RichText::new("Real QEMU Power Operations (All VMs)").size(15.0).strong().color(p.fg));
+            ui.label(RichText::new("Real QEMU & Docker Power Operations").size(15.0).strong().color(p.fg));
             ui.label(
-                RichText::new("Control every QEMU virtual machine in the active Real VM lab at once.")
+                RichText::new("Control every QEMU virtual machine and Docker container in the active lab at once.")
                     .size(12.0)
                     .color(p.fg_dim),
             );
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
-                if primary_button(ui, p, "▶ Boot All VMs").clicked() {
+                if primary_button(ui, p, "▶ Boot All Nodes").clicked() {
                     let snap = lab.clone();
-                    let mut ok_n = 0;
+                    let mut ok_vm = 0;
+                    let mut ok_dk = 0;
                     for n in &snap.nodes {
-                        if QemuRuntimeManager::is_vm_node(n) {
+                        if n.is_docker_node() {
+                            if docker
+                                .start_node(
+                                    &snap,
+                                    n,
+                                    std::sync::Arc::clone(&qemu.fabric),
+                                    qemu.fabric_started_at(),
+                                )
+                                .is_ok()
+                            {
+                                if let Some(nm) = lab.node_mut(n.id) {
+                                    nm.state = NodeState::Running;
+                                }
+                                ok_dk += 1;
+                            }
+                        } else if QemuRuntimeManager::is_vm_node(n) {
                             if qemu.start_node(&snap, n).is_ok() {
                                 if let Some(nm) = lab.node_mut(n.id) {
                                     nm.state = NodeState::Running;
                                 }
-                                ok_n += 1;
+                                ok_vm += 1;
                             }
                         } else if let Some(nm) = lab.node_mut(n.id) {
                             nm.state = NodeState::Running;
                         }
                     }
-                    lab.running = ok_n > 0 || lab.nodes.iter().any(|n| n.state == NodeState::Running);
+                    qemu.sync_fabric(lab);
+                    lab.running = ok_vm > 0 || ok_dk > 0 || lab.nodes.iter().any(|n| n.state == NodeState::Running);
                     *workspace_dirty = true;
-                    *toast = Some(format!("Booted {ok_n} QEMU VM(s)"));
+                    *toast = Some(format!("Started {ok_vm} QEMU VM(s) & {ok_dk} Docker container(s)"));
                 }
                 if subtle_button(ui, p, "Hard Reset All (QMP)", false).clicked() {
                     let mut cnt = 0;
@@ -579,11 +620,12 @@ fn render_qemu_bulk_page(
                     }
                     *toast = Some(format!("Sent QMP reset to {cnt} VM(s)"));
                 }
-                if danger_button(ui, p, "■ Stop All VMs").clicked() {
+                if danger_button(ui, p, "■ Stop All").clicked() {
                     qemu.stop_all();
+                    docker.stop_all();
                     lab.stop_all();
                     *workspace_dirty = true;
-                    *toast = Some("Stopped all QEMU VMs".to_string());
+                    *toast = Some("Stopped all QEMU VMs & Docker containers".to_string());
                 }
             });
         });
@@ -656,6 +698,28 @@ fn render_qemu_bulk_page(
                                 Err(e) => *toast = Some(e),
                             }
                         }
+                    } else if let Some(dinfo) = docker.container_info(n.id) {
+                        soft_badge(ui, p, "Docker Running", p.accent);
+                        ui.label(RichText::new("Container").monospace().color(p.fg_muted));
+                        ui.label(RichText::new(format!(":{}", dinfo.web_port)).monospace().color(p.primary));
+                        ui.label(RichText::new(format!(":{}", dinfo.ssh_port)).monospace().color(p.info));
+                        if subtle_button(ui, p, "Open Shell", false).clicked() {
+                            match docker.open_native_terminal(
+                                &n.name,
+                                n.id,
+                                qemu.host.detected_terminal.as_deref(),
+                                &qemu.host.detected_shell,
+                            ) {
+                                Ok(m) => *toast = Some(m),
+                                Err(e) => *toast = Some(e),
+                            }
+                        }
+                    } else if n.is_docker_node() {
+                        soft_badge(ui, p, "Docker Stopped", p.info);
+                        ui.label("—");
+                        ui.label(RichText::new(format!(":{}", n.management_port() + 2)).monospace().color(p.fg_dim));
+                        ui.label(RichText::new(format!(":{}", n.management_port() + 1)).monospace().color(p.fg_dim));
+                        ui.label(RichText::new("Offline").size(11.0).color(p.fg_dim));
                     } else if QemuRuntimeManager::is_vm_node(n) {
                         badge(ui, "Stopped", p.fg_dim, p.bg_elev_2);
                         ui.label("—");
@@ -1353,6 +1417,7 @@ pub fn render_images_page(
     ui: &mut egui::Ui,
     p: &ThemePalette,
     qemu: &mut QemuRuntimeManager,
+    docker: &mut DockerRuntimeManager,
     custom_img: &mut CustomImageInputState,
     file_picker: &mut AsyncFilePicker,
     toast: &mut Option<String>,
@@ -1530,6 +1595,208 @@ pub fn render_images_page(
                     .size(11.5)
                     .color(p.fg_dim),
             );
+        });
+
+        ui.add_space(12.0);
+
+        // 3. Lightweight Docker Container Images + Built-in Realistic Default Device Templates
+        card_frame(p).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("Docker Container Images (Lightweight Runtime)")
+                            .size(15.0)
+                            .strong()
+                            .color(p.fg),
+                    );
+                    ui.label(
+                        RichText::new("Build realistic built-in device images (Printer, NAS, Server, PC), pull any Docker Hub image, or import a .tar archive.")
+                            .size(12.0)
+                            .color(p.fg_dim),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if subtle_button(ui, p, "Refresh", false).clicked() {
+                        docker.host.refresh();
+                    }
+                    if docker.host.daemon_ready {
+                        soft_badge(ui, p, &docker.host.version_label, p.accent);
+                    } else {
+                        soft_badge(ui, p, &docker.host.version_label, p.danger);
+                    }
+                    soft_badge(ui, p, &format!("{} active container(s)", docker.running_count()), p.info);
+                });
+            });
+
+            if let Some(err) = &docker.host.daemon_error {
+                ui.add_space(6.0);
+                ui.label(RichText::new(err).size(11.5).color(p.readable_accent(p.warn)));
+            }
+
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("BUILT-IN REALISTIC LAB-ING DOCKER TEMPLATES")
+                    .size(10.5)
+                    .strong()
+                    .color(p.fg_dim),
+            );
+            ui.add_space(4.0);
+            egui::Grid::new("docker_default_templates_tbl")
+                .striped(true)
+                .spacing([16.0, 7.0])
+                .show(ui, |ui| {
+                    for h in ["Device", "Image Tag", "Real Services Inside", "Status", "Action"] {
+                        ui.label(RichText::new(h).strong().size(12.0).color(p.fg_dim));
+                    }
+                    ui.end_row();
+                    for prof in default_docker_profiles() {
+                        let installed = docker.host.has_image(prof.image_tag);
+                        ui.label(RichText::new(prof.kind.label()).strong())
+                            .on_hover_text(prof.display_name);
+                        ui.label(RichText::new(prof.image_tag).monospace().color(p.readable_accent(p.primary)));
+                        ui.label(RichText::new(prof.short_desc).size(11.0).color(p.fg_muted));
+                        if installed {
+                            soft_badge(ui, p, "Ready", p.accent);
+                        } else {
+                            soft_badge(ui, p, "Not Built", p.warn);
+                        }
+                        let btn_lbl = if installed { "Rebuild" } else { "Build Default" };
+                        let can_build = docker.host.daemon_ready && !docker.image_op.active;
+                        ui.add_enabled_ui(can_build, |ui| {
+                            if subtle_button(ui, p, btn_lbl, !installed).clicked() {
+                                if let Some(bin) = docker.host.docker_bin.clone() {
+                                    if let Err(e) = docker.image_op.start_build_default(
+                                        bin,
+                                        docker.host.data_dir.clone(),
+                                        prof.kind,
+                                    ) {
+                                        *toast = Some(e);
+                                    }
+                                }
+                            }
+                        });
+                        ui.end_row();
+                    }
+                });
+
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("PULL FROM REGISTRY OR IMPORT LOCAL .TAR ARCHIVE")
+                    .size(10.5)
+                    .strong()
+                    .color(p.fg_dim),
+            );
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut custom_img.docker_pull_ref)
+                        .hint_text("e.g. nginx:alpine, ubuntu:24.04, frrouting/frr:latest")
+                        .desired_width(310.0),
+                );
+                let can_op = docker.host.daemon_ready && !docker.image_op.active;
+                ui.add_enabled_ui(can_op, |ui| {
+                    if primary_button(ui, p, "Pull Image").clicked() {
+                        if let Some(bin) = docker.host.docker_bin.clone() {
+                            let ref_str = custom_img.docker_pull_ref.clone();
+                            match docker.image_op.start_pull(bin, &ref_str, None) {
+                                Ok(()) => custom_img.docker_pull_ref.clear(),
+                                Err(e) => *toast = Some(e),
+                            }
+                        }
+                    }
+                    if subtle_button(ui, p, "Upload / Import .tar…", file_picker.active).clicked() {
+                        if let Err(e) = file_picker.open(FilePickerContext::DockerTarImagesPage) {
+                            *toast = Some(e);
+                        }
+                    }
+                });
+            });
+
+            if docker.image_op.active {
+                ui.add_space(8.0);
+                egui::Frame::new()
+                    .fill(p.term_bg)
+                    .stroke(Stroke::new(1.0_f32, p.info))
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(Margin::same(9))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new(&docker.image_op.label)
+                                    .strong()
+                                    .color(p.readable_accent(p.info)),
+                            );
+                        });
+                        for line in docker.image_op.recent_logs().iter().rev().take(4).rev() {
+                            ui.label(RichText::new(line).monospace().size(10.5).color(p.term_fg));
+                        }
+                    });
+            }
+
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("SUGGESTED LAB IMAGES")
+                    .size(10.5)
+                    .strong()
+                    .color(p.fg_dim),
+            );
+            ui.add_space(4.0);
+            let suggested_all: &[(&str, &str)] = &[
+                ("nginx:alpine", "Web Server (Nginx, ~43 MB)"),
+                ("frrouting/frr:latest", "FRRouting (OSPF / BGP / RIP)"),
+                ("dperson/samba:latest", "Upstream Samba File Server"),
+                ("nicolaka/netshoot:latest", "Netshoot Network Troubleshooting"),
+                ("alpine:latest", "Minimal Alpine Linux (~8 MB)"),
+                ("ubuntu:24.04", "Ubuntu 24.04 LTS Base (~78 MB)"),
+            ];
+            let can_pull = docker.host.daemon_ready && !docker.image_op.active;
+            egui::Grid::new("suggested_docker_imgs_tbl")
+                .striped(true)
+                .spacing([18.0, 6.0])
+                .show(ui, |ui| {
+                    for h in ["Image", "Description", "Status", "Action"] {
+                        ui.label(RichText::new(h).strong().size(11.5).color(p.fg_dim));
+                    }
+                    ui.end_row();
+                    for (img_ref, desc) in suggested_all {
+                        let ready = docker.host.has_image(img_ref);
+                        ui.label(RichText::new(*img_ref).monospace().size(11.5));
+                        ui.label(RichText::new(*desc).size(11.0).color(p.fg_muted));
+                        if ready {
+                            soft_badge(ui, p, "Ready", p.accent);
+                            ui.label(RichText::new("Installed").size(11.0).color(p.fg_dim));
+                        } else {
+                            soft_badge(ui, p, "Not Pulled", p.fg_dim);
+                            ui.add_enabled_ui(can_pull, |ui| {
+                                if subtle_button(ui, p, "Pull", false).clicked() {
+                                    if let Some(bin) = docker.host.docker_bin.clone() {
+                                        if let Err(e) = docker.image_op.start_pull(bin, img_ref, None) {
+                                            *toast = Some(e);
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                        ui.end_row();
+                    }
+                    for custom_ref in &docker.host.custom_images {
+                        if suggested_all.iter().any(|(s, _)| *s == custom_ref.as_str()) {
+                            continue;
+                        }
+                        let ready = docker.host.has_image(custom_ref);
+                        ui.label(RichText::new(custom_ref).monospace().size(11.5));
+                        ui.label(RichText::new("Added via Lab-ing").size(11.0).color(p.fg_muted));
+                        if ready {
+                            soft_badge(ui, p, "Ready", p.accent);
+                        } else {
+                            soft_badge(ui, p, "Missing", p.warn);
+                        }
+                        ui.label("");
+                        ui.end_row();
+                    }
+                });
         });
     });
 }
@@ -1837,13 +2104,15 @@ fn run_console_line(
         || low == "info")
 }
 
-/// Renders Add Node modal — in Real VM (QEMU) mode, strictly filters Disk Images to match the selected
-/// Device Type so irrelevant images never appear, auto-sets realistic RAM/vCPU/Ports, and includes native Upload!
+/// Renders Add Node modal — supports 3-way Engine Mode (`Built-in` · `Docker` · `Real QEMU`),
+/// realistic default Lab-ing Docker image building/pulling/importing, and strict QEMU image matching.
+#[allow(clippy::too_many_arguments)]
 pub fn render_add_node_modal(
     ctx: &egui::Context,
     p: &ThemePalette,
     lab: &mut Lab,
     qemu: &QemuRuntimeManager,
+    docker: &mut DockerRuntimeManager,
     modal: &mut AddNodeModalState,
     file_picker: &mut AsyncFilePicker,
     toast: &mut Option<String>,
@@ -1853,20 +2122,58 @@ pub fn render_add_node_modal(
     }
     let is_real_vm = lab.mode == LabMode::RealQemu;
 
-    // Category-matched disk images (Printer/NAS can also reuse Linux Server images!)
+    // Normalize engine_mode so it is always valid for the current modal.kind
+    if is_real_vm {
+        match modal.engine_mode {
+            DeviceEngineMode::BuiltIn => {
+                if !modal.kind.is_office_device()
+                    && !modal.kind.is_fiber_device()
+                    && !matches!(modal.kind, NodeKind::Hub | NodeKind::Internet | NodeKind::Switch)
+                {
+                    modal.engine_mode = DeviceEngineMode::RealQemu;
+                }
+            }
+            DeviceEngineMode::Docker => {
+                if !modal.kind.supports_docker() {
+                    modal.engine_mode = if modal.kind.is_office_device() {
+                        DeviceEngineMode::BuiltIn
+                    } else {
+                        DeviceEngineMode::RealQemu
+                    };
+                }
+            }
+            DeviceEngineMode::RealQemu => {
+                if matches!(modal.kind, NodeKind::Hub | NodeKind::Internet) || modal.kind.is_fiber_device() {
+                    modal.engine_mode = DeviceEngineMode::BuiltIn;
+                }
+            }
+        }
+        if modal.engine_mode == DeviceEngineMode::Docker && modal.selected_docker_image.trim().is_empty() {
+            if let Some(prof) = default_docker_profile_for(modal.kind) {
+                modal.selected_docker_image = prof.image_tag.to_string();
+                modal.ram_mb = prof.recommended_ram_mb;
+                modal.cpus = prof.recommended_cpus;
+                modal.ports = prof.recommended_ports;
+            } else {
+                modal.selected_docker_image = "alpine:latest".to_string();
+            }
+        }
+    }
+
+    // Category-matched QEMU disk images (Office devices can also reuse Linux Server images!)
     let matching_imgs = if modal.kind.supports_real_vm_office() {
         qemu.host.images_for_office_vm(modal.kind)
     } else {
         qemu.host.images_for_kind(modal.kind)
     };
+    let is_docker_mode = is_real_vm && modal.kind.supports_docker() && modal.engine_mode == DeviceEngineMode::Docker;
     let is_pure_fabric = matches!(modal.kind, NodeKind::Hub | NodeKind::Internet)
         || modal.kind.is_fiber_device()
         || (modal.kind == NodeKind::Switch && modal.use_fabric_switch)
-        || (modal.kind.is_office_device()
-            && (!modal.kind.supports_real_vm_office() || modal.use_builtin_office));
+        || (modal.kind.is_office_device() && modal.engine_mode == DeviceEngineMode::BuiltIn);
 
-    // Ensure selected_image_path always belongs to the current Device Type (never stale/irrelevant!)
-    if is_real_vm && !is_pure_fabric {
+    // Ensure selected_image_path always belongs to the current Device Type when in Real QEMU mode
+    if is_real_vm && !is_pure_fabric && !is_docker_mode {
         let valid_sel = modal
             .selected_image_path
             .as_ref()
@@ -1899,12 +2206,12 @@ pub fn render_add_node_modal(
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
-            ui.set_min_width(420.0);
+            ui.set_min_width(470.0);
             egui::Grid::new("add_node_grid").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
                 ui.label("Device Type:");
                 egui::ComboBox::from_id_salt("add_node_kind")
                     .selected_text(modal.kind.label())
-                    .width(250.0)
+                    .width(290.0)
                     .show_ui(ui, |ui| {
                         for (idx, (group_name, kinds)) in device_groups.iter().enumerate() {
                             if idx > 0 {
@@ -1914,23 +2221,36 @@ pub fn render_add_node_modal(
                             for &k in *kinds {
                                 if ui.selectable_value(&mut modal.kind, k, k.label()).clicked() {
                                     modal.use_fabric_switch = k == NodeKind::Switch;
-                                    modal.use_builtin_office = k.is_office_device();
                                     modal.selected_image_path = None;
+                                    modal.selected_docker_image = default_docker_profile_for(k)
+                                        .map(|pr| pr.image_tag.to_string())
+                                        .unwrap_or_default();
                                     if is_real_vm {
                                         if matches!(k, NodeKind::Hub | NodeKind::Internet)
                                             || k == NodeKind::Switch
                                             || k.is_office_device()
                                             || k.is_fiber_device()
                                         {
+                                            modal.engine_mode = DeviceEngineMode::BuiltIn;
                                             modal.ports = k.default_ports();
                                             modal.ram_mb = 0;
                                             modal.cpus = 1;
                                         } else if let Some(first) = qemu.host.images_for_kind(k).first() {
+                                            modal.engine_mode = DeviceEngineMode::RealQemu;
                                             modal.selected_image_path = Some(first.path.to_string_lossy().to_string());
                                             modal.ram_mb = first.recommended_ram_mb;
                                             modal.cpus = first.recommended_cpus;
                                             modal.ports = first.recommended_ports;
+                                        } else if k.supports_docker() {
+                                            // If no heavy QEMU image is installed for Server/PC yet, default smoothly to Docker!
+                                            modal.engine_mode = DeviceEngineMode::Docker;
+                                            if let Some(prof) = default_docker_profile_for(k) {
+                                                modal.ram_mb = prof.recommended_ram_mb;
+                                                modal.cpus = prof.recommended_cpus;
+                                                modal.ports = prof.recommended_ports;
+                                            }
                                         } else {
+                                            modal.engine_mode = DeviceEngineMode::RealQemu;
                                             modal.ports = k.default_ports();
                                             modal.ram_mb = k.default_ram_mb().max(256);
                                             modal.cpus = 1;
@@ -1947,123 +2267,75 @@ pub fn render_add_node_modal(
                 ui.end_row();
 
                 if is_real_vm {
-                    if matches!(modal.kind, NodeKind::Hub | NodeKind::Internet) {
-                        ui.label("Runtime:");
-                        badge(ui, "Built-in Virtual Network (0 MB)", p.info, p.tint(p.info, 26));
-                        ui.end_row();
-                    } else if modal.kind.supports_real_vm_office() {
+                    // 1. Segmented Engine Mode selector for hybrid devices (Printer/NAS: 3-way; Server/PC: Docker vs QEMU; Other Office: Built-in vs QEMU)
+                    if modal.kind.supports_docker() || modal.kind.supports_real_vm_office() {
                         ui.label("Engine Mode:");
-                        ui.vertical(|ui| {
-                            let cur_office_label = if modal.use_builtin_office {
-                                "Built-in Engine (0 MB, Instant)".to_string()
-                            } else {
-                                matching_imgs
-                                    .iter()
-                                    .find(|i| Some(i.path.to_string_lossy().to_string()) == modal.selected_image_path)
-                                    .map(|i| format!("[Real VM] {} ({} MB)", i.label, i.size_mb))
-                                    .unwrap_or_else(|| "Select Linux / appliance .qcow2…".to_string())
-                            };
-                            egui::ComboBox::from_id_salt("add_node_office_mode")
-                                .selected_text(cur_office_label)
-                                .width(265.0)
-                                .show_ui(ui, |ui| {
-                                    if ui
-                                        .selectable_label(
-                                            modal.use_builtin_office,
-                                            "Built-in Engine (0 MB, Instant)",
-                                        )
-                                        .clicked()
-                                    {
-                                        modal.use_builtin_office = true;
-                                        modal.selected_image_path = None;
-                                        modal.ram_mb = 0;
-                                        modal.cpus = 1;
-                                        modal.ports = modal.kind.default_ports();
+                        ui.horizontal(|ui| {
+                            if modal.kind.is_office_device()
+                                && subtle_button(
+                                    ui,
+                                    p,
+                                    "Built-in (0 MB)",
+                                    modal.engine_mode == DeviceEngineMode::BuiltIn,
+                                )
+                                .clicked()
+                            {
+                                modal.engine_mode = DeviceEngineMode::BuiltIn;
+                                modal.selected_image_path = None;
+                                modal.ram_mb = 0;
+                                modal.cpus = 1;
+                                modal.ports = modal.kind.default_ports();
+                            }
+                            if modal.kind.supports_docker()
+                                && subtle_button(
+                                    ui,
+                                    p,
+                                    "Docker (Light)",
+                                    modal.engine_mode == DeviceEngineMode::Docker,
+                                )
+                                .clicked()
+                            {
+                                modal.engine_mode = DeviceEngineMode::Docker;
+                                if let Some(prof) = default_docker_profile_for(modal.kind) {
+                                    if modal.selected_docker_image.trim().is_empty() {
+                                        modal.selected_docker_image = prof.image_tag.to_string();
                                     }
-                                    if !matching_imgs.is_empty() {
-                                        ui.separator();
-                                        ui.label(
-                                            RichText::new("REAL QEMU VM IMAGES")
-                                                .size(9.5)
-                                                .strong()
-                                                .color(p.fg_dim),
-                                        );
-                                    }
-                                    for img in &matching_imgs {
-                                        let pstr = img.path.to_string_lossy().to_string();
-                                        let sel = !modal.use_builtin_office
-                                            && modal.selected_image_path.as_deref() == Some(pstr.as_str());
-                                        let tag = if img.kind == modal.kind {
-                                            format!("[Dedicated] {} ({} MB)", img.label, img.size_mb)
-                                        } else {
-                                            format!("[Linux Base] {} ({} MB)", img.label, img.size_mb)
-                                        };
-                                        if ui.selectable_label(sel, tag).clicked() {
-                                            modal.use_builtin_office = false;
-                                            modal.selected_image_path = Some(pstr);
-                                            modal.ram_mb = img.recommended_ram_mb.max(256);
-                                            modal.cpus = img.recommended_cpus;
-                                            modal.ports = modal.kind.default_ports();
-                                        }
-                                    }
-                                });
-
-                            ui.horizontal(|ui| {
-                                if subtle_button(ui, p, "Upload / Browse .qcow2…", file_picker.active).clicked() {
-                                    if let Err(e) = file_picker.open(FilePickerContext::AddNodeModal) {
-                                        *toast = Some(e);
-                                    }
+                                    modal.ram_mb = prof.recommended_ram_mb;
+                                    modal.cpus = prof.recommended_cpus;
+                                    modal.ports = prof.recommended_ports;
                                 }
-                                let dl_url = "https://cloud-images.ubuntu.com/";
-                                if subtle_button(ui, p, "Download Ubuntu Cloud…", false)
-                                    .on_hover_text(format!("Open official Linux cloud images: {dl_url}"))
-                                    .clicked()
-                                {
-                                    ui.ctx().open_url(egui::OpenUrl::new_tab(dl_url));
-                                    *toast = Some(format!("Opened {dl_url}"));
+                            }
+                            if subtle_button(
+                                ui,
+                                p,
+                                "Real QEMU VM",
+                                modal.engine_mode == DeviceEngineMode::RealQemu,
+                            )
+                            .clicked()
+                            {
+                                modal.engine_mode = DeviceEngineMode::RealQemu;
+                                if let Some(first) = matching_imgs.first() {
+                                    modal.selected_image_path = Some(first.path.to_string_lossy().to_string());
+                                    modal.ram_mb = first.recommended_ram_mb.max(256);
+                                    modal.cpus = first.recommended_cpus;
+                                    modal.ports = modal.kind.default_ports();
+                                } else {
+                                    modal.ram_mb = modal.kind.default_ram_mb().max(256);
+                                    modal.cpus = 1;
                                 }
-                            });
-
-                            if !modal.use_builtin_office {
-                                let hint = match modal.kind {
-                                    NodeKind::Printer => {
-                                        "Real Linux VM · Auto-forwards CUPS/IPP (:631), JetDirect (:9100), SSH (:22) + cloud-init seed"
-                                    }
-                                    NodeKind::Nas => {
-                                        "Real Linux VM · Auto-attaches 3× 2 GB virtual RAID bays (/dev/vdb–vdd) + forwards SMB (:445), HTTP (:80), NFS (:2049)"
-                                    }
-                                    NodeKind::IpCamera => {
-                                        "Real Linux VM · Auto-forwards RTSP (:554), ONVIF/HTTP (:8080), Web (:80), SSH (:22) + cloud-init seed"
-                                    }
-                                    NodeKind::IpPhone => {
-                                        "Real Linux VM · Auto-forwards SIP TCP/UDP (:5060), SIP TLS (:5061), Web (:80), SSH (:22) + cloud-init seed"
-                                    }
-                                    NodeKind::Fingerprint => {
-                                        "Real Linux VM · Auto-forwards Biometric (:4370), Attendance API (:8080), Web (:80), SSH (:22) + cloud-init seed"
-                                    }
-                                    _ => "Real QEMU VM mode",
-                                };
-                                ui.label(RichText::new(hint).size(10.5).color(p.accent));
                             }
                         });
                         ui.end_row();
-                    } else if modal.kind.is_office_device() {
+                    }
+
+                    // 2. Runtime-specific image picker row
+                    if matches!(modal.kind, NodeKind::Hub | NodeKind::Internet) {
                         ui.label("Runtime:");
-                        badge(
-                            ui,
-                            "Built-in Network Engine (0 MB)",
-                            p.accent,
-                            p.tint(p.accent, 26),
-                        );
+                        soft_badge(ui, p, "Built-in Virtual Network (0 MB)", p.info);
                         ui.end_row();
                     } else if modal.kind.is_fiber_device() {
                         ui.label("Runtime:");
-                        badge(
-                            ui,
-                            "Built-in Optical PON (0 MB)",
-                            Color32::from_rgb(0xEA, 0xB3, 0x08),
-                            p.tint(Color32::from_rgb(0xEA, 0xB3, 0x08), 26),
-                        );
+                        soft_badge(ui, p, "Built-in Optical PON (0 MB)", Color32::from_rgb(0xEA, 0xB3, 0x08));
                         ui.end_row();
                     } else if modal.kind == NodeKind::Switch {
                         ui.label("Switch Mode:");
@@ -2078,7 +2350,7 @@ pub fn render_add_node_modal(
                         };
                         egui::ComboBox::from_id_salt("add_node_sw_img")
                             .selected_text(cur_sw_label)
-                            .width(250.0)
+                            .width(290.0)
                             .show_ui(ui, |ui| {
                                 if ui
                                     .selectable_label(modal.use_fabric_switch, "Virtual Switch (Built-in, 0 MB)")
@@ -2101,6 +2373,190 @@ pub fn render_add_node_modal(
                                 }
                             });
                         ui.end_row();
+                    } else if modal.kind.is_office_device() && modal.engine_mode == DeviceEngineMode::BuiltIn {
+                        ui.label("Runtime:");
+                        soft_badge(ui, p, "Built-in Protocol Engine (0 MB, Instant)", p.accent);
+                        ui.end_row();
+                    } else if is_docker_mode {
+                        ui.label("Docker Image:");
+                        ui.vertical(|ui| {
+                            let def_prof = default_docker_profile_for(modal.kind);
+                            let selected_is_default = def_prof
+                                .map(|pr| pr.image_tag == modal.selected_docker_image.trim())
+                                .unwrap_or(false);
+                            let selected_ready = docker.host.has_image(&modal.selected_docker_image);
+
+                            // Primary selector + instant Build Default / Pull button right beside it!
+                            ui.horizontal(|ui| {
+                                let cur_dk_lbl = if modal.selected_docker_image.trim().is_empty() {
+                                    "Select Docker image…".to_string()
+                                } else {
+                                    modal.selected_docker_image.clone()
+                                };
+                                egui::ComboBox::from_id_salt("add_node_docker_img")
+                                    .selected_text(cur_dk_lbl)
+                                    .width(235.0)
+                                    .show_ui(ui, |ui| {
+                                        if let Some(prof) = def_prof {
+                                            ui.label(
+                                                RichText::new("LAB-ING DEFAULT (REALISTIC DEVICE)")
+                                                    .size(9.5)
+                                                    .strong()
+                                                    .color(p.fg_dim),
+                                            );
+                                            let st_tag = if docker.host.has_image(prof.image_tag) {
+                                                "Ready"
+                                            } else {
+                                                "Build Needed"
+                                            };
+                                            let sel = modal.selected_docker_image == prof.image_tag;
+                                            if ui
+                                                .selectable_label(sel, format!("{} [{}]", prof.image_tag, st_tag))
+                                                .on_hover_text(prof.display_name)
+                                                .clicked()
+                                            {
+                                                modal.selected_docker_image = prof.image_tag.to_string();
+                                                modal.ram_mb = prof.recommended_ram_mb;
+                                                modal.cpus = prof.recommended_cpus;
+                                                modal.ports = prof.recommended_ports;
+                                            }
+                                        }
+
+                                        ui.separator();
+                                        ui.label(
+                                            RichText::new("SUGGESTED IMAGES")
+                                                .size(9.5)
+                                                .strong()
+                                                .color(p.fg_dim),
+                                        );
+                                        for (img_ref, desc) in suggested_upstream_docker_images(modal.kind) {
+                                            let st_tag = if docker.host.has_image(img_ref) {
+                                                "Ready"
+                                            } else {
+                                                "Pull"
+                                            };
+                                            let sel = modal.selected_docker_image == *img_ref;
+                                            if ui
+                                                .selectable_label(sel, format!("{img_ref} [{st_tag}] — {desc}"))
+                                                .clicked()
+                                            {
+                                                modal.selected_docker_image = (*img_ref).to_string();
+                                            }
+                                        }
+
+                                        if !docker.host.custom_images.is_empty() {
+                                            ui.separator();
+                                            ui.label(
+                                                RichText::new("ADDED VIA LAB-ING")
+                                                    .size(9.5)
+                                                    .strong()
+                                                    .color(p.fg_dim),
+                                            );
+                                            for img_ref in &docker.host.custom_images {
+                                                let st_tag = if docker.host.has_image(img_ref) {
+                                                    "Ready"
+                                                } else {
+                                                    "Pull"
+                                                };
+                                                let sel = modal.selected_docker_image == *img_ref;
+                                                if ui
+                                                    .selectable_label(sel, format!("{img_ref} [{st_tag}]"))
+                                                    .clicked()
+                                                {
+                                                    modal.selected_docker_image = img_ref.clone();
+                                                }
+                                            }
+                                        }
+                                    });
+
+                                let can_op = docker.host.daemon_ready && !docker.image_op.active;
+                                if selected_ready {
+                                    soft_badge(ui, p, "Ready", p.accent);
+                                } else if selected_is_default {
+                                    ui.add_enabled_ui(can_op, |ui| {
+                                        if primary_button(ui, p, "Build Default").clicked() {
+                                            if let Some(bin) = docker.host.docker_bin.clone() {
+                                                if let Err(e) = docker.image_op.start_build_default(
+                                                    bin,
+                                                    docker.host.data_dir.clone(),
+                                                    modal.kind,
+                                                ) {
+                                                    *toast = Some(e);
+                                                }
+                                            }
+                                        }
+                                    });
+                                } else {
+                                    ui.add_enabled_ui(can_op, |ui| {
+                                        if primary_button(ui, p, "Pull").clicked() {
+                                            if let Some(bin) = docker.host.docker_bin.clone() {
+                                                let target = modal.selected_docker_image.clone();
+                                                if let Err(e) = docker.image_op.start_pull(bin, &target, Some(modal.kind)) {
+                                                    *toast = Some(e);
+                                                }
+                                            }
+                                        }
+                                    });
+                                }
+                            });
+
+                            // Pull custom image or Upload .tar archive directly inside modal
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut modal.docker_pull_input)
+                                        .hint_text("Pull image (e.g. nginx:alpine)")
+                                        .desired_width(170.0),
+                                );
+                                let can_op = docker.host.daemon_ready && !docker.image_op.active;
+                                ui.add_enabled_ui(can_op, |ui| {
+                                    if subtle_button(ui, p, "Pull", false).clicked() {
+                                        if let Some(bin) = docker.host.docker_bin.clone() {
+                                            let raw = modal.docker_pull_input.clone();
+                                            match docker.image_op.start_pull(bin, &raw, Some(modal.kind)) {
+                                                Ok(()) => modal.docker_pull_input.clear(),
+                                                Err(e) => *toast = Some(e),
+                                            }
+                                        }
+                                    }
+                                    if subtle_button(ui, p, "Upload .tar…", file_picker.active).clicked() {
+                                        if let Err(e) = file_picker.open(FilePickerContext::DockerTarAddNodeModal) {
+                                            *toast = Some(e);
+                                        }
+                                    }
+                                });
+                            });
+
+                            if let Some(err) = docker.host.daemon_error.clone() {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(&err).size(10.5).color(p.readable_accent(p.warn)));
+                                    if ui.small_button("Refresh").clicked() {
+                                        docker.host.refresh();
+                                    }
+                                });
+                            } else if docker.image_op.active {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(
+                                        RichText::new(&docker.image_op.label)
+                                            .size(11.0)
+                                            .strong()
+                                            .color(p.readable_accent(p.info)),
+                                    );
+                                });
+                                if let Some(last) = docker.image_op.recent_logs().last() {
+                                    ui.label(RichText::new(last).monospace().size(10.0).color(p.fg_dim));
+                                }
+                            } else if let Some(prof) = def_prof.filter(|_| selected_is_default) {
+                                ui.label(RichText::new(prof.short_desc).size(10.5).color(p.readable_accent(p.accent)));
+                            } else {
+                                ui.label(
+                                    RichText::new("Lightweight Linux container · Bridges eth1+ to L2 Fabric + host port forwarding")
+                                        .size(10.5)
+                                        .color(p.fg_muted),
+                                );
+                            }
+                        });
+                        ui.end_row();
                     } else {
                         ui.label("QEMU Disk Image:");
                         ui.vertical(|ui| {
@@ -2118,19 +2574,25 @@ pub fn render_add_node_modal(
                                     .unwrap_or_else(|| "Choose image…".to_string());
                                 egui::ComboBox::from_id_salt("add_node_qemu_img")
                                     .selected_text(cur_label)
-                                    .width(250.0)
+                                    .width(290.0)
                                     .show_ui(ui, |ui| {
                                         for img in &matching_imgs {
                                             let pstr = img.path.to_string_lossy().to_string();
                                             let sel = modal.selected_image_path.as_deref() == Some(pstr.as_str());
-                                            if ui
-                                                .selectable_label(sel, format!("{} ({} MB)", img.label, img.size_mb))
-                                                .clicked()
-                                            {
+                                            let lbl = if modal.kind.is_office_device() && img.kind != modal.kind {
+                                                format!("[Linux Base] {} ({} MB)", img.label, img.size_mb)
+                                            } else {
+                                                format!("{} ({} MB)", img.label, img.size_mb)
+                                            };
+                                            if ui.selectable_label(sel, lbl).clicked() {
                                                 modal.selected_image_path = Some(pstr);
-                                                modal.ram_mb = img.recommended_ram_mb;
+                                                modal.ram_mb = img.recommended_ram_mb.max(256);
                                                 modal.cpus = img.recommended_cpus;
-                                                modal.ports = img.recommended_ports;
+                                                modal.ports = if modal.kind.is_office_device() {
+                                                    modal.kind.default_ports()
+                                                } else {
+                                                    img.recommended_ports
+                                                };
                                             }
                                         }
                                     });
@@ -2145,7 +2607,14 @@ pub fn render_add_node_modal(
                                     NodeKind::Router => Some(("Download Official…", "https://mikrotik.com/download")),
                                     NodeKind::WifiAp => Some(("Download Official…", "https://downloads.openwrt.org/")),
                                     NodeKind::Firewall => Some(("Download Official…", "https://opnsense.org/download/")),
-                                    NodeKind::Server => Some(("Download Official…", "https://cloud-images.ubuntu.com/")),
+                                    NodeKind::Server
+                                    | NodeKind::Printer
+                                    | NodeKind::Nas
+                                    | NodeKind::IpCamera
+                                    | NodeKind::IpPhone
+                                    | NodeKind::Fingerprint => {
+                                        Some(("Download Ubuntu Cloud…", "https://cloud-images.ubuntu.com/"))
+                                    }
                                     NodeKind::Pc => Some(("Download Official…", "https://www.kali.org/get-kali/#kali-virtual-machines")),
                                     _ => None,
                                 };
@@ -2159,6 +2628,27 @@ pub fn render_add_node_modal(
                                     }
                                 }
                             });
+                            if modal.kind.is_office_device() {
+                                let hint = match modal.kind {
+                                    NodeKind::Printer => {
+                                        "Real Linux VM · Auto-forwards CUPS/IPP (:631), JetDirect (:9100), SSH (:22) + cloud-init"
+                                    }
+                                    NodeKind::Nas => {
+                                        "Real Linux VM · Auto-attaches 3× 2 GB RAID bays (/dev/vdb–vdd) + SMB (:445), HTTP (:80), NFS (:2049)"
+                                    }
+                                    NodeKind::IpCamera => {
+                                        "Real Linux VM · Auto-forwards RTSP (:554), ONVIF/HTTP (:8080), Web (:80), SSH (:22)"
+                                    }
+                                    NodeKind::IpPhone => {
+                                        "Real Linux VM · Auto-forwards SIP TCP/UDP (:5060), SIP TLS (:5061), Web (:80), SSH (:22)"
+                                    }
+                                    NodeKind::Fingerprint => {
+                                        "Real Linux VM · Auto-forwards Biometric (:4370), Attendance API (:8080), Web (:80), SSH (:22)"
+                                    }
+                                    _ => "Real QEMU VM mode",
+                                };
+                                ui.label(RichText::new(hint).size(10.5).color(p.readable_accent(p.accent)));
+                            }
                         });
                         ui.end_row();
                     }
@@ -2172,7 +2662,7 @@ pub fn render_add_node_modal(
                 ui.add(
                     egui::TextEdit::singleline(&mut modal.name_prefix)
                         .hint_text(format!("Auto ({}1, {}2…)", modal.kind.short_prefix(), modal.kind.short_prefix()))
-                        .desired_width(250.0),
+                        .desired_width(290.0),
                 );
                 ui.end_row();
 
@@ -2192,7 +2682,13 @@ pub fn render_add_node_modal(
             });
 
             ui.add_space(12.0);
-            let can_add = !is_real_vm || is_pure_fabric || modal.selected_image_path.is_some();
+            let can_add = if !is_real_vm || is_pure_fabric {
+                true
+            } else if is_docker_mode {
+                validate_docker_image_ref(&modal.selected_docker_image).is_ok()
+            } else {
+                modal.selected_image_path.is_some()
+            };
             ui.horizontal(|ui| {
                 if ui.add_enabled(can_add, egui::Button::new(RichText::new("+ Add to Canvas").color(p.primary_fg).strong()).fill(p.primary).corner_radius(CornerRadius::same(7))).clicked() {
                     let base_x = 140.0 + ((lab.nodes.len() % 4) as f32) * 220.0;
@@ -2204,6 +2700,11 @@ pub fn render_add_node_modal(
                             .find(|i| i.path.to_string_lossy() == *pstr)
                             .cloned()
                     });
+                    let chosen_docker = if is_docker_mode {
+                        validate_docker_image_ref(&modal.selected_docker_image).ok()
+                    } else {
+                        None
+                    };
 
                     for i in 0..modal.count {
                         let name = if modal.count == 1 && !modal.name_prefix.trim().is_empty() {
@@ -2225,7 +2726,11 @@ pub fn render_add_node_modal(
                                 n.state = NodeState::Stopped;
                                 n.cpu_pct = 0.0;
                                 n.mem_used_mb = 0;
-                                if !is_pure_fabric {
+                                if let Some(dk_img) = &chosen_docker {
+                                    n.docker_image = Some(dk_img.clone());
+                                    n.vm_image_label = Some(format!("Docker · {dk_img}"));
+                                    n.os_version = dk_img.clone();
+                                } else if !is_pure_fabric {
                                     if let Some(img) = &chosen_img {
                                         n.vm_image_path = Some(img.path.to_string_lossy().to_string());
                                         n.vm_image_label = Some(img.label.clone());
@@ -2235,7 +2740,8 @@ pub fn render_add_node_modal(
                             }
                         }
                     }
-                    *toast = Some(format!("Added {} {} node(s)", modal.count, modal.kind.label()));
+                    let mode_tag = if is_docker_mode { " (Docker)" } else { "" };
+                    *toast = Some(format!("Added {} {}{} node(s)", modal.count, modal.kind.label(), mode_tag));
                     modal.open = false;
                 }
                 if ui.button("Cancel").clicked() {

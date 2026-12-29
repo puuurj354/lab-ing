@@ -170,6 +170,12 @@ impl NodeKind {
         self.is_office_device()
     }
 
+    /// Devices that support the lightweight Docker Container engine mode
+    /// (Server, PC, Printer, NAS) alongside Built-in / Real QEMU.
+    pub fn supports_docker(&self) -> bool {
+        matches!(self, Self::Server | Self::Pc | Self::Printer | Self::Nas)
+    }
+
     pub fn is_fiber_device(&self) -> bool {
         matches!(self, Self::Olt | Self::Onu | Self::Splitter)
     }
@@ -646,6 +652,8 @@ pub struct Node {
     pub vm_image_path: Option<String>,
     #[serde(default)]
     pub vm_image_label: Option<String>,
+    #[serde(default)]
+    pub docker_image: Option<String>,
     pub interfaces: Vec<InterfaceConfig>,
     pub loopback_ip: Option<String>,
     pub static_routes: Vec<StaticRoute>,
@@ -727,6 +735,7 @@ impl Node {
             os_version,
             vm_image_path: None,
             vm_image_label: None,
+            docker_image: None,
             interfaces,
             loopback_ip: None,
             static_routes: Vec::new(),
@@ -781,19 +790,24 @@ impl Node {
         20000u16 + slot * 10
     }
 
+    /// True when this node runs as a lightweight Docker container wired into the L2 fabric.
+    pub fn is_docker_node(&self) -> bool {
+        self.docker_image.is_some()
+    }
+
     /// True when this Office IT device is configured to boot as a Real QEMU VM instead of the built-in engine.
     pub fn is_real_vm_office(&self) -> bool {
-        self.kind.supports_real_vm_office() && self.vm_image_path.is_some()
+        self.kind.supports_real_vm_office() && self.vm_image_path.is_some() && !self.is_docker_node()
     }
 
     /// True when this Office IT device runs on the built-in 0 MB protocol engine.
     pub fn is_builtin_office(&self) -> bool {
-        self.kind.is_office_device() && !self.is_real_vm_office()
+        self.kind.is_office_device() && !self.is_real_vm_office() && !self.is_docker_node()
     }
 
-    /// Dedicated localhost forwarded ports for Real-VM Office devices (Printer, NAS, CCTV, IP Phone, Fingerprint).
+    /// Dedicated localhost forwarded ports for Real-VM or Docker Office devices (Printer, NAS, CCTV, IP Phone, Fingerprint).
     pub fn office_vm_ports(&self) -> Option<OfficeVmPorts> {
-        if !self.is_real_vm_office() {
+        if !self.is_real_vm_office() && !(self.kind.is_office_device() && self.is_docker_node()) {
             return None;
         }
         let base = self.management_port();
@@ -1345,6 +1359,57 @@ impl DeviceLoginInfo {
             .to_lowercase();
         let hay = format!("{img} {path} {}", node.os_version.to_lowercase());
 
+        if is_real_vm && node.is_docker_node() {
+            let img_name = node
+                .docker_image
+                .as_deref()
+                .unwrap_or("alpine:latest");
+            let img_low = img_name.to_lowercase();
+            if img_low.contains("labing/printer") {
+                return Self {
+                    os_family: format!("Docker Printer ({img_name})"),
+                    username: "root".to_string(),
+                    password: "printer".to_string(),
+                    enable_or_sudo: Some("Real CUPS (:631) · JetDirect (:9100) · Status Web (:80)".to_string()),
+                    notes: "Lightweight Docker Network Printer wired into the L2 Ethernet fabric (eth1). Runs real CUPS/IPP, TCP 9100 raw print spooler, and Web status page. Double-click to open an instant container shell.".to_string(),
+                };
+            }
+            if img_low.contains("labing/nas") {
+                return Self {
+                    os_family: format!("Docker NAS Storage ({img_name})"),
+                    username: "root".to_string(),
+                    password: "nasadmin".to_string(),
+                    enable_or_sudo: Some("Real Samba SMB (:445) · HTTP File Manager (:80) · Persistent /srv/nas".to_string()),
+                    notes: "Lightweight Docker NAS wired into the L2 Ethernet fabric (eth1/eth2). Runs real Samba SMB shares (/public, /backups, /office-docs), HTTP upload/browse UI, and persistent storage volume.".to_string(),
+                };
+            }
+            if img_low.contains("labing/server") {
+                return Self {
+                    os_family: format!("Docker Linux Server ({img_name})"),
+                    username: "root".to_string(),
+                    password: "server".to_string(),
+                    enable_or_sudo: Some("Real Nginx (:80) · OpenSSH (:22) · dnsmasq / tcpdump / iperf3".to_string()),
+                    notes: "Lightweight Docker Linux Server wired into the L2 Ethernet fabric (eth1/eth2). Boots in <1s with real Nginx, SSH, and full networking utilities.".to_string(),
+                };
+            }
+            if img_low.contains("labing/pc") {
+                return Self {
+                    os_family: format!("Docker Workstation PC ({img_name})"),
+                    username: "root".to_string(),
+                    password: "pc".to_string(),
+                    enable_or_sudo: Some("CLI Tools: udhcpc · ping · curl · nmap · smbclient · lp · nc".to_string()),
+                    notes: "Lightweight Docker Linux Workstation wired into the L2 Ethernet fabric (eth1). Ready for DHCP, ping, Nmap, Samba client, and JetDirect/CUPS printing.".to_string(),
+                };
+            }
+            return Self {
+                os_family: format!("Docker Container ({img_name})"),
+                username: "root".to_string(),
+                password: "(docker exec — no password)".to_string(),
+                enable_or_sudo: Some("L2 Fabric bridge via eth1 (when python3 is present in image)".to_string()),
+                notes: "Custom Docker container runtime. Double-click to attach an interactive shell via 'docker exec'. Host management ports are forwarded automatically on localhost.".to_string(),
+            };
+        }
+
         if node.is_builtin_office() {
             return match node.kind {
                 NodeKind::Printer => Self {
@@ -1617,5 +1682,23 @@ mod login_tests {
         assert_eq!(n_creds.username, "root");
         assert!(n_creds.os_family.contains("Real QEMU NAS"));
         assert!(n_creds.notes.contains("/dev/vdb"));
+
+        // Docker Printer & NAS are mutually exclusive with Built-in & Real-VM modes
+        let mut dk_prt = Node::new(13, "PRT-DK".into(), NodeKind::Printer, 0.0, 0.0, 1);
+        dk_prt.docker_image = Some("labing/printer:latest".into());
+        assert!(dk_prt.is_docker_node());
+        assert!(!dk_prt.is_builtin_office());
+        assert!(!dk_prt.is_real_vm_office());
+        assert!(dk_prt.office_vm_ports().is_some());
+        let dpc = DeviceLoginInfo::for_node(&dk_prt, true);
+        assert_eq!(dpc.username, "root");
+        assert_eq!(dpc.password, "printer");
+        assert!(dpc.os_family.contains("Docker Printer"));
+
+        let mut dk_nas = Node::new(14, "NAS-DK".into(), NodeKind::Nas, 0.0, 0.0, 2);
+        dk_nas.docker_image = Some("labing/nas:latest".into());
+        let dnc = DeviceLoginInfo::for_node(&dk_nas, true);
+        assert_eq!(dnc.password, "nasadmin");
+        assert!(dnc.os_family.contains("Docker NAS"));
     }
 }

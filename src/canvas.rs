@@ -612,7 +612,7 @@ pub fn render_topology_canvas(
                     actions.push(CanvasAction::OpenOfficePanel(nid));
                 } else if n.kind.is_fiber_device() {
                     actions.push(CanvasAction::OpenPonStatus(nid));
-                } else if is_real && is_vm_node {
+                } else if is_real && (is_vm_node || n.is_docker_node()) {
                     if is_desktop_pc {
                         if n.state == NodeState::Running {
                             actions.push(CanvasAction::OpenDesktop(nid));
@@ -1157,6 +1157,7 @@ pub fn render_topology_canvas(
                                     if is_real_vm {
                                         let is_office = node.is_builtin_office();
                                         let is_fiber = node.kind.is_fiber_device();
+                                        let is_docker = node.is_docker_node();
                                         let is_vm = QemuRuntimeManager::is_vm_node(node);
                                         let is_desktop_pc = QemuRuntimeManager::is_desktop_node(node);
                                         if is_office {
@@ -1173,6 +1174,20 @@ pub fn render_topology_canvas(
                                                 && ctx_menu_item(ui, p, CtxIcon::Terminal, "Open OLT / ONU Console", false)
                                             {
                                                 actions.push(CanvasAction::OpenConsole(node_id));
+                                                close_menu = true;
+                                            }
+                                        } else if is_docker {
+                                            if node.state == NodeState::Running {
+                                                if ctx_menu_item(ui, p, CtxIcon::Terminal, "Open Docker Shell", false) {
+                                                    actions.push(CanvasAction::OpenNativeTerminal { node_id, ssh: false });
+                                                    close_menu = true;
+                                                }
+                                            } else if ctx_menu_item(ui, p, CtxIcon::Play, "Start & Open Shell", false) {
+                                                actions.push(CanvasAction::BootAndOpenTerminal(node_id));
+                                                close_menu = true;
+                                            }
+                                            if ctx_menu_item(ui, p, CtxIcon::Key, "Login & Access Info…", false) {
+                                                actions.push(CanvasAction::ShowLoginInfo(node_id));
                                                 close_menu = true;
                                             }
                                         } else if is_vm {
@@ -1229,6 +1244,25 @@ pub fn render_topology_canvas(
                                             };
                                             if ctx_menu_item(ui, p, pwr_icon, pwr_lbl, false) {
                                                 actions.push(CanvasAction::NodePowerToggle(node_id));
+                                                close_menu = true;
+                                            }
+                                        } else if is_docker {
+                                            ui.separator();
+                                            if node.state == NodeState::Running {
+                                                if ctx_menu_item(ui, p, CtxIcon::Refresh, "Restart Container", false) {
+                                                    actions.push(CanvasAction::NodeReboot(node_id));
+                                                    close_menu = true;
+                                                }
+                                                if ctx_menu_item(ui, p, CtxIcon::Power, "Stop Container", true) {
+                                                    actions.push(CanvasAction::NodePowerToggle(node_id));
+                                                    close_menu = true;
+                                                }
+                                            } else if ctx_menu_item(ui, p, CtxIcon::Play, "Start Container", false) {
+                                                actions.push(CanvasAction::NodePowerToggle(node_id));
+                                                close_menu = true;
+                                            }
+                                            if ctx_menu_item(ui, p, CtxIcon::Wipe, "Reset Storage", false) {
+                                                actions.push(CanvasAction::NodeWipe(node_id));
                                                 close_menu = true;
                                             }
                                         } else if is_vm {
@@ -1693,9 +1727,10 @@ fn draw_node(
         p.fg,
     );
 
-    // Subtitle line (QEMU image / Office Live Device / Optical PON / Virtual Switch)
+    // Subtitle line (QEMU image / Docker container / Office Live Device / Optical PON / Virtual Switch)
     let is_l2_fabric = node.kind.is_l2_transparent() && !node.kind.is_fiber_device() && node.vm_image_path.is_none();
     let is_office = node.is_builtin_office();
+    let is_docker = node.is_docker_node();
     let is_fiber = node.kind.is_fiber_device();
     if view.show.cpu_ram {
         let sub = if is_real_vm {
@@ -1712,6 +1747,13 @@ fn draw_node(
                     ip
                 } else {
                     node.kind.label().to_string()
+                }
+            } else if is_docker {
+                let img = node.docker_image.as_deref().unwrap_or("docker");
+                if node.state == NodeState::Running {
+                    format!("Docker · :{}", node.management_port() + 2)
+                } else {
+                    img.to_string()
                 }
             } else if node.state == NodeState::Running {
                 format!("QEMU {}M · :{}", node.mem_used_mb.max(node.ram_mb / 2), node.management_port())
@@ -1775,6 +1817,10 @@ fn draw_node(
         let tag_pos = Pos2::new(rect.max.x - 20.0 * z, rect.min.y + 11.0 * z);
         let col = if node.state == NodeState::Running { p.accent } else { p.info };
         draw_pill_label(painter, tag_pos, "LIVE", col, p.surface, (7.8 * z).clamp(7.0, 9.5));
+    } else if is_real_vm && is_docker {
+        let tag_pos = Pos2::new(rect.max.x - 26.0 * z, rect.min.y + 11.0 * z);
+        let col = if node.state == NodeState::Running { p.accent } else { p.info };
+        draw_pill_label(painter, tag_pos, "DOCKER", col, p.surface, (7.4 * z).clamp(6.8, 9.2));
     } else if is_real_vm && !is_l2_fabric {
         let tag_pos = Pos2::new(rect.max.x - 22.0 * z, rect.min.y + 11.0 * z);
         let col = if node.state == NodeState::Running { p.accent } else { p.violet };

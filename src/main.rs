@@ -2,6 +2,7 @@ mod accounts;
 mod app;
 mod canvas;
 mod catalog_data;
+mod docker_engine;
 mod model;
 mod office_engine;
 mod office_panel;

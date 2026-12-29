@@ -276,7 +276,7 @@ fn detect_vnc_viewer() -> Option<String> {
     None
 }
 
-fn find_binary(name: &str, extras: &[&str]) -> Option<PathBuf> {
+pub(crate) fn find_binary(name: &str, extras: &[&str]) -> Option<PathBuf> {
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in path_var.split(':') {
             let cand = Path::new(dir).join(name);
@@ -461,6 +461,8 @@ pub struct AsyncFilePicker {
 pub enum FilePickerContext {
     ImagesPage,
     AddNodeModal,
+    DockerTarImagesPage,
+    DockerTarAddNodeModal,
 }
 
 impl Default for AsyncFilePicker {
@@ -493,14 +495,37 @@ impl AsyncFilePicker {
         }
         let slot = Arc::clone(&self.result);
 
+        let is_docker_tar = matches!(
+            context,
+            FilePickerContext::DockerTarImagesPage | FilePickerContext::DockerTarAddNodeModal
+        );
         thread::spawn(move || {
             let output = if picker_cmd.0 {
+                if is_docker_tar {
+                    Command::new(&picker_cmd.1)
+                        .args([
+                            "--file-selection",
+                            "--title=Lab-ing — Select Docker Image Archive (.tar)",
+                            "--file-filter=Docker Image Archives (*.tar *.tar.gz *.tgz) | *.tar *.tar.gz *.tgz",
+                            "--file-filter=All files | *",
+                        ])
+                        .output()
+                } else {
+                    Command::new(&picker_cmd.1)
+                        .args([
+                            "--file-selection",
+                            "--title=Lab-ing — Select QEMU Disk Image",
+                            "--file-filter=VM Disk Images (*.qcow2 *.img *.raw *.vmdk *.iso) | *.qcow2 *.img *.raw *.vmdk *.iso",
+                            "--file-filter=All files | *",
+                        ])
+                        .output()
+                }
+            } else if is_docker_tar {
                 Command::new(&picker_cmd.1)
                     .args([
-                        "--file-selection",
-                        "--title=Lab-ing — Select QEMU Disk Image",
-                        "--file-filter=VM Disk Images (*.qcow2 *.img *.raw *.vmdk *.iso) | *.qcow2 *.img *.raw *.vmdk *.iso",
-                        "--file-filter=All files | *",
+                        "--getopenfilename",
+                        ".",
+                        "*.tar *.tar.gz *.tgz | Docker Image Archives",
                     ])
                     .output()
             } else {
@@ -797,33 +822,7 @@ impl QemuRuntimeManager {
             )
         };
 
-        let mut cmd = Command::new(term);
-        match term {
-            "gnome-terminal" | "ptyxis" | "kgx" => {
-                cmd.args(["--title", &title, "--", shell, "-c", &inner_cmd]);
-            }
-            "konsole" | "kitty" | "alacritty" | "xfce4-terminal" => {
-                cmd.args(["--title", &title, "-e", shell, "-c", &inner_cmd]);
-            }
-            "wezterm" => {
-                cmd.args(["start", "--", shell, "-c", &inner_cmd]);
-            }
-            "tilix" => {
-                cmd.args(["-t", &title, "-e", &format!("{shell} -c \"{inner_cmd}\"")]);
-            }
-            "xterm" => {
-                cmd.args(["-T", &title, "-e", shell, "-c", &inner_cmd]);
-            }
-            _ => {
-                cmd.args(["-e", shell, "-c", &inner_cmd]);
-            }
-        }
-
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("Failed to launch {term}: {e}"))?;
+        launch_terminal_emulator(term, shell, &title, &inner_cmd)?;
 
         Ok(format!(
             "Opened {} in {} ({})",
@@ -924,6 +923,9 @@ impl QemuRuntimeManager {
     }
 
     pub fn is_desktop_node(node: &Node) -> bool {
+        if node.is_docker_node() {
+            return false;
+        }
         if node.kind == NodeKind::Pc {
             return true;
         }
@@ -991,7 +993,7 @@ impl QemuRuntimeManager {
     }
 
     pub fn is_vm_node(node: &Node) -> bool {
-        if !node.kind.has_console() || node.kind.is_fiber_device() {
+        if node.is_docker_node() || !node.kind.has_console() || node.kind.is_fiber_device() {
             return false;
         }
         if node.kind.is_office_device() {
@@ -1997,6 +1999,43 @@ fn decode_ethernet_frame(seq: u32, time_s: f32, data: &[u8]) -> PacketFrame {
 
 fn format_mac(b: &[u8]) -> String {
     format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", b[0], b[1], b[2], b[3], b[4], b[5])
+}
+
+/// Shared native terminal launcher reused by both QEMU Serial/SSH and Docker `exec` consoles.
+pub(crate) fn launch_terminal_emulator(
+    term: &str,
+    shell: &str,
+    title: &str,
+    inner_cmd: &str,
+) -> Result<(), String> {
+    let mut cmd = Command::new(term);
+    match term {
+        "gnome-terminal" | "ptyxis" | "kgx" => {
+            cmd.args(["--title", title, "--", shell, "-c", inner_cmd]);
+        }
+        "konsole" | "kitty" | "alacritty" | "xfce4-terminal" => {
+            cmd.args(["--title", title, "-e", shell, "-c", inner_cmd]);
+        }
+        "wezterm" => {
+            cmd.args(["start", "--", shell, "-c", inner_cmd]);
+        }
+        "tilix" => {
+            cmd.args(["-t", title, "-e", &format!("{shell} -c \"{inner_cmd}\"")]);
+        }
+        "xterm" => {
+            cmd.args(["-T", title, "-e", shell, "-c", inner_cmd]);
+        }
+        _ => {
+            cmd.args(["-e", shell, "-c", inner_cmd]);
+        }
+    }
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Failed to launch {term}: {e}"))?;
+    Ok(())
 }
 
 /// Builds the QEMU `-netdev user,id=mgmt,...` host-forwarding argument for `node`.

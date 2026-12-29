@@ -3,6 +3,7 @@ use crate::canvas::{
     render_topology_canvas, render_topology_toolbar, zone_accent_color, CanvasAction,
     CanvasViewState,
 };
+use crate::docker_engine::{default_docker_profile_for, DockerRuntimeManager};
 use crate::model::*;
 use crate::office_engine::{wall_clock_date_hms, OfficeDeviceManager};
 use crate::office_panel::{render_office_device_panels, OfficePanelUiState};
@@ -111,6 +112,7 @@ pub struct LabingApp {
     pub last_saved_label: String,
 
     pub qemu: QemuRuntimeManager,
+    pub docker: DockerRuntimeManager,
     pub office_mgr: OfficeDeviceManager,
     pub pro: ProToolsUiState,
     pub file_picker: AsyncFilePicker,
@@ -156,6 +158,7 @@ impl LabingApp {
         force_login_screen: bool,
     ) -> Self {
         let qemu = QemuRuntimeManager::new();
+        let docker = DockerRuntimeManager::new(qemu.host.data_dir.clone());
         let account_store = AccountStore::load(qemu.host.data_dir.clone());
 
         let mut app = Self {
@@ -179,6 +182,7 @@ impl LabingApp {
             workspace_dirty: false,
             last_saved_label: "Synced".to_string(),
             qemu,
+            docker,
             office_mgr: OfficeDeviceManager::new(),
             pro: ProToolsUiState::default(),
             file_picker: AsyncFilePicker::default(),
@@ -239,6 +243,7 @@ impl LabingApp {
 
     fn enter_account(&mut self, rec: AccountRecord, ctx: &egui::Context) {
         self.qemu.set_active_account(&rec.username);
+        self.docker.set_account(&rec.username);
         let ws = self.account_store.load_workspace(&rec.username);
         self.saved_labs = ws.labs;
         self.active_lab_idx = ws
@@ -267,6 +272,7 @@ impl LabingApp {
     fn reset_lab_runtime_state(&mut self, stop_qemu: bool) {
         if stop_qemu {
             self.qemu.stop_all();
+            self.docker.stop_all();
             for l in &mut self.saved_labs {
                 if l.mode == LabMode::RealQemu {
                     l.stop_all();
@@ -420,7 +426,19 @@ impl LabingApp {
                     self.add_node_modal.name_prefix.clear();
                     self.add_node_modal.selected_image_path = None;
                     self.add_node_modal.use_fabric_switch = self.add_node_modal.kind == NodeKind::Switch;
-                    self.add_node_modal.use_builtin_office = self.add_node_modal.kind.is_office_device();
+                    self.add_node_modal.engine_mode = if self.add_node_modal.kind.is_office_device() {
+                        DeviceEngineMode::BuiltIn
+                    } else if self.add_node_modal.kind.supports_docker()
+                        && self.qemu.host.images_for_kind(self.add_node_modal.kind).is_empty()
+                    {
+                        DeviceEngineMode::Docker
+                    } else {
+                        DeviceEngineMode::RealQemu
+                    };
+                    if let Some(prof) = default_docker_profile_for(self.add_node_modal.kind) {
+                        self.add_node_modal.selected_docker_image = prof.image_tag.to_string();
+                    }
+                    self.docker.host.refresh();
                 }
                 CanvasAction::OpenConsole(nid) => {
                     self.open_or_focus_console(nid);
@@ -511,7 +529,7 @@ impl LabingApp {
                 CanvasAction::OpenOfficePanel(nid) => {
                     let is_real = self.active_lab().map(|l| l.mode == LabMode::RealQemu).unwrap_or(false);
                     if let Some(n) = self.active_lab().and_then(|l| l.node(nid)).cloned() {
-                        if is_real && n.is_real_vm_office() {
+                        if is_real && (n.is_real_vm_office() || n.is_docker_node()) {
                             self.login_info_node_id = Some(nid);
                             continue;
                         }
@@ -545,31 +563,73 @@ impl LabingApp {
                     }
                 }
                 CanvasAction::OpenNativeTerminal { node_id, ssh } => {
-                    if let Some(n) = self.active_lab().and_then(|l| l.node(node_id)) {
-                        let name = n.name.clone();
-                        match self.qemu.open_native_terminal(&name, node_id, ssh) {
-                            Ok(m) => self.set_toast(m, now),
-                            Err(e) => self.set_toast(e, now),
+                    if let Some(n) = self.active_lab().and_then(|l| l.node(node_id)).cloned() {
+                        if n.is_docker_node() {
+                            match self.docker.open_native_terminal(
+                                &n.name,
+                                node_id,
+                                self.qemu.host.detected_terminal.as_deref(),
+                                &self.qemu.host.detected_shell,
+                            ) {
+                                Ok(m) => self.set_toast(m, now),
+                                Err(e) => self.set_toast(e, now),
+                            }
+                        } else {
+                            match self.qemu.open_native_terminal(&n.name, node_id, ssh) {
+                                Ok(m) => self.set_toast(m, now),
+                                Err(e) => self.set_toast(e, now),
+                            }
                         }
                     }
                 }
                 CanvasAction::BootAndOpenTerminal(nid) => {
                     if let Some(lab_snap) = self.active_lab().cloned() {
                         if let Some(node_snap) = lab_snap.node(nid).cloned() {
-                            match self.qemu.start_node(&lab_snap, &node_snap) {
-                                Ok(start_msg) => {
-                                    if let Some(lab) = self.active_lab_mut() {
-                                        if let Some(nm) = lab.node_mut(nid) {
-                                            nm.state = NodeState::Running;
+                            if node_snap.is_docker_node() {
+                                match self.docker.start_node(
+                                    &lab_snap,
+                                    &node_snap,
+                                    std::sync::Arc::clone(&self.qemu.fabric),
+                                    self.qemu.fabric_started_at(),
+                                ) {
+                                    Ok(start_msg) => {
+                                        if let Some(lab) = self.active_lab_mut() {
+                                            if let Some(nm) = lab.node_mut(nid) {
+                                                nm.state = NodeState::Running;
+                                            }
+                                            lab.running = true;
                                         }
-                                        lab.running = true;
+                                        if let Some(lab) = self.active_lab() {
+                                            self.qemu.sync_fabric(lab);
+                                        }
+                                        match self.docker.open_native_terminal(
+                                            &node_snap.name,
+                                            nid,
+                                            self.qemu.host.detected_terminal.as_deref(),
+                                            &self.qemu.host.detected_shell,
+                                        ) {
+                                            Ok(tmsg) => self.set_toast(format!("{start_msg} · {tmsg}"), now),
+                                            Err(e) => self.set_toast(format!("{start_msg} ({e})"), now),
+                                        }
                                     }
-                                    match self.qemu.open_native_terminal(&node_snap.name, nid, false) {
-                                        Ok(tmsg) => self.set_toast(format!("{start_msg} · {tmsg}"), now),
-                                        Err(e) => self.set_toast(format!("{start_msg} ({e})"), now),
-                                    }
+                                    Err(e) => self.set_toast(format!("Docker error: {e}"), now),
                                 }
-                                Err(e) => self.set_toast(format!("QEMU error: {e}"), now),
+                            } else {
+                                match self.qemu.start_node(&lab_snap, &node_snap) {
+                                    Ok(start_msg) => {
+                                        if let Some(lab) = self.active_lab_mut() {
+                                            if let Some(nm) = lab.node_mut(nid) {
+                                                nm.state = NodeState::Running;
+                                            }
+                                            lab.running = true;
+                                        }
+                                        match self.qemu.open_native_terminal(&node_snap.name, nid, false) {
+                                            Ok(tmsg) => self.set_toast(format!("{start_msg} · {tmsg}"), now),
+                                            Err(e) => self.set_toast(format!("{start_msg} ({e})"), now),
+                                        }
+                                    }
+                                    Err(e) => self.set_toast(format!("QEMU error: {e}"), now),
+                                }
                             }
                         }
                     }
@@ -615,12 +675,54 @@ impl LabingApp {
                         .and_then(|l| l.node(nid))
                         .map(|n| n.is_builtin_office())
                         .unwrap_or(false);
+                    let is_docker = self
+                        .active_lab()
+                        .and_then(|l| l.node(nid))
+                        .map(|n| n.is_docker_node())
+                        .unwrap_or(false);
                     let is_fiber = self
                         .active_lab()
                         .and_then(|l| l.node(nid))
                         .map(|n| n.kind.is_fiber_device())
                         .unwrap_or(false);
-                    if is_real && is_fiber {
+                    if is_real && is_docker {
+                        if self.docker.is_running(nid) {
+                            let msg = self.docker.stop_node(nid);
+                            let any_rt = self.qemu.running_count() > 0 || self.docker.running_count() > 0;
+                            if let Some(lab) = self.active_lab_mut() {
+                                if let Some(n) = lab.node_mut(nid) {
+                                    n.state = NodeState::Stopped;
+                                    n.cpu_pct = 0.0;
+                                    n.mem_used_mb = 0;
+                                }
+                                lab.running = any_rt || lab.nodes.iter().any(|n| n.state == NodeState::Running);
+                            }
+                            self.set_toast(msg, now);
+                        } else if let Some(lab_snap) = self.active_lab().cloned() {
+                            if let Some(node_snap) = lab_snap.node(nid).cloned() {
+                                match self.docker.start_node(
+                                    &lab_snap,
+                                    &node_snap,
+                                    std::sync::Arc::clone(&self.qemu.fabric),
+                                    self.qemu.fabric_started_at(),
+                                ) {
+                                    Ok(msg) => {
+                                        if let Some(lab) = self.active_lab_mut() {
+                                            if let Some(n) = lab.node_mut(nid) {
+                                                n.state = NodeState::Running;
+                                            }
+                                            lab.running = true;
+                                        }
+                                        if let Some(lab) = self.active_lab() {
+                                            self.qemu.sync_fabric(lab);
+                                        }
+                                        self.set_toast(msg, now);
+                                    }
+                                    Err(e) => self.set_toast(format!("Docker error: {e}"), now),
+                                }
+                            }
+                        }
+                    } else if is_real && is_fiber {
                         let any_vms = self.qemu.running_count() > 0;
                         let msg = if let Some(lab) = self.active_lab_mut() {
                             let m = if let Some(n) = lab.node_mut(nid) {
@@ -742,7 +844,35 @@ impl LabingApp {
                 }
                 CanvasAction::NodeReboot(nid) => {
                     let is_real = self.active_lab().map(|l| l.mode == LabMode::RealQemu).unwrap_or(false);
-                    if is_real {
+                    let is_docker = self
+                        .active_lab()
+                        .and_then(|l| l.node(nid))
+                        .map(|n| n.is_docker_node())
+                        .unwrap_or(false);
+                    if is_real && is_docker {
+                        self.docker.stop_node(nid);
+                        if let Some(lab_snap) = self.active_lab().cloned() {
+                            if let Some(node_snap) = lab_snap.node(nid).cloned() {
+                                match self.docker.start_node(
+                                    &lab_snap,
+                                    &node_snap,
+                                    std::sync::Arc::clone(&self.qemu.fabric),
+                                    self.qemu.fabric_started_at(),
+                                ) {
+                                    Ok(_) => {
+                                        if let Some(n) = self.active_lab_mut().and_then(|l| l.node_mut(nid)) {
+                                            n.state = NodeState::Running;
+                                        }
+                                        if let Some(lab) = self.active_lab() {
+                                            self.qemu.sync_fabric(lab);
+                                        }
+                                        self.set_toast(format!("Restarted Docker container {}", node_snap.name), now);
+                                    }
+                                    Err(e) => self.set_toast(format!("Docker restart error: {e}"), now),
+                                }
+                            }
+                        }
+                    } else if is_real {
                         match self.qemu.reset_node(nid) {
                             Ok(m) => self.set_toast(m, now),
                             Err(e) => self.set_toast(e, now),
@@ -758,7 +888,24 @@ impl LabingApp {
                 }
                 CanvasAction::NodeWipe(nid) => {
                     let is_real = self.active_lab().map(|l| l.mode == LabMode::RealQemu).unwrap_or(false);
-                    if is_real {
+                    let is_docker = self
+                        .active_lab()
+                        .and_then(|l| l.node(nid))
+                        .map(|n| n.is_docker_node())
+                        .unwrap_or(false);
+                    if is_real && is_docker {
+                        if let Some(lid) = self.active_lab().map(|l| l.id.clone()) {
+                            match self.docker.wipe_node_data(&lid, nid) {
+                                Ok(m) => {
+                                    if let Some(n) = self.active_lab_mut().and_then(|l| l.node_mut(nid)) {
+                                        n.state = NodeState::Stopped;
+                                    }
+                                    self.set_toast(m, now);
+                                }
+                                Err(e) => self.set_toast(e, now),
+                            }
+                        }
+                    } else if is_real {
                         if let Some(lid) = self.active_lab().map(|l| l.id.clone()) {
                             match self.qemu.wipe_node_disk(&lid, nid) {
                                 Ok(m) => {
@@ -929,16 +1076,39 @@ impl LabingApp {
                     if lab_snap.mode == LabMode::RealQemu {
                         if lab_snap.running {
                             self.qemu.stop_all();
+                            self.docker.stop_all();
                             self.office_mgr.stop_all();
                             if let Some(lab) = self.active_lab_mut() {
                                 lab.stop_all();
                             }
-                            self.set_toast("Stopped all VMs & office devices cleanly".to_string(), now);
+                            self.set_toast("Stopped all VMs, Docker containers & office devices cleanly".to_string(), now);
                         } else {
                             let mut started = 0usize;
+                            let mut docker_started = 0usize;
                             let mut built_in_started = 0usize;
                             let mut first_err: Option<String> = None;
                             for n in &lab_snap.nodes {
+                                if n.is_docker_node() {
+                                    match self.docker.start_node(
+                                        &lab_snap,
+                                        n,
+                                        std::sync::Arc::clone(&self.qemu.fabric),
+                                        self.qemu.fabric_started_at(),
+                                    ) {
+                                        Ok(_) => {
+                                            if let Some(nm) = self.active_lab_mut().and_then(|l| l.node_mut(n.id)) {
+                                                nm.state = NodeState::Running;
+                                            }
+                                            docker_started += 1;
+                                        }
+                                        Err(e) => {
+                                            if first_err.is_none() {
+                                                first_err = Some(e);
+                                            }
+                                        }
+                                    }
+                                    continue;
+                                }
                                 if n.is_builtin_office() {
                                     match self.office_mgr.start_device(
                                         n,
@@ -981,16 +1151,21 @@ impl LabingApp {
                                 }
                             }
                             if let Some(lab) = self.active_lab_mut() {
-                                lab.running = started > 0 || built_in_started > 0;
+                                lab.running = started > 0 || docker_started > 0 || built_in_started > 0;
                             }
                             if let Some(lab) = self.active_lab() {
                                 self.qemu.sync_fabric(lab);
                             }
                             if let Some(err) = first_err {
-                                self.set_toast(format!("Started {started} VM(s); error: {err}"), now);
-                            } else if started > 0 {
                                 self.set_toast(
-                                    format!("Booted {started} real QEMU VM(s) via {}", self.qemu.host.accel_label()),
+                                    format!("Started {started} VM(s), {docker_started} Docker; error: {err}"),
+                                    now,
+                                );
+                            } else if started > 0 || docker_started > 0 {
+                                self.set_toast(
+                                    format!(
+                                        "Started {started} QEMU VM(s) & {docker_started} Docker container(s)"
+                                    ),
                                     now,
                                 );
                             } else {
@@ -1804,6 +1979,7 @@ impl LabingApp {
             if let Some(node) = self.active_lab().and_then(|l| l.node(nid)).cloned() {
                 let creds = DeviceLoginInfo::for_node(&node, is_real_vm);
                 let vm_info = self.qemu.vm_info(nid).cloned();
+                let docker_info = self.docker.container_info(nid).cloned();
                 let mut copied_msg: Option<String> = None;
                 let mut launch_term = false;
                 let mut launch_desktop = false;
@@ -1811,7 +1987,9 @@ impl LabingApp {
                 let mut launch_sim_console = false;
                 let mut close_clicked = false;
                 let is_desktop_pc = QemuRuntimeManager::is_desktop_node(&node);
+                let is_docker = is_real_vm && node.is_docker_node();
                 let is_vm = is_real_vm && QemuRuntimeManager::is_vm_node(&node);
+                let has_host_ports = is_vm || is_docker;
 
                 egui::Window::new(format!("Login & Access Info — {}", node.name))
                     .id(egui::Id::new(("login_info_modal", nid)))
@@ -1826,6 +2004,8 @@ impl LabingApp {
                             if let Some(info) = &vm_info {
                                 badge(ui, &format!("Running · PID {} · {}", info.pid, info.accel), p.accent, p.tint(p.accent, 28));
                                 badge(ui, &format!("RSS {} MB", info.rss_mb), p.info, p.tint(p.info, 24));
+                            } else if let Some(dinfo) = &docker_info {
+                                badge(ui, &format!("Running · Docker ({})", dinfo.container_name), p.accent, p.tint(p.accent, 28));
                             } else if is_real_vm {
                                 badge(ui, "Stopped", p.fg_dim, p.bg_elev_2);
                             } else {
@@ -1861,7 +2041,7 @@ impl LabingApp {
                             }
                         });
 
-                        if is_vm {
+                        if has_host_ports {
                             let wb = node.management_port();
                             let ssh = wb + 1;
                             let web = wb + 2;
@@ -2112,7 +2292,7 @@ impl LabingApp {
                                     launch_office_panel = true;
                                 }
                             }
-                            if is_vm {
+                            if is_vm || is_docker {
                                 if is_desktop_pc {
                                     let d_lbl = if node.state == NodeState::Running {
                                         "Open Desktop"
@@ -2123,7 +2303,13 @@ impl LabingApp {
                                         launch_desktop = true;
                                     }
                                 }
-                                let btn_lbl = if node.state == NodeState::Running {
+                                let btn_lbl = if is_docker {
+                                    if node.state == NodeState::Running {
+                                        "Open Docker Shell"
+                                    } else {
+                                        "Start & Open Shell"
+                                    }
+                                } else if node.state == NodeState::Running {
                                     "Open Terminal"
                                 } else {
                                     "Start & Open Terminal"
@@ -2513,10 +2699,33 @@ impl eframe::App for LabingApp {
                                     self.add_node_modal.cpus = added.recommended_cpus;
                                     self.add_node_modal.ports = added.recommended_ports;
                                     self.add_node_modal.use_fabric_switch = false;
-                                    self.add_node_modal.use_builtin_office = false;
+                                    self.add_node_modal.engine_mode = DeviceEngineMode::RealQemu;
                                     self.set_toast(format!("Uploaded & selected '{}'", added.label), now);
                                 }
                                 Err(e) => self.set_toast(e, now),
+                            }
+                        }
+                        FilePickerContext::DockerTarImagesPage => {
+                            if let Some(bin) = self.docker.host.docker_bin.clone() {
+                                if let Err(e) = self.docker.image_op.start_import_tar(bin, path, None) {
+                                    self.set_toast(e, now);
+                                }
+                            } else {
+                                self.set_toast("Docker CLI not found on this machine.".to_string(), now);
+                            }
+                        }
+                        FilePickerContext::DockerTarAddNodeModal => {
+                            if let Some(bin) = self.docker.host.docker_bin.clone() {
+                                let target_kind = self.add_node_modal.kind;
+                                if let Err(e) = self
+                                    .docker
+                                    .image_op
+                                    .start_import_tar(bin, path, Some(target_kind))
+                                {
+                                    self.set_toast(e, now);
+                                }
+                            } else {
+                                self.set_toast("Docker CLI not found on this machine.".to_string(), now);
                             }
                         }
                     }
@@ -2527,6 +2736,26 @@ impl eframe::App for LabingApp {
         }
         if self.file_picker.active {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        }
+
+        // Poll background Docker image build / pull / tar-import task
+        if let Some(op_res) = self.docker.image_op.poll() {
+            self.docker.host.refresh();
+            if op_res.success {
+                if let Some(tag) = op_res.image_tag {
+                    self.docker.host.register_custom_image(&tag);
+                    if self.add_node_modal.open
+                        && op_res.target_kind.map(|k| k == self.add_node_modal.kind).unwrap_or(true)
+                    {
+                        self.add_node_modal.selected_docker_image = tag;
+                        self.add_node_modal.engine_mode = DeviceEngineMode::Docker;
+                    }
+                }
+            }
+            self.set_toast(op_res.message, now);
+        }
+        if self.docker.image_op.active {
+            ctx.request_repaint_after(std::time::Duration::from_millis(180));
         }
 
         // Periodic live simulation tick
@@ -2541,6 +2770,7 @@ impl eframe::App for LabingApp {
                 }
                 if is_real_vm {
                     self.qemu.poll_processes(&mut self.saved_labs[idx]);
+                    self.docker.poll_containers(&mut self.saved_labs[idx]);
                     if self.capture_win.open && !self.capture_win.paused {
                         let real_frames = self.qemu.drain_captured_frames();
                         self.capture_win.frames.extend(real_frames);
@@ -2653,6 +2883,7 @@ impl eframe::App for LabingApp {
                             &p,
                             &mut self.saved_labs[idx],
                             &mut self.qemu,
+                            &mut self.docker,
                             &mut self.bulk_state,
                             &mut go_topology,
                             &mut self.workspace_dirty,
@@ -2697,6 +2928,7 @@ impl eframe::App for LabingApp {
                         ui,
                         &p,
                         &mut self.qemu,
+                        &mut self.docker,
                         &mut self.custom_img_input,
                         &mut self.file_picker,
                         &mut page_toast,
@@ -2826,6 +3058,7 @@ impl eframe::App for LabingApp {
                 &p,
                 &mut self.saved_labs[idx],
                 &self.qemu,
+                &mut self.docker,
                 &mut self.add_node_modal,
                 &mut self.file_picker,
                 &mut page_toast,
