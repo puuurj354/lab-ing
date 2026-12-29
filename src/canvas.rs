@@ -62,6 +62,7 @@ pub enum CanvasAction {
     InspectNode(u32),
     OpenQuickConfig(u32),
     OpenRenameNode(u32),
+    OpenEditEngine(u32),
     NodePowerToggle(u32),
     NodeGracefulShutdown(u32),
     NodeReboot(u32),
@@ -1360,6 +1361,13 @@ pub fn render_topology_canvas(
                                             actions.push(CanvasAction::OpenRenameNode(node_id));
                                             close_menu = true;
                                         }
+                                        if !matches!(node.kind, NodeKind::Hub | NodeKind::Internet)
+                                            && !node.kind.is_fiber_device()
+                                            && ctx_menu_item(ui, p, CtxIcon::Sliders, "Change Engine / Image…", false)
+                                        {
+                                            actions.push(CanvasAction::OpenEditEngine(node_id));
+                                            close_menu = true;
+                                        }
                                         if is_office || is_fiber {
                                             ui.separator();
                                             let pwr_lbl = if node.state == NodeState::Running {
@@ -1452,6 +1460,13 @@ pub fn render_topology_canvas(
                                         }
                                         if ctx_menu_item(ui, p, CtxIcon::Edit, "Rename…", false) {
                                             actions.push(CanvasAction::OpenRenameNode(node_id));
+                                            close_menu = true;
+                                        }
+                                        if !matches!(node.kind, NodeKind::Hub | NodeKind::Internet)
+                                            && !node.kind.is_fiber_device()
+                                            && ctx_menu_item(ui, p, CtxIcon::Sliders, "Change Engine / Image…", false)
+                                        {
+                                            actions.push(CanvasAction::OpenEditEngine(node_id));
                                             close_menu = true;
                                         }
                                         ui.separator();
@@ -1919,7 +1934,11 @@ fn draw_node(
             } else if is_docker {
                 let img = node.docker_image.as_deref().unwrap_or("docker");
                 if node.state == NodeState::Running {
-                    format!("Docker · :{}", node.management_port() + 2)
+                    if node.mem_used_mb > 0 {
+                        format!("Docker {:.1}% · {}M", node.cpu_pct, node.mem_used_mb)
+                    } else {
+                        format!("Docker · :{}", node.management_port() + 2)
+                    }
                 } else {
                     img.to_string()
                 }

@@ -140,6 +140,82 @@ impl Default for AddNodeModalState {
     }
 }
 
+pub struct EditEngineModalState {
+    pub open: bool,
+    pub node_id: u32,
+    pub kind: NodeKind,
+    pub node_name: String,
+    pub engine_mode: DeviceEngineMode,
+    pub use_fabric_switch: bool,
+    pub selected_image_path: Option<String>,
+    pub selected_docker_image: String,
+    pub docker_pull_input: String,
+    pub ram_mb: u32,
+    pub cpus: u8,
+}
+
+impl Default for EditEngineModalState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            node_id: 0,
+            kind: NodeKind::Router,
+            node_name: String::new(),
+            engine_mode: DeviceEngineMode::RealQemu,
+            use_fabric_switch: true,
+            selected_image_path: None,
+            selected_docker_image: String::new(),
+            docker_pull_input: String::new(),
+            ram_mb: 256,
+            cpus: 1,
+        }
+    }
+}
+
+impl EditEngineModalState {
+    pub fn from_node(node: &Node) -> Self {
+        let engine_mode = if node.is_docker_node() {
+            DeviceEngineMode::Docker
+        } else if node.is_builtin_office()
+            || (node.kind == NodeKind::Switch && node.vm_image_path.is_none())
+        {
+            DeviceEngineMode::BuiltIn
+        } else {
+            DeviceEngineMode::RealQemu
+        };
+        let default_dk = node
+            .docker_image
+            .clone()
+            .or_else(|| default_docker_profile_for(node.kind).map(|p| p.image_tag.to_string()))
+            .unwrap_or_default();
+        Self {
+            open: true,
+            node_id: node.id,
+            kind: node.kind,
+            node_name: node.name.clone(),
+            engine_mode,
+            use_fabric_switch: node.kind == NodeKind::Switch && node.vm_image_path.is_none(),
+            selected_image_path: node.vm_image_path.clone(),
+            selected_docker_image: default_dk,
+            docker_pull_input: String::new(),
+            ram_mb: node.ram_mb,
+            cpus: node.cpus.max(1),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AppliedEngineChange {
+    pub node_id: u32,
+    pub engine_mode: DeviceEngineMode,
+    pub vm_image_path: Option<String>,
+    pub vm_image_label: Option<String>,
+    pub docker_image: Option<String>,
+    pub os_version: String,
+    pub ram_mb: u32,
+    pub cpus: u8,
+}
+
 pub struct NewLabModalState {
     pub open: bool,
     pub name: String,
@@ -700,7 +776,15 @@ fn render_qemu_bulk_page(
                         }
                     } else if let Some(dinfo) = docker.container_info(n.id) {
                         soft_badge(ui, p, "Docker Running", p.accent);
-                        ui.label(RichText::new("Container").monospace().color(p.fg_muted));
+                        let metrics_txt = if dinfo.mem_used_mb > 0 {
+                            format!("{:.1}% · {}M", dinfo.cpu_pct, dinfo.mem_used_mb)
+                        } else {
+                            "Starting…".to_string()
+                        };
+                        let m_resp = ui.label(RichText::new(metrics_txt).monospace().color(p.fg_muted));
+                        if !dinfo.mem_usage_label.is_empty() {
+                            m_resp.on_hover_text(format!("Docker RAM: {}", dinfo.mem_usage_label));
+                        }
                         ui.label(RichText::new(format!(":{}", dinfo.web_port)).monospace().color(p.primary));
                         ui.label(RichText::new(format!(":{}", dinfo.ssh_port)).monospace().color(p.info));
                         if subtle_button(ui, p, "Open Shell", false).clicked() {
@@ -2752,6 +2836,447 @@ pub fn render_add_node_modal(
     if !is_open {
         modal.open = false;
     }
+}
+
+/// Renders the "Change Engine / Image…" modal for an existing node on the canvas,
+/// allowing instant switching between Built-in / Docker / Real QEMU without deleting cables.
+#[allow(clippy::too_many_arguments)]
+pub fn render_edit_engine_modal(
+    ctx: &egui::Context,
+    p: &ThemePalette,
+    qemu: &QemuRuntimeManager,
+    docker: &mut DockerRuntimeManager,
+    modal: &mut EditEngineModalState,
+    file_picker: &mut AsyncFilePicker,
+    toast: &mut Option<String>,
+) -> Option<AppliedEngineChange> {
+    if !modal.open {
+        return None;
+    }
+
+    let matching_imgs = if modal.kind.supports_real_vm_office() {
+        qemu.host.images_for_office_vm(modal.kind)
+    } else {
+        qemu.host.images_for_kind(modal.kind)
+    };
+    let is_docker_mode = modal.kind.supports_docker() && modal.engine_mode == DeviceEngineMode::Docker;
+    let is_builtin_mode = (modal.kind == NodeKind::Switch && modal.use_fabric_switch)
+        || (modal.kind.is_office_device() && modal.engine_mode == DeviceEngineMode::BuiltIn);
+
+    if is_docker_mode && modal.selected_docker_image.trim().is_empty() {
+        modal.selected_docker_image = default_docker_profile_for(modal.kind)
+            .map(|pr| pr.image_tag.to_string())
+            .unwrap_or_else(|| "alpine:latest".to_string());
+    }
+    if !is_docker_mode && !is_builtin_mode {
+        let valid_sel = modal
+            .selected_image_path
+            .as_ref()
+            .map(|p_str| matching_imgs.iter().any(|i| i.path.to_string_lossy() == *p_str))
+            .unwrap_or(false);
+        if !valid_sel {
+            modal.selected_image_path = matching_imgs
+                .first()
+                .map(|i| i.path.to_string_lossy().to_string());
+        }
+    }
+
+    let mut applied: Option<AppliedEngineChange> = None;
+    let mut is_open = modal.open;
+    let win_title = format!("Change Engine / Image — {}", modal.node_name);
+    egui::Window::new(win_title)
+        .id(egui::Id::new(("edit_engine_modal", modal.node_id)))
+        .open(&mut is_open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.set_min_width(470.0);
+            ui.label(
+                RichText::new("Switch runtime engine or disk image while keeping all cables and interfaces intact. Running nodes will be stopped automatically.")
+                    .size(11.5)
+                    .color(p.fg_muted),
+            );
+            ui.add_space(8.0);
+
+            egui::Grid::new("edit_engine_grid").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
+                ui.label("Device:");
+                ui.label(
+                    RichText::new(format!("{} ({})", modal.node_name, modal.kind.label()))
+                        .strong()
+                        .color(p.fg),
+                );
+                ui.end_row();
+
+                if modal.kind.supports_docker() || modal.kind.supports_real_vm_office() {
+                    ui.label("Engine Mode:");
+                    ui.horizontal(|ui| {
+                        if modal.kind.is_office_device()
+                            && subtle_button(
+                                ui,
+                                p,
+                                "Built-in (0 MB)",
+                                modal.engine_mode == DeviceEngineMode::BuiltIn,
+                            )
+                            .clicked()
+                        {
+                            modal.engine_mode = DeviceEngineMode::BuiltIn;
+                            modal.ram_mb = 0;
+                            modal.cpus = 1;
+                        }
+                        if modal.kind.supports_docker()
+                            && subtle_button(
+                                ui,
+                                p,
+                                "Docker (Light)",
+                                modal.engine_mode == DeviceEngineMode::Docker,
+                            )
+                            .clicked()
+                        {
+                            modal.engine_mode = DeviceEngineMode::Docker;
+                            if let Some(prof) = default_docker_profile_for(modal.kind) {
+                                if modal.selected_docker_image.trim().is_empty() {
+                                    modal.selected_docker_image = prof.image_tag.to_string();
+                                }
+                                modal.ram_mb = prof.recommended_ram_mb;
+                                modal.cpus = prof.recommended_cpus;
+                            }
+                        }
+                        if subtle_button(
+                            ui,
+                            p,
+                            "Real QEMU VM",
+                            modal.engine_mode == DeviceEngineMode::RealQemu,
+                        )
+                        .clicked()
+                        {
+                            modal.engine_mode = DeviceEngineMode::RealQemu;
+                            if let Some(first) = matching_imgs.first() {
+                                modal.selected_image_path = Some(first.path.to_string_lossy().to_string());
+                                modal.ram_mb = first.recommended_ram_mb.max(256);
+                                modal.cpus = first.recommended_cpus;
+                            } else {
+                                modal.ram_mb = modal.kind.default_ram_mb().max(256);
+                            }
+                        }
+                    });
+                    ui.end_row();
+                }
+
+                if modal.kind == NodeKind::Switch {
+                    ui.label("Switch Mode:");
+                    let cur_sw_label = if modal.use_fabric_switch {
+                        "Virtual Switch (Built-in, 0 MB)".to_string()
+                    } else {
+                        matching_imgs
+                            .iter()
+                            .find(|i| Some(i.path.to_string_lossy().to_string()) == modal.selected_image_path)
+                            .map(|i| format!("{} ({} MB)", i.label, i.size_mb))
+                            .unwrap_or_else(|| "Select switch disk image…".to_string())
+                    };
+                    egui::ComboBox::from_id_salt("edit_eng_sw_img")
+                        .selected_text(cur_sw_label)
+                        .width(290.0)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(modal.use_fabric_switch, "Virtual Switch (Built-in, 0 MB)")
+                                .clicked()
+                            {
+                                modal.use_fabric_switch = true;
+                                modal.engine_mode = DeviceEngineMode::BuiltIn;
+                                modal.selected_image_path = None;
+                                modal.ram_mb = 0;
+                            }
+                            for img in &matching_imgs {
+                                let pstr = img.path.to_string_lossy().to_string();
+                                let sel = !modal.use_fabric_switch
+                                    && modal.selected_image_path.as_deref() == Some(pstr.as_str());
+                                if ui.selectable_label(sel, format!("{} ({} MB)", img.label, img.size_mb)).clicked() {
+                                    modal.use_fabric_switch = false;
+                                    modal.engine_mode = DeviceEngineMode::RealQemu;
+                                    modal.selected_image_path = Some(pstr);
+                                    modal.ram_mb = img.recommended_ram_mb;
+                                    modal.cpus = img.recommended_cpus;
+                                }
+                            }
+                        });
+                    ui.end_row();
+                } else if is_builtin_mode {
+                    ui.label("Runtime:");
+                    soft_badge(ui, p, "Built-in Protocol Engine (0 MB, Instant)", p.accent);
+                    ui.end_row();
+                } else if is_docker_mode {
+                    ui.label("Docker Image:");
+                    ui.vertical(|ui| {
+                        let def_prof = default_docker_profile_for(modal.kind);
+                        let selected_is_default = def_prof
+                            .map(|pr| pr.image_tag == modal.selected_docker_image.trim())
+                            .unwrap_or(false);
+                        let selected_ready = docker.host.has_image(&modal.selected_docker_image);
+
+                        ui.horizontal(|ui| {
+                            let cur_lbl = if modal.selected_docker_image.trim().is_empty() {
+                                "Select Docker image…".to_string()
+                            } else {
+                                modal.selected_docker_image.clone()
+                            };
+                            egui::ComboBox::from_id_salt("edit_eng_docker_img")
+                                .selected_text(cur_lbl)
+                                .width(235.0)
+                                .show_ui(ui, |ui| {
+                                    if let Some(prof) = def_prof {
+                                        ui.label(
+                                            RichText::new("LAB-ING DEFAULT (REALISTIC DEVICE)")
+                                                .size(9.5)
+                                                .strong()
+                                                .color(p.fg_dim),
+                                        );
+                                        let st_tag = if docker.host.has_image(prof.image_tag) {
+                                            "Ready"
+                                        } else {
+                                            "Build Needed"
+                                        };
+                                        let sel = modal.selected_docker_image == prof.image_tag;
+                                        if ui
+                                            .selectable_label(sel, format!("{} [{}]", prof.image_tag, st_tag))
+                                            .on_hover_text(prof.display_name)
+                                            .clicked()
+                                        {
+                                            modal.selected_docker_image = prof.image_tag.to_string();
+                                            modal.ram_mb = prof.recommended_ram_mb;
+                                            modal.cpus = prof.recommended_cpus;
+                                        }
+                                    }
+                                    ui.separator();
+                                    ui.label(
+                                        RichText::new("SUGGESTED IMAGES")
+                                            .size(9.5)
+                                            .strong()
+                                            .color(p.fg_dim),
+                                    );
+                                    for (img_ref, desc) in suggested_upstream_docker_images(modal.kind) {
+                                        let st_tag = if docker.host.has_image(img_ref) { "Ready" } else { "Pull" };
+                                        let sel = modal.selected_docker_image == *img_ref;
+                                        if ui
+                                            .selectable_label(sel, format!("{img_ref} [{st_tag}] — {desc}"))
+                                            .clicked()
+                                        {
+                                            modal.selected_docker_image = (*img_ref).to_string();
+                                        }
+                                    }
+                                    if !docker.host.custom_images.is_empty() {
+                                        ui.separator();
+                                        ui.label(
+                                            RichText::new("ADDED VIA LAB-ING")
+                                                .size(9.5)
+                                                .strong()
+                                                .color(p.fg_dim),
+                                        );
+                                        for img_ref in &docker.host.custom_images {
+                                            let st_tag = if docker.host.has_image(img_ref) { "Ready" } else { "Pull" };
+                                            let sel = modal.selected_docker_image == *img_ref;
+                                            if ui.selectable_label(sel, format!("{img_ref} [{st_tag}]")).clicked() {
+                                                modal.selected_docker_image = img_ref.clone();
+                                            }
+                                        }
+                                    }
+                                });
+
+                            let can_op = docker.host.daemon_ready && !docker.image_op.active;
+                            if selected_ready {
+                                soft_badge(ui, p, "Ready", p.accent);
+                            } else if selected_is_default {
+                                ui.add_enabled_ui(can_op, |ui| {
+                                    if primary_button(ui, p, "Build Default").clicked() {
+                                        if let Some(bin) = docker.host.docker_bin.clone() {
+                                            if let Err(e) = docker.image_op.start_build_default(
+                                                bin,
+                                                docker.host.data_dir.clone(),
+                                                modal.kind,
+                                            ) {
+                                                *toast = Some(e);
+                                            }
+                                        }
+                                    }
+                                });
+                            } else {
+                                ui.add_enabled_ui(can_op, |ui| {
+                                    if primary_button(ui, p, "Pull").clicked() {
+                                        if let Some(bin) = docker.host.docker_bin.clone() {
+                                            let target = modal.selected_docker_image.clone();
+                                            if let Err(e) = docker.image_op.start_pull(bin, &target, Some(modal.kind)) {
+                                                *toast = Some(e);
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                        });
+
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut modal.docker_pull_input)
+                                    .hint_text("Pull custom image…")
+                                    .desired_width(170.0),
+                            );
+                            let can_op = docker.host.daemon_ready && !docker.image_op.active;
+                            ui.add_enabled_ui(can_op, |ui| {
+                                if subtle_button(ui, p, "Pull", false).clicked() {
+                                    if let Some(bin) = docker.host.docker_bin.clone() {
+                                        let raw = modal.docker_pull_input.clone();
+                                        match docker.image_op.start_pull(bin, &raw, Some(modal.kind)) {
+                                            Ok(()) => modal.docker_pull_input.clear(),
+                                            Err(e) => *toast = Some(e),
+                                        }
+                                    }
+                                }
+                                if subtle_button(ui, p, "Upload .tar…", file_picker.active).clicked() {
+                                    if let Err(e) = file_picker.open(FilePickerContext::EditEngineDockerTar) {
+                                        *toast = Some(e);
+                                    }
+                                }
+                            });
+                        });
+
+                        if docker.image_op.active {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(
+                                    RichText::new(&docker.image_op.label)
+                                        .size(11.0)
+                                        .strong()
+                                        .color(p.readable_accent(p.info)),
+                                );
+                            });
+                        }
+                    });
+                    ui.end_row();
+                } else {
+                    ui.label("QEMU Disk Image:");
+                    ui.vertical(|ui| {
+                        if matching_imgs.is_empty() {
+                            ui.label(
+                                RichText::new(format!("No {} image installed yet.", modal.kind.label()))
+                                    .size(11.5)
+                                    .color(p.warn),
+                            );
+                        } else {
+                            let cur_lbl = matching_imgs
+                                .iter()
+                                .find(|i| Some(i.path.to_string_lossy().to_string()) == modal.selected_image_path)
+                                .map(|i| format!("{} ({} MB)", i.label, i.size_mb))
+                                .unwrap_or_else(|| "Choose image…".to_string());
+                            egui::ComboBox::from_id_salt("edit_eng_qemu_img")
+                                .selected_text(cur_lbl)
+                                .width(290.0)
+                                .show_ui(ui, |ui| {
+                                    for img in &matching_imgs {
+                                        let pstr = img.path.to_string_lossy().to_string();
+                                        let sel = modal.selected_image_path.as_deref() == Some(pstr.as_str());
+                                        if ui
+                                            .selectable_label(sel, format!("{} ({} MB)", img.label, img.size_mb))
+                                            .clicked()
+                                        {
+                                            modal.selected_image_path = Some(pstr);
+                                            modal.ram_mb = img.recommended_ram_mb.max(256);
+                                            modal.cpus = img.recommended_cpus;
+                                        }
+                                    }
+                                });
+                        }
+                        if subtle_button(ui, p, "Upload / Browse .qcow2…", file_picker.active).clicked() {
+                            if let Err(e) = file_picker.open(FilePickerContext::EditEngineQemu) {
+                                *toast = Some(e);
+                            }
+                        }
+                    });
+                    ui.end_row();
+                }
+
+                if !is_builtin_mode {
+                    ui.label("RAM (MB):");
+                    ui.add(egui::DragValue::new(&mut modal.ram_mb).range(64..=16384).speed(32));
+                    ui.end_row();
+
+                    ui.label("vCPUs:");
+                    ui.add(egui::DragValue::new(&mut modal.cpus).range(1..=8));
+                    ui.end_row();
+                }
+            });
+
+            ui.add_space(12.0);
+            let can_apply = if is_builtin_mode {
+                true
+            } else if is_docker_mode {
+                validate_docker_image_ref(&modal.selected_docker_image).is_ok()
+            } else {
+                modal.selected_image_path.is_some()
+            };
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        can_apply,
+                        egui::Button::new(RichText::new("Apply Changes").color(p.primary_fg).strong())
+                            .fill(p.primary)
+                            .corner_radius(CornerRadius::same(7)),
+                    )
+                    .clicked()
+                {
+                    if is_builtin_mode {
+                        applied = Some(AppliedEngineChange {
+                            node_id: modal.node_id,
+                            engine_mode: DeviceEngineMode::BuiltIn,
+                            vm_image_path: None,
+                            vm_image_label: None,
+                            docker_image: None,
+                            os_version: modal.kind.label().to_string(),
+                            ram_mb: 0,
+                            cpus: 1,
+                        });
+                    } else if is_docker_mode {
+                        if let Ok(dk) = validate_docker_image_ref(&modal.selected_docker_image) {
+                            applied = Some(AppliedEngineChange {
+                                node_id: modal.node_id,
+                                engine_mode: DeviceEngineMode::Docker,
+                                vm_image_path: None,
+                                vm_image_label: Some(format!("Docker · {dk}")),
+                                docker_image: Some(dk.clone()),
+                                os_version: dk,
+                                ram_mb: modal.ram_mb.max(64),
+                                cpus: modal.cpus.max(1),
+                            });
+                        }
+                    } else if let Some(pstr) = &modal.selected_image_path {
+                        let img = qemu
+                            .host
+                            .images
+                            .iter()
+                            .find(|i| i.path.to_string_lossy() == *pstr);
+                        applied = Some(AppliedEngineChange {
+                            node_id: modal.node_id,
+                            engine_mode: DeviceEngineMode::RealQemu,
+                            vm_image_path: Some(pstr.clone()),
+                            vm_image_label: img.map(|i| i.label.clone()),
+                            docker_image: None,
+                            os_version: img
+                                .map(|i| i.version.clone())
+                                .unwrap_or_else(|| "QEMU".to_string()),
+                            ram_mb: modal.ram_mb.max(128),
+                            cpus: modal.cpus.max(1),
+                        });
+                    }
+                    modal.open = false;
+                }
+                if ui.button("Cancel").clicked() {
+                    modal.open = false;
+                }
+            });
+        });
+
+    if !is_open {
+        modal.open = false;
+    }
+    applied
 }
 
 /// Renders Link Quality (Impairment) modal.

@@ -467,6 +467,8 @@ pub enum FilePickerContext {
     AddNodeModal,
     DockerTarImagesPage,
     DockerTarAddNodeModal,
+    EditEngineQemu,
+    EditEngineDockerTar,
 }
 
 impl Default for AsyncFilePicker {
@@ -501,7 +503,9 @@ impl AsyncFilePicker {
 
         let is_docker_tar = matches!(
             context,
-            FilePickerContext::DockerTarImagesPage | FilePickerContext::DockerTarAddNodeModal
+            FilePickerContext::DockerTarImagesPage
+                | FilePickerContext::DockerTarAddNodeModal
+                | FilePickerContext::EditEngineDockerTar
         );
         thread::spawn(move || {
             let output = if picker_cmd.0 {

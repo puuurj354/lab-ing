@@ -131,8 +131,13 @@ pub struct LabingApp {
     pub trace_popup: Option<TraceResult>,
     pub inspect_node_id: Option<u32>,
     pub login_info_node_id: Option<u32>,
+    docker_logs_node_id: Option<u32>,
+    docker_logs_text: String,
+    docker_logs_loading: bool,
+    docker_logs_slot: std::sync::Arc<std::sync::Mutex<Option<(u32, Result<String, String>)>>>,
 
     pub add_node_modal: AddNodeModalState,
+    pub edit_engine_modal: EditEngineModalState,
     pub new_lab_modal: NewLabModalState,
     pub yaml_modal: YamlModalState,
     pub impair_modal: LinkImpairModalState,
@@ -200,7 +205,12 @@ impl LabingApp {
             trace_popup: None,
             inspect_node_id: None,
             login_info_node_id: None,
+            docker_logs_node_id: None,
+            docker_logs_text: String::new(),
+            docker_logs_loading: false,
+            docker_logs_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
             add_node_modal: AddNodeModalState::default(),
+            edit_engine_modal: EditEngineModalState::default(),
             new_lab_modal: NewLabModalState::default(),
             yaml_modal: YamlModalState::default(),
             impair_modal: LinkImpairModalState::default(),
@@ -293,6 +303,10 @@ impl LabingApp {
         self.trace_popup = None;
         self.inspect_node_id = None;
         self.login_info_node_id = None;
+        self.edit_engine_modal.open = false;
+        self.docker_logs_node_id = None;
+        self.docker_logs_text.clear();
+        self.docker_logs_loading = false;
         self.capture_win.open = false;
         self.capture_win.frames.clear();
         self.pro.rf_antenna_node_id = None;
@@ -671,6 +685,12 @@ impl LabingApp {
                             node_id: nid,
                             new_name: n.name.clone(),
                         };
+                    }
+                }
+                CanvasAction::OpenEditEngine(nid) => {
+                    if let Some(n) = self.active_lab().and_then(|l| l.node(nid)).cloned() {
+                        self.edit_engine_modal = EditEngineModalState::from_node(&n);
+                        self.docker.host.refresh();
                     }
                 }
                 CanvasAction::NodePowerToggle(nid) => {
@@ -2050,7 +2070,24 @@ impl LabingApp {
             }
         }
 
-        // Unified Login & Access Info Modal (Credentials + Host Ports + Live VM Runtime in one clean window!)
+        // Poll async Docker container log fetch
+        if self.docker_logs_loading {
+            if let Ok(mut g) = self.docker_logs_slot.lock() {
+                if let Some((log_nid, res)) = g.take() {
+                    self.docker_logs_loading = false;
+                    self.docker_logs_node_id = Some(log_nid);
+                    self.docker_logs_text = match res {
+                        Ok(txt) => txt,
+                        Err(e) => format!("(could not read logs: {e})"),
+                    };
+                }
+            }
+            if self.docker_logs_loading {
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            }
+        }
+
+        // Unified Login & Access Info Modal (Credentials + Host Ports + Live VM/Docker Runtime & Logs)
         if let Some(nid) = self.login_info_node_id {
             let mut open = true;
             let is_real_vm = self.active_lab().map(|l| l.mode == LabMode::RealQemu).unwrap_or(false);
@@ -2063,11 +2100,22 @@ impl LabingApp {
                 let mut launch_desktop = false;
                 let mut launch_office_panel = false;
                 let mut launch_sim_console = false;
+                let mut open_edit_engine = false;
+                let mut refresh_docker_logs = false;
                 let mut close_clicked = false;
                 let is_desktop_pc = QemuRuntimeManager::is_desktop_node(&node);
                 let is_docker = is_real_vm && node.is_docker_node();
                 let is_vm = is_real_vm && QemuRuntimeManager::is_vm_node(&node);
                 let has_host_ports = is_vm || is_docker;
+
+                // Auto-fetch live container logs the first time this modal opens for a running Docker node
+                if is_docker
+                    && docker_info.is_some()
+                    && self.docker_logs_node_id != Some(nid)
+                    && !self.docker_logs_loading
+                {
+                    refresh_docker_logs = true;
+                }
 
                 egui::Window::new(format!("Login & Access Info — {}", node.name))
                     .id(egui::Id::new(("login_info_modal", nid)))
@@ -2076,14 +2124,22 @@ impl LabingApp {
                     .resizable(false)
                     .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
                     .show(ctx, |ui| {
-                        ui.set_min_width(470.0);
+                        ui.set_min_width(490.0);
                         ui.horizontal_wrapped(|ui| {
                             badge(ui, &creds.os_family, p.primary, p.tint(p.primary, 26));
                             if let Some(info) = &vm_info {
                                 badge(ui, &format!("Running · PID {} · {}", info.pid, info.accel), p.accent, p.tint(p.accent, 28));
                                 badge(ui, &format!("RSS {} MB", info.rss_mb), p.info, p.tint(p.info, 24));
                             } else if let Some(dinfo) = &docker_info {
-                                badge(ui, &format!("Running · Docker ({})", dinfo.container_name), p.accent, p.tint(p.accent, 28));
+                                badge(ui, &format!("Running · {}", dinfo.container_name), p.accent, p.tint(p.accent, 28));
+                                if !dinfo.mem_usage_label.is_empty() {
+                                    badge(
+                                        ui,
+                                        &format!("CPU {:.1}% · {}", dinfo.cpu_pct, dinfo.mem_usage_label),
+                                        p.info,
+                                        p.tint(p.info, 24),
+                                    );
+                                }
                             } else if is_real_vm {
                                 badge(ui, "Stopped", p.fg_dim, p.bg_elev_2);
                             } else {
@@ -2353,6 +2409,71 @@ impl LabingApp {
                             }
                         }
 
+                        if is_docker {
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("LIVE CONTAINER LOGS (DOCKER LOGS)")
+                                        .size(10.5)
+                                        .strong()
+                                        .color(p.fg_dim),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if !self.docker_logs_text.is_empty()
+                                        && ui.small_button("Copy Logs").clicked()
+                                    {
+                                        ctx.copy_text(self.docker_logs_text.clone());
+                                        copied_msg = Some("Copied container logs".to_string());
+                                    }
+                                    ui.add_enabled_ui(docker_info.is_some() && !self.docker_logs_loading, |ui| {
+                                        if ui.small_button("Refresh").clicked() {
+                                            refresh_docker_logs = true;
+                                        }
+                                    });
+                                });
+                            });
+                            ui.separator();
+                            egui::Frame::new()
+                                .fill(p.term_bg)
+                                .stroke(Stroke::new(1.0_f32, p.border))
+                                .corner_radius(CornerRadius::same(7))
+                                .inner_margin(Margin::same(8))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    if docker_info.is_none() {
+                                        ui.label(
+                                            RichText::new("Container is stopped. Start it to inspect live logs.")
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(p.fg_dim),
+                                        );
+                                    } else if self.docker_logs_loading {
+                                        ui.horizontal(|ui| {
+                                            ui.spinner();
+                                            ui.label(
+                                                RichText::new("Fetching docker logs…")
+                                                    .monospace()
+                                                    .size(11.0)
+                                                    .color(p.info),
+                                            );
+                                        });
+                                    } else {
+                                        egui::ScrollArea::vertical()
+                                            .id_salt(("docker_logs_scroll", nid))
+                                            .max_height(145.0)
+                                            .stick_to_bottom(true)
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new(&self.docker_logs_text)
+                                                        .monospace()
+                                                        .size(10.5)
+                                                        .color(p.term_fg),
+                                                );
+                                            });
+                                    }
+                                });
+                        }
+
                         ui.add_space(10.0);
                         egui::Frame::new()
                             .fill(p.bg_elev_2)
@@ -2403,12 +2524,35 @@ impl LabingApp {
                                     launch_sim_console = true;
                                 }
                             }
+                            if is_real_vm
+                                && !matches!(node.kind, NodeKind::Hub | NodeKind::Internet)
+                                && !node.kind.is_fiber_device()
+                                && subtle_button(ui, p, "Change Engine…", false).clicked()
+                            {
+                                open_edit_engine = true;
+                            }
                             if ui.button("Close").clicked() {
                                 close_clicked = true;
                             }
                         });
                     });
 
+                if refresh_docker_logs {
+                    self.docker_logs_loading = true;
+                    if let Err(e) = self.docker.fetch_container_logs_async(
+                        nid,
+                        60,
+                        std::sync::Arc::clone(&self.docker_logs_slot),
+                    ) {
+                        self.docker_logs_loading = false;
+                        self.docker_logs_node_id = Some(nid);
+                        self.docker_logs_text = format!("({e})");
+                    }
+                }
+                if open_edit_engine {
+                    self.handle_canvas_actions(vec![CanvasAction::OpenEditEngine(nid)], now);
+                    open = false;
+                }
                 if close_clicked {
                     open = false;
                 }
@@ -2807,6 +2951,35 @@ impl eframe::App for LabingApp {
                                 self.set_toast("Docker CLI not found on this machine.".to_string(), now);
                             }
                         }
+                        FilePickerContext::EditEngineQemu => {
+                            let target_kind = self.edit_engine_modal.kind;
+                            match self.qemu.host.add_custom_image(&path.to_string_lossy(), target_kind) {
+                                Ok(added) => {
+                                    self.edit_engine_modal.selected_image_path =
+                                        Some(added.path.to_string_lossy().to_string());
+                                    self.edit_engine_modal.ram_mb = added.recommended_ram_mb;
+                                    self.edit_engine_modal.cpus = added.recommended_cpus;
+                                    self.edit_engine_modal.use_fabric_switch = false;
+                                    self.edit_engine_modal.engine_mode = DeviceEngineMode::RealQemu;
+                                    self.set_toast(format!("Uploaded & selected '{}'", added.label), now);
+                                }
+                                Err(e) => self.set_toast(e, now),
+                            }
+                        }
+                        FilePickerContext::EditEngineDockerTar => {
+                            if let Some(bin) = self.docker.host.docker_bin.clone() {
+                                let target_kind = self.edit_engine_modal.kind;
+                                if let Err(e) = self
+                                    .docker
+                                    .image_op
+                                    .start_import_tar(bin, path, Some(target_kind))
+                                {
+                                    self.set_toast(e, now);
+                                }
+                            } else {
+                                self.set_toast("Docker CLI not found on this machine.".to_string(), now);
+                            }
+                        }
                     }
                 }
                 FilePickResult::Cancelled => {}
@@ -2826,8 +2999,14 @@ impl eframe::App for LabingApp {
                     if self.add_node_modal.open
                         && op_res.target_kind.map(|k| k == self.add_node_modal.kind).unwrap_or(true)
                     {
-                        self.add_node_modal.selected_docker_image = tag;
+                        self.add_node_modal.selected_docker_image = tag.clone();
                         self.add_node_modal.engine_mode = DeviceEngineMode::Docker;
+                    }
+                    if self.edit_engine_modal.open
+                        && op_res.target_kind.map(|k| k == self.edit_engine_modal.kind).unwrap_or(true)
+                    {
+                        self.edit_engine_modal.selected_docker_image = tag;
+                        self.edit_engine_modal.engine_mode = DeviceEngineMode::Docker;
                     }
                 }
             }
@@ -3149,6 +3328,61 @@ impl eframe::App for LabingApp {
                 &mut self.file_picker,
                 &mut page_toast,
             );
+            if let Some(change) = render_edit_engine_modal(
+                ctx,
+                &p,
+                &self.qemu,
+                &mut self.docker,
+                &mut self.edit_engine_modal,
+                &mut self.file_picker,
+                &mut page_toast,
+            ) {
+                // Gracefully stop any running runtime for this node before switching engines
+                let nid = change.node_id;
+                if self.qemu.is_running(nid) {
+                    let _ = self.qemu.stop_node(nid, false);
+                }
+                if self.docker.is_running(nid) {
+                    let _ = self.docker.stop_node(nid);
+                }
+                if self.office_mgr.is_running(nid) {
+                    self.office_mgr.stop_device(nid);
+                }
+                if change.engine_mode != DeviceEngineMode::BuiltIn {
+                    self.office_panels.remove(&nid);
+                }
+                if self.docker_logs_node_id == Some(nid) {
+                    self.docker_logs_node_id = None;
+                    self.docker_logs_text.clear();
+                }
+
+                let mut updated_name = String::new();
+                if let Some(n) = self.saved_labs[idx].node_mut(nid) {
+                    updated_name = n.name.clone();
+                    n.state = NodeState::Stopped;
+                    n.cpu_pct = 0.0;
+                    n.mem_used_mb = 0;
+                    n.vm_image_path = change.vm_image_path;
+                    n.vm_image_label = change.vm_image_label;
+                    n.docker_image = change.docker_image;
+                    n.os_version = change.os_version;
+                    n.ram_mb = change.ram_mb;
+                    n.cpus = change.cpus;
+                }
+                self.qemu.sync_fabric(&self.saved_labs[idx]);
+                let any_rt = self.qemu.running_count() > 0 || self.docker.running_count() > 0;
+                self.saved_labs[idx].running =
+                    any_rt || self.saved_labs[idx].nodes.iter().any(|n| n.state == NodeState::Running);
+                self.workspace_dirty = true;
+                let mode_desc = match change.engine_mode {
+                    DeviceEngineMode::BuiltIn => "Built-in Engine (0 MB)",
+                    DeviceEngineMode::Docker => "Docker (Light)",
+                    DeviceEngineMode::RealQemu => "Real QEMU VM",
+                };
+                page_toast = Some(format!(
+                    "Updated '{updated_name}' to {mode_desc} (cables preserved)"
+                ));
+            }
             if self.saved_labs[idx].nodes.len() != nodes_before {
                 self.workspace_dirty = true;
             }

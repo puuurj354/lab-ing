@@ -1076,7 +1076,63 @@ pub struct LiveDockerInfo {
     pub image: String,
     pub ssh_port: u16,
     pub web_port: u16,
+    pub cpu_pct: f32,
+    pub mem_used_mb: u32,
+    pub mem_usage_label: String,
     pub started_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub struct DockerContainerStats {
+    pub cpu_pct: f32,
+    pub mem_used_mb: u32,
+    pub mem_usage_label: String,
+}
+
+/// Parses a single `docker stats --no-stream --format "{{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}"` line.
+pub fn parse_docker_stats_line(line: &str) -> Option<(String, DockerContainerStats)> {
+    let mut parts = line.split('\t');
+    let name = parts.next()?.trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let cpu_raw = parts.next()?.trim().trim_end_matches('%');
+    let cpu_pct = cpu_raw.parse::<f32>().unwrap_or(0.0).clamp(0.0, 1600.0);
+    let mem_raw = parts.next().unwrap_or("").trim();
+    let used_part = mem_raw.split('/').next().unwrap_or("").trim();
+    let mem_used_mb = parse_docker_mem_to_mb(used_part);
+    Some((
+        name,
+        DockerContainerStats {
+            cpu_pct,
+            mem_used_mb,
+            mem_usage_label: mem_raw.to_string(),
+        },
+    ))
+}
+
+/// Parses Docker human-readable memory strings (e.g. `24.6MiB`, `1.2GiB`, `840KiB`, `18MB`) into MiB.
+pub fn parse_docker_mem_to_mb(raw: &str) -> u32 {
+    let s = raw.trim();
+    if s.is_empty() {
+        return 0;
+    }
+    let num_end = s
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(s.len());
+    let val: f64 = s[..num_end].parse().unwrap_or(0.0);
+    if !val.is_finite() || val <= 0.0 {
+        return 0;
+    }
+    let unit = s[num_end..].trim().to_ascii_lowercase();
+    let mb = match unit.as_str() {
+        "gib" | "gb" | "g" => val * 1024.0,
+        "mib" | "mb" | "m" => val,
+        "kib" | "kb" | "k" => val / 1024.0,
+        "b" => val / (1024.0 * 1024.0),
+        _ => val,
+    };
+    (mb.round() as u32).max(1)
 }
 
 struct RunningContainer {
@@ -1092,6 +1148,9 @@ pub struct DockerRuntimeManager {
     containers: HashMap<u32, RunningContainer>,
     account_name: String,
     last_poll: Instant,
+    last_stats_spawn: Instant,
+    stats_in_flight: Arc<AtomicBool>,
+    stats_cache: Arc<Mutex<HashMap<String, DockerContainerStats>>>,
 }
 
 impl DockerRuntimeManager {
@@ -1102,6 +1161,9 @@ impl DockerRuntimeManager {
             containers: HashMap::new(),
             account_name: "default".to_string(),
             last_poll: Instant::now() - Duration::from_secs(10),
+            last_stats_spawn: Instant::now() - Duration::from_secs(10),
+            stats_in_flight: Arc::new(AtomicBool::new(false)),
+            stats_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -1273,6 +1335,9 @@ impl DockerRuntimeManager {
             image: image.clone(),
             ssh_port: base + 1,
             web_port: base + 2,
+            cpu_pct: 0.0,
+            mem_used_mb: 0,
+            mem_usage_label: String::new(),
             started_at: Instant::now(),
         };
         self.containers.insert(
@@ -1336,7 +1401,71 @@ impl DockerRuntimeManager {
     }
 
     pub fn poll_containers(&mut self, lab: &mut Lab) {
-        if self.containers.is_empty() || self.last_poll.elapsed() < Duration::from_secs(2) {
+        if self.containers.is_empty() {
+            return;
+        }
+
+        // Apply latest non-blocking CPU/RAM stats snapshot immediately into LiveDockerInfo & Lab nodes
+        if let Ok(cache) = self.stats_cache.lock() {
+            for (&nid, rc) in &mut self.containers {
+                if let Some(st) = cache.get(&rc.info.container_name) {
+                    rc.info.cpu_pct = st.cpu_pct;
+                    rc.info.mem_used_mb = st.mem_used_mb;
+                    rc.info.mem_usage_label = st.mem_usage_label.clone();
+                    if let Some(n) = lab.node_mut(nid) {
+                        n.cpu_pct = st.cpu_pct;
+                        n.mem_used_mb = st.mem_used_mb;
+                    }
+                }
+            }
+        }
+
+        // Trigger async `docker stats --no-stream` every ~2.5s without blocking UI thread
+        if self.last_stats_spawn.elapsed() >= Duration::from_millis(2500)
+            && !self.stats_in_flight.load(Ordering::Relaxed)
+        {
+            if let Some(bin) = self.host.docker_bin.clone() {
+                let names: Vec<String> = self
+                    .containers
+                    .values()
+                    .map(|rc| rc.info.container_name.clone())
+                    .collect();
+                if !names.is_empty() {
+                    self.last_stats_spawn = Instant::now();
+                    self.stats_in_flight.store(true, Ordering::Relaxed);
+                    let flag = Arc::clone(&self.stats_in_flight);
+                    let cache = Arc::clone(&self.stats_cache);
+                    thread::spawn(move || {
+                        let mut cmd = Command::new(&bin);
+                        cmd.args([
+                            "stats",
+                            "--no-stream",
+                            "--format",
+                            "{{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}",
+                        ]);
+                        for n in &names {
+                            cmd.arg(n);
+                        }
+                        if let Ok(out) = cmd.output() {
+                            if out.status.success() {
+                                let mut parsed = HashMap::new();
+                                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                                    if let Some((cname, st)) = parse_docker_stats_line(line) {
+                                        parsed.insert(cname, st);
+                                    }
+                                }
+                                if let Ok(mut guard) = cache.lock() {
+                                    *guard = parsed;
+                                }
+                            }
+                        }
+                        flag.store(false, Ordering::Relaxed);
+                    });
+                }
+            }
+        }
+
+        if self.last_poll.elapsed() < Duration::from_secs(2) {
             return;
         }
         self.last_poll = Instant::now();
@@ -1371,12 +1500,13 @@ impl DockerRuntimeManager {
             .map(|(&nid, _)| nid)
             .collect();
 
-        for (&nid, _) in &self.containers {
+        for (&nid, rc) in &self.containers {
             if !exited.contains(&nid) {
                 if let Some(n) = lab.node_mut(nid) {
                     n.state = NodeState::Running;
-                    if n.mem_used_mb == 0 {
-                        n.mem_used_mb = 32;
+                    if rc.info.mem_used_mb > 0 {
+                        n.mem_used_mb = rc.info.mem_used_mb;
+                        n.cpu_pct = rc.info.cpu_pct;
                     }
                 }
             }
@@ -1389,6 +1519,65 @@ impl DockerRuntimeManager {
                 n.mem_used_mb = 0;
             }
         }
+    }
+
+    /// Spawns a non-blocking `docker logs --tail <tail>` read into `slot` so the UI never freezes.
+    pub fn fetch_container_logs_async(
+        &self,
+        node_id: u32,
+        tail: usize,
+        slot: Arc<Mutex<Option<(u32, Result<String, String>)>>>,
+    ) -> Result<(), String> {
+        let rc = self
+            .containers
+            .get(&node_id)
+            .ok_or_else(|| "Container is not running.".to_string())?;
+        let docker_bin = self
+            .host
+            .docker_bin
+            .clone()
+            .ok_or_else(|| "Docker CLI not found.".to_string())?;
+        let cname = rc.info.container_name.clone();
+        let tail_str = tail.clamp(10, 300).to_string();
+        thread::spawn(move || {
+            let res = match Command::new(&docker_bin)
+                .args(["logs", "--tail", &tail_str, &cname])
+                .output()
+            {
+                Ok(out) if out.status.success() => {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let mut combined = String::new();
+                    if !stdout.trim().is_empty() {
+                        combined.push_str(stdout.trim_end());
+                    }
+                    if !stderr.trim().is_empty() {
+                        if !combined.is_empty() {
+                            combined.push('\n');
+                        }
+                        combined.push_str(stderr.trim_end());
+                    }
+                    if combined.is_empty() {
+                        Ok("(container produced no stdout/stderr output yet)".to_string())
+                    } else {
+                        Ok(combined)
+                    }
+                }
+                Ok(out) => {
+                    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    Err(if err.is_empty() {
+                        "Failed to read container logs.".to_string()
+                    } else {
+                        err
+                    })
+                }
+                Err(e) => Err(format!("Failed running docker logs: {e}")),
+            };
+            if let Ok(mut g) = slot.lock() {
+                *g = Some((node_id, res));
+            }
+        });
+        Ok(())
     }
 
     pub fn open_native_terminal(
@@ -1751,5 +1940,21 @@ mod tests {
         assert!(nas_args.iter().any(|a| a.ends_with(":445")));
         assert!(nas_args.iter().any(|a| a.ends_with(":/srv/nas")));
         assert!(nas_args.iter().any(|a| a.contains("LABING_PORTS=eth1,eth2")));
+    }
+
+    #[test]
+    fn docker_stats_parser_handles_units_and_cpu_percent() {
+        let (name, st) = parse_docker_stats_line("labing-admin-lab1-n5\t3.45%\t28.4MiB / 128MiB")
+            .expect("valid stats line");
+        assert_eq!(name, "labing-admin-lab1-n5");
+        assert!((st.cpu_pct - 3.45).abs() < 0.01);
+        assert_eq!(st.mem_used_mb, 28);
+        assert_eq!(st.mem_usage_label, "28.4MiB / 128MiB");
+
+        assert_eq!(parse_docker_mem_to_mb("1.5GiB"), 1536);
+        assert_eq!(parse_docker_mem_to_mb("64.2MB"), 64);
+        assert_eq!(parse_docker_mem_to_mb("800KiB"), 1);
+        assert_eq!(parse_docker_mem_to_mb("0B"), 0);
+        assert!(parse_docker_stats_line("   ").is_none());
     }
 }
