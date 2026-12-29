@@ -23,6 +23,7 @@ use crate::sim::{compute_routing_summary, generate_capture_frames, simulate_ping
 use crate::theme::{apply_theme, badge, primary_button, subtle_button, ThemeMode, ThemePalette};
 use crate::traffic_gen::{render_traffic_gen_window, TrafficGenState, TrafficTab};
 use crate::ui_kit::{notice_banner, segmented_tabs, status_dot_pill};
+use crate::view_3d::{render_topology_3d_canvas, CanvasViewMode};
 use egui::{Align2, Color32, CornerRadius, Margin, Pos2, Rect, RichText, Stroke, Vec2};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -1002,6 +1003,68 @@ impl LabingApp {
                 }
                 CanvasAction::ToggleInspector => {
                     self.inspector_open = !self.inspector_open;
+                }
+                CanvasAction::AddFloor => {
+                    let res = self.active_lab_mut().map(|lab| lab.add_floor(None));
+                    match res {
+                        Some(Ok(fi)) => {
+                            self.workspace_dirty = true;
+                            self.set_toast(
+                                format!("Added Floor {} — switch to 3D View or assign devices from Inspector", fi + 1),
+                                now,
+                            );
+                        }
+                        Some(Err(e)) => self.set_toast(e, now),
+                        None => {}
+                    }
+                }
+                CanvasAction::RemoveTopFloor => {
+                    let res = self.active_lab_mut().map(|lab| lab.remove_top_floor());
+                    match res {
+                        Some(Ok(removed)) => {
+                            let max_f = self
+                                .active_lab()
+                                .map(|lab| lab.floor_count().saturating_sub(1))
+                                .unwrap_or(0);
+                            if let Some(af) = self.canvas_view.active_floor {
+                                if af > max_f {
+                                    self.canvas_view.active_floor = None;
+                                }
+                            }
+                            if let Some(lab) = self.active_lab() {
+                                if lab.mode == LabMode::RealQemu {
+                                    self.qemu.sync_fabric(lab);
+                                }
+                            }
+                            self.workspace_dirty = true;
+                            self.set_toast(format!("Removed {removed} (items moved cleanly to lower floor)"), now);
+                        }
+                        Some(Err(e)) => self.set_toast(e, now),
+                        None => {}
+                    }
+                }
+                CanvasAction::SetNodeFloor { node_id, floor } => {
+                    let mut moved_name = None;
+                    if let Some(lab) = self.active_lab_mut() {
+                        lab.ensure_floors();
+                        let clamped = floor.min(lab.floor_count().saturating_sub(1));
+                        if let Some(n) = lab.node_mut(node_id) {
+                            n.floor = clamped;
+                            moved_name = Some((n.name.clone(), lab.floor_label(clamped)));
+                        }
+                    }
+                    if let Some((nm, flbl)) = moved_name {
+                        if let Some(lab) = self.active_lab() {
+                            if lab.mode == LabMode::RealQemu {
+                                self.qemu.sync_fabric(lab);
+                            }
+                        }
+                        self.workspace_dirty = true;
+                        self.set_toast(format!("Moved {nm} to {flbl}"), now);
+                    }
+                }
+                CanvasAction::SetViewMode(mode) => {
+                    self.canvas_view.view_mode = mode;
                 }
                 CanvasAction::ToggleLinkUp(lid) => {
                     let is_real = self.active_lab().map(|l| l.mode == LabMode::RealQemu).unwrap_or(false);
@@ -3009,11 +3072,25 @@ impl LabingApp {
                         }
                         self.workspace_dirty = true;
                         self.set_toast(format!("Updated zone '{lbl}'"), now);
-                    } else if let Some(lab) = self.active_lab_mut() {
-                        let offset = (lab.zones.len() as f32) * 35.0;
-                        lab.add_zone(lbl.clone(), 80.0 + offset, 70.0 + offset, 360.0, 220.0, cidx);
-                        self.workspace_dirty = true;
-                        self.set_toast(format!("Added zone '{lbl}' — drag header to move, corner to resize"), now);
+                    } else {
+                        let target_floor = self.canvas_view.active_floor.unwrap_or(0);
+                        if let Some(lab) = self.active_lab_mut() {
+                            let offset = (lab.zones.len() as f32) * 35.0;
+                            lab.add_zone_on_floor(
+                                lbl.clone(),
+                                80.0 + offset,
+                                70.0 + offset,
+                                360.0,
+                                220.0,
+                                cidx,
+                                target_floor,
+                            );
+                            self.workspace_dirty = true;
+                            self.set_toast(
+                                format!("Added zone '{lbl}' — drag header to move, corner to resize"),
+                                now,
+                            );
+                        }
                     }
                     self.zone_modal.open = false;
                 }
@@ -3403,6 +3480,7 @@ impl eframe::App for LabingApp {
             .show(ctx, |ui| match self.page {
                 Page::Topology => {
                     if let Some(idx) = self.active_lab_idx {
+                        self.saved_labs[idx].ensure_floors();
                         render_topology_toolbar(
                             ui,
                             &p,
@@ -3413,18 +3491,31 @@ impl eframe::App for LabingApp {
                             &mut self.inspector_open,
                             &mut canvas_actions,
                         );
-                        render_topology_canvas(
-                            ui,
-                            &p,
-                            &mut self.saved_labs[idx],
-                            &mut self.canvas_view,
-                            &mut self.pro,
-                            &canvas_activities,
-                            &active_captures,
-                            &chaos_badges,
-                            now,
-                            &mut canvas_actions,
-                        );
+                        if self.canvas_view.view_mode == CanvasViewMode::Mode3D {
+                            render_topology_3d_canvas(
+                                ui,
+                                &p,
+                                &self.saved_labs[idx],
+                                &mut self.canvas_view,
+                                &active_captures,
+                                &chaos_badges,
+                                now,
+                                &mut canvas_actions,
+                            );
+                        } else {
+                            render_topology_canvas(
+                                ui,
+                                &p,
+                                &mut self.saved_labs[idx],
+                                &mut self.canvas_view,
+                                &mut self.pro,
+                                &canvas_activities,
+                                &active_captures,
+                                &chaos_badges,
+                                now,
+                                &mut canvas_actions,
+                            );
+                        }
                     } else {
                         let mode = self.preferred_mode;
                         let subtitle = if mode == LabMode::RealQemu {
@@ -3721,7 +3812,13 @@ impl eframe::App for LabingApp {
                     "Updated '{updated_name}' to {mode_desc} (cables preserved)"
                 ));
             }
-            if self.saved_labs[idx].nodes.len() != nodes_before {
+            if self.saved_labs[idx].nodes.len() > nodes_before {
+                let target_floor = self.canvas_view.active_floor.unwrap_or(0);
+                for n in &mut self.saved_labs[idx].nodes[nodes_before..] {
+                    n.floor = target_floor;
+                }
+                self.workspace_dirty = true;
+            } else if self.saved_labs[idx].nodes.len() != nodes_before {
                 self.workspace_dirty = true;
             }
             let impair_was_open = self.impair_modal.open;

@@ -2777,6 +2777,7 @@ mod tests {
             x2: 500.0,
             y2: 100.0,
             material: RfWallMaterial::Concrete,
+            floor: 0,
         });
         lab.rf_cfg.walls.push(RfWall {
             id: 2,
@@ -2785,6 +2786,7 @@ mod tests {
             x2: 700.0,
             y2: 100.0,
             material: RfWallMaterial::Concrete,
+            floor: 0,
         });
         tg.tick_download(&mut lab, 1.5, &fabric, started);
         let far_mbps = tg.download.current_mbps;

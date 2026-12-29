@@ -195,6 +195,30 @@ fn render_node_inspector(
     ui.horizontal_wrapped(|ui| {
         node_state_pill(ui, p, node.state);
         soft_badge(ui, p, engine.label(), engine_color(p, engine));
+        if lab.floor_count() > 1 {
+            soft_badge(ui, p, &format!("F{} · {}", node.floor + 1, lab.floor_label(node.floor)), p.violet);
+        }
+    });
+
+    // ---- Floor placement selector ----
+    ui.add_space(SP_S);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Floor:").size(11.5).color(p.fg_dim));
+        let f_cnt = lab.floor_count();
+        for fi in 0..f_cnt {
+            let active = node.floor == fi;
+            let lbl = format!("F{}", fi + 1);
+            if crate::theme::subtle_button(ui, p, &lbl, active)
+                .on_hover_text(lab.floor_label(fi))
+                .clicked()
+                && !active
+            {
+                actions.push(CanvasAction::SetNodeFloor { node_id: nid, floor: fi });
+            }
+        }
+        if f_cnt < 8 && ui.small_button("+ Floor").on_hover_text("Add a new building floor").clicked() {
+            actions.push(CanvasAction::AddFloor);
+        }
     });
     ui.add_space(SP_M);
 
@@ -730,6 +754,7 @@ fn render_lab_summary(
     kv_grid(ui, "insp_lab_overview", |ui| {
         kv_row(ui, p, "Devices", RichText::new(lab.nodes.len().to_string()).monospace().color(p.fg));
         kv_row(ui, p, "Cables", RichText::new(lab.links.len().to_string()).monospace().color(p.fg));
+        kv_row(ui, p, "Floors", RichText::new(lab.floor_count().to_string()).monospace().color(p.fg));
         kv_row(
             ui,
             p,
@@ -779,6 +804,15 @@ fn render_lab_summary(
         }
         if action_button(&mut cols[1], p, "Snapshot", BtnKind::Ghost, true).clicked() {
             actions.push(CanvasAction::TakeSnapshot);
+        }
+    });
+    ui.add_space(SP_XS);
+    ui.columns(2, |cols| {
+        if action_button(&mut cols[0], p, "+ Add Floor", BtnKind::Ghost, true).clicked() {
+            actions.push(CanvasAction::AddFloor);
+        }
+        if action_button(&mut cols[1], p, "3D Building View", BtnKind::Ghost, true).clicked() {
+            actions.push(CanvasAction::SetViewMode(crate::view_3d::CanvasViewMode::Mode3D));
         }
     });
     ui.add_space(SP_XS);

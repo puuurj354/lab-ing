@@ -213,7 +213,38 @@ pub fn effective_link_physics(lab: &Lab, link: &Link) -> EffectiveLinkPhysics {
     let tx_pos = Pos2::new(tx.x + NODE_W * 0.5, tx.y + NODE_H * 0.5);
     let rx_pos = Pos2::new(rx.x + NODE_W * 0.5, rx.y + NODE_H * 0.5);
     let rx_rf = if rx.rf.radio_enabled { Some(&rx.rf) } else { None };
-    let budget = compute_rf_signal_at_point(&lab.rf_cfg, tx_pos, &tx.rf, rx_pos, rx_rf);
+    let mut budget = compute_rf_signal_at_point(&lab.rf_cfg, tx_pos, &tx.rf, rx_pos, rx_rf);
+
+    // Inter-floor vertical distance & reinforced concrete floor slab attenuation (3D building physics!)
+    let floor_diff = (tx.floor as i16 - rx.floor as i16).unsigned_abs();
+    if floor_diff > 0 {
+        let vert_m = (floor_diff as f32) * 3.5;
+        let dist_3d = (budget.distance_m * budget.distance_m + vert_m * vert_m).sqrt();
+        let slab_db_per_floor = match tx.rf.band {
+            RfBand::Band24 => 14.0_f32,
+            RfBand::Band5 => 18.0_f32,
+            RfBand::Band6 => 22.0_f32,
+        };
+        let slab_loss = (floor_diff as f32) * slab_db_per_floor;
+        let extra_dist_loss =
+            (10.0 * lab.rf_cfg.path_loss_exp * (dist_3d.max(1.0) / budget.distance_m.max(1.0)).log10()).max(0.0);
+        budget.distance_m = dist_3d;
+        budget.wall_loss_db += slab_loss;
+        budget.walls_crossed += floor_diff as usize;
+        budget.dbm = (budget.dbm - slab_loss - extra_dist_loss).clamp(-115.0, -20.0);
+        budget.snr_db = budget.dbm - tx.rf.band.noise_floor_dbm();
+        budget.in_range = budget.dbm >= -92.0 && budget.snr_db >= 5.0;
+        budget.mcs_mbps = 0.0;
+        budget.mcs_label = None;
+        if budget.in_range {
+            for &(min_snr, idx, mbps) in MCS_TABLE {
+                if budget.snr_db >= min_snr {
+                    budget.mcs_mbps = mbps;
+                    budget.mcs_label = Some(format!("MCS {idx} · {mbps:.1} Mbps"));
+                }
+            }
+        }
+    }
 
     if !budget.in_range || budget.mcs_mbps <= 0.0 {
         return EffectiveLinkPhysics {
@@ -1944,6 +1975,7 @@ mod tests {
             x2: 100.0,
             y2: 50.0,
             material: RfWallMaterial::Concrete,
+            floor: 0,
         });
         let walled_sig = compute_rf_signal_at_point(&cfg, Pos2::new(0.0, 0.0), &tx_rf, Pos2::new(200.0, 0.0), None);
         assert_eq!(walled_sig.walls_crossed, 1);

@@ -2864,6 +2864,7 @@ mod tests {
             x2: 500.0,
             y2: 100.0,
             material: RfWallMaterial::Concrete,
+            floor: 0,
         });
         mgr.sync_fabric(&lab);
         let far_rule = mgr.fabric.lock().unwrap().links[0].clone();

@@ -7,6 +7,8 @@ use crate::pro_tools::{
 use crate::qemu_engine::QemuRuntimeManager;
 use crate::sim::{compute_routing_summary, is_link_operational, Ipv4Cidr};
 use crate::theme::{danger_button, primary_button, subtle_button, ThemePalette};
+use crate::ui_kit::segmented_tabs;
+use crate::view_3d::{Camera3DState, CanvasViewMode};
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
@@ -86,6 +88,10 @@ pub enum CanvasAction {
     SelectNode(u32),
     SelectLink(u32),
     ToggleInspector,
+    AddFloor,
+    RemoveTopFloor,
+    SetNodeFloor { node_id: u32, floor: u8 },
+    SetViewMode(CanvasViewMode),
     ToggleLabPower,
     TakeSnapshot,
     MarkWorkspaceDirty,
@@ -114,6 +120,9 @@ pub struct CanvasViewState {
     pub highlight_label: Option<String>,
     pub grid_snap: bool,
     pub needs_fit: bool,
+    pub view_mode: CanvasViewMode,
+    pub active_floor: Option<u8>,
+    pub cam_3d: Camera3DState,
     rf_cache: RfHeatmapCache,
 }
 
@@ -140,6 +149,9 @@ impl Default for CanvasViewState {
             highlight_label: None,
             grid_snap: true,
             needs_fit: true,
+            view_mode: CanvasViewMode::Mode2D,
+            active_floor: None,
+            cam_3d: Camera3DState::default(),
             rf_cache: RfHeatmapCache::default(),
         }
     }
@@ -274,7 +286,62 @@ pub fn render_topology_toolbar(
 
                 ui.separator();
 
-                // 2. Unified View & Zoom cluster (Center)
+                // 2. Unified 2D/3D Perspective, Floors, View Layers & Zoom cluster (Center)
+                segmented_tabs(
+                    ui,
+                    p,
+                    &mut view.view_mode,
+                    &[
+                        (CanvasViewMode::Mode2D, "2D"),
+                        (CanvasViewMode::Mode3D, "3D"),
+                    ],
+                );
+
+                let f_cnt = lab.floor_count();
+                let floor_menu_lbl = match view.active_floor {
+                    None => format!("Floors ({f_cnt})"),
+                    Some(fi) => format!("F{} · {}", fi + 1, lab.floor_label(fi)),
+                };
+                ui.menu_button(
+                    egui::RichText::new(floor_menu_lbl)
+                        .size(12.0)
+                        .strong()
+                        .color(if view.active_floor.is_some() {
+                            p.readable_accent(p.violet)
+                        } else {
+                            p.fg_muted
+                        }),
+                    |ui| {
+                        ui.set_min_width(215.0);
+                        ui.label(egui::RichText::new("BUILDING FLOORS").size(10.0).strong().color(p.fg_dim));
+                        ui.separator();
+                        if ui
+                            .selectable_label(view.active_floor.is_none(), format!("All Floors ({f_cnt})"))
+                            .clicked()
+                        {
+                            view.active_floor = None;
+                            ui.close_menu();
+                        }
+                        for fi in 0..f_cnt {
+                            let dev_cnt = lab.nodes.iter().filter(|n| n.floor == fi).count();
+                            let lbl = format!("F{} · {} ({dev_cnt} dev)", fi + 1, lab.floor_label(fi));
+                            if ui.selectable_label(view.active_floor == Some(fi), lbl).clicked() {
+                                view.active_floor = Some(fi);
+                                ui.close_menu();
+                            }
+                        }
+                        ui.separator();
+                        if ui.button("+ Add Floor").clicked() {
+                            actions.push(CanvasAction::AddFloor);
+                            ui.close_menu();
+                        }
+                        if f_cnt > 1 && ui.button("Remove Top Floor").clicked() {
+                            actions.push(CanvasAction::RemoveTopFloor);
+                            ui.close_menu();
+                        }
+                    },
+                );
+
                 ui.menu_button(
                     egui::RichText::new("View").size(12.5).strong().color(p.fg_muted),
                     |ui| {
@@ -313,17 +380,39 @@ pub fn render_topology_toolbar(
                 );
 
                 if subtle_button(ui, p, "-", false).on_hover_text("Zoom out").clicked() {
-                    view.zoom = (view.zoom * 0.85).clamp(0.35, 2.2);
+                    if view.view_mode == CanvasViewMode::Mode3D {
+                        view.cam_3d.zoom = (view.cam_3d.zoom * 0.85).clamp(0.28, 2.2);
+                    } else {
+                        view.zoom = (view.zoom * 0.85).clamp(0.35, 2.2);
+                    }
                 }
-                let zoom_pct = format!("{:.0}%", view.zoom * 100.0);
-                if subtle_button(ui, p, &zoom_pct, false).on_hover_text("Reset zoom to 100%").clicked() {
-                    view.zoom = 1.0;
+                let active_zoom = if view.view_mode == CanvasViewMode::Mode3D {
+                    view.cam_3d.zoom
+                } else {
+                    view.zoom
+                };
+                let zoom_pct = format!("{:.0}%", active_zoom * 100.0);
+                if subtle_button(ui, p, &zoom_pct, false).on_hover_text("Reset zoom").clicked() {
+                    if view.view_mode == CanvasViewMode::Mode3D {
+                        view.cam_3d.zoom = 0.72;
+                    } else {
+                        view.zoom = 1.0;
+                    }
                 }
                 if subtle_button(ui, p, "+", false).on_hover_text("Zoom in").clicked() {
-                    view.zoom = (view.zoom * 1.15).clamp(0.35, 2.2);
+                    if view.view_mode == CanvasViewMode::Mode3D {
+                        view.cam_3d.zoom = (view.cam_3d.zoom * 1.15).clamp(0.28, 2.2);
+                    } else {
+                        view.zoom = (view.zoom * 1.15).clamp(0.35, 2.2);
+                    }
                 }
                 if subtle_button(ui, p, "Fit", false).on_hover_text("Fit topology to screen").clicked() {
-                    view.needs_fit = true;
+                    if view.view_mode == CanvasViewMode::Mode3D {
+                        view.cam_3d.set_iso();
+                        view.cam_3d.zoom = 0.72;
+                    } else {
+                        view.needs_fit = true;
+                    }
                 }
 
                 // 3. Analyze, Inspect & Run cluster (Right)
@@ -621,12 +710,17 @@ pub fn render_topology_canvas(
     let dragged = response.dragged();
     let drag_stopped = response.drag_stopped();
 
-    // Hit-test nodes (top-most last in vec)
+    // Hit-test nodes (top-most last in vec, respecting active floor filter)
     let hovered_node_id = pointer_pos.and_then(|pos| {
         if !rect.contains(pos) {
             return None;
         }
         lab.nodes.iter().rev().find_map(|n| {
+            if let Some(af) = view.active_floor {
+                if n.floor != af {
+                    return None;
+                }
+            }
             let nrect = node_screen_rect(n, origin, view);
             if nrect.contains(pos) { Some(n.id) } else { None }
         })
@@ -777,6 +871,7 @@ pub fn render_topology_canvas(
                             x2: wpos.x,
                             y2: wpos.y,
                             material: pro.rf_wall_material,
+                            floor: view.active_floor.unwrap_or(0),
                         });
                         actions.push(CanvasAction::MarkWorkspaceDirty);
                         actions.push(CanvasAction::ShowToast(format!(
@@ -927,8 +1022,13 @@ pub fn render_topology_canvas(
         ui.ctx().request_repaint();
     }
 
-    // 1.5. Draw Room / Network Zones cleanly behind devices & cables
+    // 1.5. Draw Room / Network Zones cleanly behind devices & cables (respecting active floor filter)
     for zone in &lab.zones {
+        if let Some(af) = view.active_floor {
+            if zone.floor != af {
+                continue;
+            }
+        }
         let is_hov = hovered_zone_header == Some(zone.id)
             || hovered_zone_resize == Some(zone.id)
             || view.dragging_zone == Some(zone.id)
@@ -1080,6 +1180,14 @@ pub fn render_topology_canvas(
             draw_pill_label(&painter, mid + Vec2::new(0.0, y_off), lbl, col, p.surface, 8.8);
         }
 
+        // Inter-floor riser badge on 2D cables connecting two different floors
+        if let (Some(na), Some(nb)) = (lab.node(link.a_node), lab.node(link.b_node)) {
+            if na.floor != nb.floor && link.up && !is_ws_captured && chaos_badge.is_none() {
+                let rtag = format!("F{} <-> F{}", na.floor + 1, nb.floor + 1);
+                draw_pill_label(&painter, mid - Vec2::new(0.0, 12.0), &rtag, p.readable_accent(p.violet), p.surface, 8.8);
+            }
+        }
+
         // Subnet label at midpoint
         if view.show.subnets && link.up && !link.impairment.is_impaired() && issue.is_none() && !is_ws_captured && chaos_badge.is_none() {
             if let Some(subnet) = infer_link_subnet(lab, link) {
@@ -1130,7 +1238,13 @@ pub fn render_topology_canvas(
         tone: ActivityTone::Info,
         pulsing: true,
     };
+    let multi_floor = lab.floor_count() > 1;
     for node in &lab.nodes {
+        if let Some(af) = view.active_floor {
+            if node.floor != af {
+                continue;
+            }
+        }
         let is_selected = view.selected_node == Some(node.id);
         let is_hovered = hovered_node_id == Some(node.id);
         let is_tool_src = matches!(&view.tool, CanvasTool::Ping { source: Some(id) } | CanvasTool::Trace { source: Some(id) } if *id == node.id)
@@ -1141,6 +1255,17 @@ pub fn render_topology_canvas(
             activities.get(&node.id)
         };
         draw_node(&painter, node, origin, view, p, is_selected, is_hovered, is_tool_src, is_real_vm, activity, time_s);
+        if multi_floor && view.active_floor.is_none() {
+            let nrect = node_screen_rect(node, origin, view);
+            draw_pill_label(
+                &painter,
+                Pos2::new(nrect.max.x - 14.0, nrect.min.y - 2.0),
+                &format!("F{}", node.floor + 1),
+                p.readable_accent(p.violet),
+                p.surface,
+                8.5,
+            );
+        }
     }
 
     // 7. Draw Port Names & IPv4 Labels cleanly outside each node's bounding box

@@ -466,6 +466,29 @@ pub struct RfWall {
     pub x2: f32,
     pub y2: f32,
     pub material: RfWallMaterial,
+    #[serde(default)]
+    pub floor: u8,
+}
+
+/// Building floor level for 2D floor filtering and 3D multi-floor perspective topology view.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FloorLevel {
+    pub index: u8,
+    pub name: String,
+    #[serde(default = "default_floor_height_m")]
+    pub height_m: f32,
+}
+
+fn default_floor_height_m() -> f32 {
+    3.5
+}
+
+pub fn default_floors() -> Vec<FloorLevel> {
+    vec![FloorLevel {
+        index: 0,
+        name: "Floor 1".to_string(),
+        height_m: 3.5,
+    }]
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -622,6 +645,8 @@ pub struct CanvasZone {
     pub w: f32,
     pub h: f32,
     pub color_idx: u8,
+    #[serde(default)]
+    pub floor: u8,
 }
 
 fn default_next_zone_id() -> u32 {
@@ -635,6 +660,8 @@ pub struct Node {
     pub kind: NodeKind,
     pub x: f32,
     pub y: f32,
+    #[serde(default)]
+    pub floor: u8,
     pub state: NodeState,
     pub ram_mb: u32,
     pub cpus: u8,
@@ -720,6 +747,7 @@ impl Node {
             kind,
             x,
             y,
+            floor: 0,
             state: NodeState::Stopped,
             ram_mb: kind.default_ram_mb(),
             cpus: 1,
@@ -942,6 +970,8 @@ pub struct Lab {
     pub next_zone_id: u32,
     #[serde(default)]
     pub rf_cfg: RfLabConfig,
+    #[serde(default = "default_floors")]
+    pub floors: Vec<FloorLevel>,
 }
 
 impl Lab {
@@ -961,10 +991,98 @@ impl Lab {
             zones: Vec::new(),
             next_zone_id: 1,
             rf_cfg: RfLabConfig::default(),
+            floors: default_floors(),
         }
     }
 
-    pub fn add_zone(&mut self, label: String, x: f32, y: f32, w: f32, h: f32, color_idx: u8) -> u32 {
+    pub fn ensure_floors(&mut self) {
+        if self.floors.is_empty() {
+            self.floors = default_floors();
+        }
+        let max_used = self
+            .nodes
+            .iter()
+            .map(|n| n.floor)
+            .chain(self.zones.iter().map(|z| z.floor))
+            .chain(self.rf_cfg.walls.iter().map(|w| w.floor))
+            .max()
+            .unwrap_or(0);
+        while (self.floors.len() as u8) <= max_used {
+            let idx = self.floors.len() as u8;
+            self.floors.push(FloorLevel {
+                index: idx,
+                name: format!("Floor {}", idx + 1),
+                height_m: 3.5,
+            });
+        }
+    }
+
+    pub fn floor_count(&self) -> u8 {
+        self.floors.len().clamp(1, 12) as u8
+    }
+
+    pub fn floor_label(&self, idx: u8) -> String {
+        self.floors
+            .iter()
+            .find(|f| f.index == idx)
+            .map(|f| f.name.clone())
+            .unwrap_or_else(|| format!("Floor {}", idx + 1))
+    }
+
+    pub fn add_floor(&mut self, custom_name: Option<String>) -> Result<u8, String> {
+        self.ensure_floors();
+        if self.floors.len() >= 8 {
+            return Err("Maximum of 8 floors supported per building.".to_string());
+        }
+        let idx = self.floors.len() as u8;
+        let name = custom_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("Floor {}", idx + 1));
+        self.floors.push(FloorLevel {
+            index: idx,
+            name,
+            height_m: 3.5,
+        });
+        Ok(idx)
+    }
+
+    pub fn remove_top_floor(&mut self) -> Result<String, String> {
+        self.ensure_floors();
+        if self.floors.len() <= 1 {
+            return Err("Cannot remove the last remaining floor.".to_string());
+        }
+        let removed = self.floors.pop().unwrap();
+        let fallback = (self.floors.len() - 1) as u8;
+        for n in &mut self.nodes {
+            if n.floor >= removed.index {
+                n.floor = fallback;
+            }
+        }
+        for z in &mut self.zones {
+            if z.floor >= removed.index {
+                z.floor = fallback;
+            }
+        }
+        for w in &mut self.rf_cfg.walls {
+            if w.floor >= removed.index {
+                w.floor = fallback;
+            }
+        }
+        Ok(removed.name)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_zone_on_floor(
+        &mut self,
+        label: String,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        color_idx: u8,
+        floor: u8,
+    ) -> u32 {
         let id = self.next_zone_id.max(1);
         self.next_zone_id = id + 1;
         self.zones.push(CanvasZone {
@@ -975,6 +1093,7 @@ impl Lab {
             w: w.max(160.0),
             h: h.max(110.0),
             color_idx,
+            floor,
         });
         id
     }

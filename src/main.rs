@@ -16,6 +16,7 @@ mod sim;
 mod theme;
 mod traffic_gen;
 mod ui_kit;
+mod view_3d;
 
 use app::LabingApp;
 use std::path::PathBuf;
