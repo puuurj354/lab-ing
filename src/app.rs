@@ -18,6 +18,7 @@ use crate::net_tools::{
 };
 use crate::office_engine::{wall_clock_date_hms, OfficeDeviceManager};
 use crate::office_panel::{render_office_device_panels, OfficePanelUiState};
+use crate::proxmox_panel::{render_proxmox_panels, ProxmoxPanelState};
 use crate::pages::*;
 use crate::pcap_capture::{CaptureEncapsulation, CaptureTarget, WiresharkManager};
 use crate::pro_tools::{render_pro_tool_windows, ProToolsUiState};
@@ -238,6 +239,8 @@ pub struct LabingApp {
     // Floating windows & modals
     pub consoles: Vec<ConsoleWindowState>,
     pub office_panels: HashMap<u32, OfficePanelUiState>,
+    pub open_proxmox_panels: Vec<u32>,
+    pub proxmox_panel_states: HashMap<u32, ProxmoxPanelState>,
     pub sim_desktop: Option<SimDesktopState>,
     pub ping_popup: Option<PingResult>,
     pub trace_popup: Option<TraceResult>,
@@ -334,6 +337,8 @@ impl LabingApp {
             catalog_state: CatalogPageState::default(),
             consoles: Vec::new(),
             office_panels: HashMap::new(),
+            open_proxmox_panels: Vec::new(),
+            proxmox_panel_states: HashMap::new(),
             sim_desktop: None,
             ping_popup: None,
             trace_popup: None,
@@ -445,6 +450,8 @@ impl LabingApp {
         self.qemu.set_capture_link(None);
         self.office_mgr.clear_states();
         self.office_panels.clear();
+        self.open_proxmox_panels.clear();
+        self.proxmox_panel_states.clear();
         self.consoles.clear();
         self.sim_desktop = None;
         self.ping_popup = None;
@@ -828,6 +835,11 @@ impl LabingApp {
                                 e.insert(OfficePanelUiState::new(nid, &st));
                             }
                         }
+                    }
+                }
+                CanvasAction::OpenProxmoxPanel(nid) => {
+                    if !self.open_proxmox_panels.contains(&nid) {
+                        self.open_proxmox_panels.push(nid);
                     }
                 }
                 CanvasAction::BootAndOpenDesktop(nid) => {
@@ -2762,6 +2774,8 @@ impl LabingApp {
         }
         self.office_mgr.remove_device(nid);
         self.office_panels.remove(&nid);
+        self.open_proxmox_panels.retain(|&id| id != nid);
+        self.proxmox_panel_states.remove(&nid);
         let name = self
             .active_lab()
             .and_then(|l| l.node(nid))
@@ -3117,7 +3131,7 @@ impl LabingApp {
                                 || fam_lower.contains("openwrt")
                                 || fam_lower.contains("opnsense")
                                 || fam_lower.contains("pfsense")
-                                || node.kind == NodeKind::Server;
+                                || matches!(node.kind, NodeKind::Server | NodeKind::Proxmox);
                             ui.add_space(10.0);
                             ui.label(RichText::new("HOST ACCESS PORTS").size(10.5).strong().color(p.fg_dim));
                             ui.separator();
@@ -4744,6 +4758,21 @@ impl eframe::App for LabingApp {
             );
             if office_panel_res.workspace_dirty {
                 self.workspace_dirty = true;
+            }
+            if !self.open_proxmox_panels.is_empty() {
+                let pve_res = render_proxmox_panels(
+                    ctx,
+                    &p,
+                    &mut self.saved_labs[idx],
+                    &mut self.open_proxmox_panels,
+                    &mut self.proxmox_panel_states,
+                );
+                if pve_res.workspace_dirty {
+                    self.workspace_dirty = true;
+                }
+                if let Some(msg) = pve_res.toast {
+                    page_toast = Some(msg);
+                }
             }
             if !office_panel_res.power_toggle_ids.is_empty() {
                 let pwr_actions: Vec<CanvasAction> = office_panel_res

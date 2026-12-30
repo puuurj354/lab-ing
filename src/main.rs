@@ -13,6 +13,7 @@ mod office_panel;
 mod pages;
 mod pcap_capture;
 mod pro_tools;
+mod proxmox_panel;
 mod qemu_engine;
 mod sim;
 mod sim_advanced_ui;

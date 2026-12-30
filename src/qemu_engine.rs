@@ -299,8 +299,25 @@ impl HostQemuInfo {
         }
     }
 
-    /// Strict image filter: returns ONLY images relevant to `kind`.
+    /// Strict image filter: returns ONLY images relevant to `kind` (with Proxmox VE matching `Proxmox` or Proxmox-named `Server` disks).
     pub fn images_for_kind(&self, kind: NodeKind) -> Vec<&DiscoveredImage> {
+        if kind == NodeKind::Proxmox {
+            let mut out: Vec<&DiscoveredImage> = self
+                .images
+                .iter()
+                .filter(|i| {
+                    i.kind == NodeKind::Proxmox
+                        || i.label.to_ascii_lowercase().contains("proxmox")
+                        || i.label.to_ascii_lowercase().contains("pve")
+                })
+                .collect();
+            for img in &self.images {
+                if img.kind == NodeKind::Server && !out.iter().any(|e| e.path == img.path) {
+                    out.push(img);
+                }
+            }
+            return out;
+        }
         self.images.iter().filter(|i| i.kind == kind).collect()
     }
 
@@ -455,6 +472,9 @@ pub fn is_proxmox_node(node: &Node) -> bool {
     if node.is_docker_node() || node.is_builtin_office() {
         return false;
     }
+    if node.kind == NodeKind::Proxmox {
+        return true;
+    }
     let hay = format!(
         "{} {} {} {} {}",
         node.name,
@@ -534,6 +554,7 @@ fn default_hw_for_kind(kind: NodeKind) -> (&'static str, &'static str, u32, u8, 
         NodeKind::Switch => ("e1000", "virtio", 512, 1, 8),
         NodeKind::WifiAp => ("virtio-net-pci", "virtio", 128, 1, 2),
         NodeKind::Server => ("virtio-net-pci", "virtio", 512, 2, 2),
+        NodeKind::Proxmox => ("virtio-net-pci", "virtio", 4096, 2, 4),
         NodeKind::Printer => ("virtio-net-pci", "virtio", 512, 1, 1),
         NodeKind::Nas => ("virtio-net-pci", "virtio", 512, 2, 2),
         NodeKind::IpCamera => ("virtio-net-pci", "virtio", 512, 1, 1),

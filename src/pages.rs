@@ -1985,6 +1985,7 @@ pub fn render_images_page(
                                         NodeKind::Firewall,
                                         NodeKind::WifiAp,
                                         NodeKind::Server,
+                                        NodeKind::Proxmox,
                                         NodeKind::Pc,
                                         NodeKind::Printer,
                                         NodeKind::Nas,
@@ -2056,6 +2057,7 @@ pub fn render_images_page(
                                             NodeKind::Router => "Terminal · WinBox · SSH · Nmap Scanner",
                                             NodeKind::Firewall => "Terminal · Web UI · Nmap Firewall Probe",
                                             NodeKind::Server => "Terminal · SSH · Nmap Scanner",
+                                            NodeKind::Proxmox => "Proxmox UI (:8006) · KVM VMs · LXC · vmbr",
                                             NodeKind::Switch => "Terminal · L2 Switching · Packet Capture",
                                             _ => "Terminal · Network Lab",
                                         };
@@ -2128,6 +2130,7 @@ pub fn render_images_page(
                                 .show_ui(ui, |ui| {
                                     for &k in &[
                                         NodeKind::Server,
+                                        NodeKind::Proxmox,
                                         NodeKind::Router,
                                         NodeKind::Switch,
                                         NodeKind::Firewall,
@@ -3103,7 +3106,7 @@ pub fn render_add_node_modal(
 
     let device_groups: &[(&str, &[NodeKind])] = &[
         ("NETWORK", &[NodeKind::Router, NodeKind::Switch, NodeKind::Hub, NodeKind::Firewall, NodeKind::WifiAp, NodeKind::Internet]),
-        ("WORKSTATIONS & SERVERS", &[NodeKind::Pc, NodeKind::Server]),
+        ("WORKSTATIONS & SERVERS", &[NodeKind::Pc, NodeKind::Server, NodeKind::Proxmox]),
         ("OFFICE IT DEVICES", &[NodeKind::Printer, NodeKind::Nas, NodeKind::IpCamera, NodeKind::IpPhone, NodeKind::Fingerprint]),
         ("FIBER / FTTH", &[NodeKind::Olt, NodeKind::Onu, NodeKind::Splitter]),
     ];
@@ -3524,6 +3527,9 @@ pub fn render_add_node_modal(
                                         ("Proxmox VE…", "https://www.proxmox.com/en/downloads/proxmox-virtual-environment/iso"),
                                         ("Ubuntu Cloud…", "https://cloud-images.ubuntu.com/"),
                                         ("Alpine…", "https://alpinelinux.org/downloads/"),
+                                    ],
+                                    NodeKind::Proxmox => &[
+                                        ("Proxmox VE ISO…", "https://www.proxmox.com/en/downloads/proxmox-virtual-environment/iso"),
                                     ],
                                     NodeKind::Printer
                                     | NodeKind::Nas

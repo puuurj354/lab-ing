@@ -1,4 +1,4 @@
-//! Unlocked SILAB Pro Suites for Lab-ing:
+
 //! 1. Wi-Fi & RF Radio World (Path-loss model, Walls, Coverage Heatmap, Antenna/Power, Walk Mode)
 //! 2. FTTH / GPON Optical Lab (Optical Power Budget, Splitter/ONU Settings, Fiber Props, OTDR + VFL)
 //! 3. Pentest & Nmap Security Scanner (Categorized Ready Scans, Target Chips, Live/Sim Port Audit)
@@ -683,6 +683,12 @@ fn device_exposed_services(node: &Node) -> Vec<(u16, &'static str, &'static str,
             (22, "tcp", "ssh", "OpenSSH 9.6p1 Ubuntu 24.04"),
             (80, "tcp", "http", "nginx 1.24.0"),
             (443, "tcp", "https", "nginx TLS 1.3"),
+        ],
+        NodeKind::Proxmox => vec![
+            (22, "tcp", "ssh", "OpenSSH 9.6p1 Debian (PVE)"),
+            (111, "tcp", "rpcbind", "RPC Portmapper (NFS/Cluster)"),
+            (3128, "tcp", "spiceproxy", "Proxmox SPICE Console Proxy"),
+            (8006, "tcp", "proxmox-ve", "Proxmox VE 8.3 HTTPS Web UI"),
         ],
         NodeKind::Pc => vec![
             (22, "tcp", "ssh", "OpenSSH Workstation"),

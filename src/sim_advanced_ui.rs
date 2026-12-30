@@ -355,7 +355,7 @@ fn render_firewall_acls_tab(
     let acl_nodes: Vec<(u32, String)> = lab
         .nodes
         .iter()
-        .filter(|n| n.kind.is_l3_router() || n.kind == NodeKind::Server)
+        .filter(|n| n.kind.is_l3_router() || matches!(n.kind, NodeKind::Server | NodeKind::Proxmox))
         .map(|n| (n.id, format!("{} ({})", n.name, n.kind.label())))
         .collect();
     if acl_nodes.is_empty() {
@@ -759,7 +759,7 @@ fn render_dhcp_tab(
     let servers: Vec<(u32, String)> = lab
         .nodes
         .iter()
-        .filter(|n| n.kind.is_l3_router() || n.kind == NodeKind::Server)
+        .filter(|n| n.kind.is_l3_router() || matches!(n.kind, NodeKind::Server | NodeKind::Proxmox))
         .map(|n| (n.id, format!("{} ({})", n.name, n.kind.label())))
         .collect();
     if servers.is_empty() {
@@ -931,7 +931,7 @@ fn render_dns_tab(
     let servers: Vec<(u32, String)> = lab
         .nodes
         .iter()
-        .filter(|n| n.kind.is_l3_router() || n.kind == NodeKind::Server)
+        .filter(|n| n.kind.is_l3_router() || matches!(n.kind, NodeKind::Server | NodeKind::Proxmox))
         .map(|n| (n.id, format!("{} ({})", n.name, n.kind.label())))
         .collect();
     if servers.is_empty() {

@@ -65,6 +65,7 @@ pub enum CanvasAction {
     OpenConsole(u32),
     OpenDesktop(u32),
     OpenOfficePanel(u32),
+    OpenProxmoxPanel(u32),
     BootAndOpenDesktop(u32),
     OpenNativeTerminal { node_id: u32, ssh: bool },
     BootAndOpenTerminal(u32),
@@ -1152,6 +1153,8 @@ pub fn render_topology_canvas(
                     } else {
                         actions.push(CanvasAction::BootAndOpenTerminal(nid));
                     }
+                } else if !is_real && n.kind == NodeKind::Proxmox {
+                    actions.push(CanvasAction::OpenProxmoxPanel(nid));
                 } else if !is_real && n.kind.has_console() {
                     actions.push(CanvasAction::OpenConsole(nid));
                 }
@@ -1958,6 +1961,12 @@ pub fn render_topology_canvas(
                                             }
                                         }
                                     } else {
+                                        if node.kind == NodeKind::Proxmox
+                                            && ctx_menu_item(ui, p, CtxIcon::Monitor, "Open Proxmox UI (:8006)", false)
+                                        {
+                                            actions.push(CanvasAction::OpenProxmoxPanel(node_id));
+                                            close_menu = true;
+                                        }
                                         if node.kind.is_office_device()
                                             && ctx_menu_item(ui, p, CtxIcon::Monitor, "Open Device Panel", false)
                                         {
@@ -2838,6 +2847,32 @@ fn draw_device_symbol_with_tag(
                 );
                 painter.circle_filled(Pos2::new(rack.max.x - 5.5, y), 1.8, Color32::from_rgb(0x86, 0xEF, 0xAC));
             }
+        }
+        NodeKind::Proxmox => {
+            let chassis = Rect::from_min_max(
+                Pos2::new(r.min.x + w * 0.10, r.min.y + h * 0.10),
+                Pos2::new(r.max.x - w * 0.10, r.max.y - h * 0.10),
+            );
+            let bg = Color32::from_rgb(0x1E, 0x24, 0x30);
+            let pve_orange = Color32::from_rgb(0xE5, 0x70, 0x00);
+            painter.rect_filled(chassis, CornerRadius::same(5), bg);
+            painter.rect_stroke(chassis, CornerRadius::same(5), Stroke::new(1.5_f32, pve_orange), egui::StrokeKind::Inside);
+            // Proxmox signature opposing orange chevrons (><) representing hypervisor cluster
+            let cx = chassis.center().x;
+            let cy = chassis.center().y;
+            let dx = chassis.width() * 0.24;
+            let dy = chassis.height() * 0.22;
+            let st = Stroke::new(2.2_f32, pve_orange);
+            painter.line_segment([Pos2::new(cx - dx, cy - dy), Pos2::new(cx - 2.0, cy)], st);
+            painter.line_segment([Pos2::new(cx - 2.0, cy), Pos2::new(cx - dx, cy + dy)], st);
+            painter.line_segment([Pos2::new(cx + dx, cy - dy), Pos2::new(cx + 2.0, cy)], st);
+            painter.line_segment([Pos2::new(cx + 2.0, cy), Pos2::new(cx + dx, cy + dy)], st);
+            // Top & bottom subtle white chevrons
+            let wst = Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(245, 248, 255, 220));
+            painter.line_segment([Pos2::new(cx - dx * 0.55, cy - dy * 1.15), Pos2::new(cx, cy - dy * 0.45)], wst);
+            painter.line_segment([Pos2::new(cx, cy - dy * 0.45), Pos2::new(cx + dx * 0.55, cy - dy * 1.15)], wst);
+            painter.line_segment([Pos2::new(cx - dx * 0.55, cy + dy * 1.15), Pos2::new(cx, cy + dy * 0.45)], wst);
+            painter.line_segment([Pos2::new(cx, cy + dy * 0.45), Pos2::new(cx + dx * 0.55, cy + dy * 1.15)], wst);
         }
         NodeKind::Firewall => {
             let col = p.danger;

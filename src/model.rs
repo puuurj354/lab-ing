@@ -8,6 +8,7 @@ pub enum NodeKind {
     Hub,
     Pc,
     Server,
+    Proxmox,
     Firewall,
     WifiAp,
     Internet,
@@ -32,6 +33,7 @@ impl NodeKind {
         NodeKind::Internet,
         NodeKind::Pc,
         NodeKind::Server,
+        NodeKind::Proxmox,
         NodeKind::Printer,
         NodeKind::Nas,
         NodeKind::IpCamera,
@@ -49,6 +51,7 @@ impl NodeKind {
             Self::Hub => "Hub",
             Self::Pc => "Virtual PC",
             Self::Server => "Linux Server",
+            Self::Proxmox => "Proxmox VE",
             Self::Firewall => "Firewall",
             Self::WifiAp => "Wi-Fi AP",
             Self::Internet => "Internet",
@@ -70,6 +73,7 @@ impl NodeKind {
             Self::Hub => "HUB",
             Self::Pc => "PC",
             Self::Server => "SRV",
+            Self::Proxmox => "PVE",
             Self::Firewall => "FW",
             Self::WifiAp => "AP",
             Self::Internet => "Internet",
@@ -91,6 +95,7 @@ impl NodeKind {
             Self::Hub => 6,
             Self::Pc | Self::Printer | Self::IpCamera | Self::Fingerprint => 1,
             Self::Server | Self::Nas | Self::IpPhone => 2,
+            Self::Proxmox => 4,
             Self::Firewall => 4,
             Self::WifiAp => 2,
             Self::Internet => 4,
@@ -107,6 +112,7 @@ impl NodeKind {
             Self::Hub => 16,
             Self::Pc => 64,
             Self::Server => 512,
+            Self::Proxmox => 4096,
             Self::Firewall => 512,
             Self::WifiAp => 128,
             Self::Internet => 32,
@@ -129,6 +135,7 @@ impl NodeKind {
             | Self::IpCamera
             | Self::IpPhone
             | Self::Fingerprint => "eth",
+            Self::Proxmox => "eno",
             Self::Hub => "port",
             Self::Internet => "wan",
             Self::Olt => "pon",
@@ -150,6 +157,7 @@ impl NodeKind {
             self,
             Self::Pc
                 | Self::Server
+                | Self::Proxmox
                 | Self::Printer
                 | Self::Nas
                 | Self::IpCamera
@@ -723,6 +731,8 @@ pub struct Node {
     #[serde(default)]
     pub pon: PonNodeConfig,
     #[serde(default)]
+    pub proxmox: ProxmoxNodeConfig,
+    #[serde(default)]
     pub qemu_nic_model: Option<String>,
     #[serde(default)]
     pub qemu_machine: Option<String>,
@@ -740,6 +750,224 @@ pub struct Node {
     pub qemu_iso_path: Option<String>,
     #[serde(default)]
     pub qemu_extra_args: String,
+}
+
+/// Type of virtualized workload running inside a simulated Proxmox VE node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProxmoxGuestKind {
+    QemuVm,
+    LxcContainer,
+}
+
+impl ProxmoxGuestKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::QemuVm => "KVM VM",
+            Self::LxcContainer => "LXC CT",
+        }
+    }
+
+    pub fn short_badge(self) -> &'static str {
+        match self {
+            Self::QemuVm => "VM",
+            Self::LxcContainer => "CT",
+        }
+    }
+}
+
+/// Single QEMU VM or LXC Container hosted inside a Proxmox VE hypervisor node.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProxmoxGuest {
+    pub vmid: u32,
+    pub name: String,
+    pub kind: ProxmoxGuestKind,
+    pub os_template: String,
+    pub running: bool,
+    pub cpus: u8,
+    pub ram_mb: u32,
+    pub disk_gb: u32,
+    pub bridge: String,
+    #[serde(default)]
+    pub vlan_tag: Option<u16>,
+    #[serde(default)]
+    pub ip_cidr: Option<String>,
+    #[serde(default)]
+    pub gateway: Option<String>,
+    pub mac: String,
+    pub storage: String,
+}
+
+/// Linux Bridge (`vmbr0`, `vmbr1`, ...) managed by a Proxmox VE hypervisor node.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProxmoxBridge {
+    pub name: String,
+    #[serde(default)]
+    pub bridge_ports: String,
+    #[serde(default = "default_true")]
+    pub vlan_aware: bool,
+    #[serde(default)]
+    pub ip_cidr: Option<String>,
+    #[serde(default)]
+    pub gateway: Option<String>,
+    #[serde(default)]
+    pub comment: String,
+}
+
+/// Storage pool (`local`, `local-lvm`, `local-zfs`, ...) inside a Proxmox VE node.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProxmoxStoragePool {
+    pub name: String,
+    pub kind: String,
+    pub total_gb: u32,
+    pub base_used_gb: u32,
+    pub content: String,
+}
+
+/// Persisted Simulation-mode Proxmox VE hypervisor state.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ProxmoxNodeConfig {
+    #[serde(default)]
+    pub cluster_name: Option<String>,
+    #[serde(default)]
+    pub bridges: Vec<ProxmoxBridge>,
+    #[serde(default)]
+    pub storages: Vec<ProxmoxStoragePool>,
+    #[serde(default)]
+    pub guests: Vec<ProxmoxGuest>,
+}
+
+impl ProxmoxNodeConfig {
+    pub fn default_for_node(node_id: u32) -> Self {
+        Self {
+            cluster_name: None,
+            bridges: vec![ProxmoxBridge {
+                name: "vmbr0".to_string(),
+                bridge_ports: "eno1".to_string(),
+                vlan_aware: true,
+                ip_cidr: None,
+                gateway: None,
+                comment: "Management & VM Bridge".to_string(),
+            }],
+            storages: vec![
+                ProxmoxStoragePool {
+                    name: "local".to_string(),
+                    kind: "dir".to_string(),
+                    total_gb: 64,
+                    base_used_gb: 4,
+                    content: "iso,vztmpl,backup".to_string(),
+                },
+                ProxmoxStoragePool {
+                    name: "local-lvm".to_string(),
+                    kind: "lvmthin".to_string(),
+                    total_gb: 256,
+                    base_used_gb: 0,
+                    content: "images,rootdir".to_string(),
+                },
+            ],
+            guests: vec![
+                ProxmoxGuest {
+                    vmid: 100,
+                    name: "ubuntu-web".to_string(),
+                    kind: ProxmoxGuestKind::QemuVm,
+                    os_template: "Ubuntu 24.04".to_string(),
+                    running: false,
+                    cpus: 2,
+                    ram_mb: 1024,
+                    disk_gb: 32,
+                    bridge: "vmbr0".to_string(),
+                    vlan_tag: None,
+                    ip_cidr: None,
+                    gateway: None,
+                    mac: Self::generate_mac(node_id, 100),
+                    storage: "local-lvm".to_string(),
+                },
+                ProxmoxGuest {
+                    vmid: 101,
+                    name: "alpine-app".to_string(),
+                    kind: ProxmoxGuestKind::LxcContainer,
+                    os_template: "Alpine 3.20".to_string(),
+                    running: false,
+                    cpus: 1,
+                    ram_mb: 256,
+                    disk_gb: 8,
+                    bridge: "vmbr0".to_string(),
+                    vlan_tag: None,
+                    ip_cidr: None,
+                    gateway: None,
+                    mac: Self::generate_mac(node_id, 101),
+                    storage: "local-lvm".to_string(),
+                },
+            ],
+        }
+    }
+
+    pub fn generate_mac(node_id: u32, vmid: u32) -> String {
+        format!(
+            "BC:24:11:{:02X}:{:02X}:{:02X}",
+            (node_id & 0xFF),
+            ((vmid >> 8) & 0xFF),
+            (vmid & 0xFF)
+        )
+    }
+
+    pub fn next_vmid(&self) -> u32 {
+        self.guests
+            .iter()
+            .map(|g| g.vmid)
+            .max()
+            .map(|m| m.saturating_add(1).max(100))
+            .unwrap_or(100)
+    }
+
+    pub fn running_guest_count(&self) -> usize {
+        self.guests.iter().filter(|g| g.running).count()
+    }
+
+    pub fn used_ram_mb(&self) -> u32 {
+        let guests_ram: u32 = self
+            .guests
+            .iter()
+            .filter(|g| g.running)
+            .map(|g| g.ram_mb)
+            .sum();
+        512u32.saturating_add(guests_ram)
+    }
+
+    pub fn allocated_vcpus(&self) -> u32 {
+        self.guests
+            .iter()
+            .filter(|g| g.running)
+            .map(|g| g.cpus as u32)
+            .sum()
+    }
+
+    pub fn storage_used_gb(&self, pool_name: &str) -> u32 {
+        let base = self
+            .storages
+            .iter()
+            .find(|s| s.name == pool_name)
+            .map(|s| s.base_used_gb)
+            .unwrap_or(0);
+        let guest_gb: u32 = self
+            .guests
+            .iter()
+            .filter(|g| g.storage == pool_name)
+            .map(|g| g.disk_gb)
+            .sum();
+        base.saturating_add(guest_gb)
+    }
+
+    pub fn bridge(&self, name: &str) -> Option<&ProxmoxBridge> {
+        self.bridges.iter().find(|b| b.name.eq_ignore_ascii_case(name))
+    }
+
+    pub fn guest(&self, vmid: u32) -> Option<&ProxmoxGuest> {
+        self.guests.iter().find(|g| g.vmid == vmid)
+    }
+
+    pub fn guest_mut(&mut self, vmid: u32) -> Option<&mut ProxmoxGuest> {
+        self.guests.iter_mut().find(|g| g.vmid == vmid)
+    }
 }
 
 /// Controls where QEMU attaches the OOB management SLIRP NIC relative to Canvas data ports.
@@ -1043,6 +1271,7 @@ impl Node {
             NodeKind::Router | NodeKind::Switch | NodeKind::WifiAp => "7.24.4".to_string(),
             NodeKind::Firewall => "24.7.1".to_string(),
             NodeKind::Server => "Ubuntu 24.04".to_string(),
+            NodeKind::Proxmox => "Proxmox VE 8.3".to_string(),
             NodeKind::Pc => "LabPC 2.1".to_string(),
             NodeKind::Printer => "JetDirect 4.0".to_string(),
             NodeKind::Nas => "LabNAS RAID-5".to_string(),
@@ -1070,6 +1299,11 @@ impl Node {
             loid: format!("ONU-{id:03}"),
             power_adapter_on: true,
         };
+        let proxmox = if kind == NodeKind::Proxmox {
+            ProxmoxNodeConfig::default_for_node(id)
+        } else {
+            ProxmoxNodeConfig::default()
+        };
         Self {
             id,
             name,
@@ -1079,7 +1313,7 @@ impl Node {
             floor: 0,
             state: NodeState::Stopped,
             ram_mb: kind.default_ram_mb(),
-            cpus: 1,
+            cpus: if kind == NodeKind::Proxmox { 4 } else { 1 },
             os_version,
             vm_image_path: None,
             vm_image_label: None,
@@ -1114,6 +1348,7 @@ impl Node {
             office_data: None,
             rf,
             pon,
+            proxmox,
             qemu_nic_model: None,
             qemu_machine: None,
             qemu_oob_mgmt: true,
@@ -1755,6 +1990,7 @@ impl Lab {
             n.cpu_pct = match n.kind {
                 NodeKind::Router | NodeKind::Firewall => 4.8,
                 NodeKind::Server => 6.2,
+                NodeKind::Proxmox => 8.5,
                 NodeKind::Switch | NodeKind::WifiAp | NodeKind::Olt => 2.4,
                 NodeKind::Pc | NodeKind::Onu => 1.2,
                 _ => 0.2,
@@ -2170,6 +2406,13 @@ impl DeviceLoginInfo {
                     password: "ubuntu".to_string(),
                     enable_or_sudo: Some("sudo -i".to_string()),
                     notes: "Simulated Linux Server console is pre-authenticated for instant lab commands.".to_string(),
+                },
+                NodeKind::Proxmox => Self {
+                    os_family: format!("{} Hypervisor (Simulated)", node.os_version),
+                    username: "root@pam".to_string(),
+                    password: "(no login required in sim)".to_string(),
+                    enable_or_sudo: None,
+                    notes: "Open the Proxmox VE Web UI (:8006) panel from Inspector or double-click for the CLI ('qm', 'pct', 'pvesh', 'pvesm', 'brctl'). Running VMs/LXCs on vmbr0 are reachable across the simulated network.".to_string(),
                 },
                 _ => Self {
                     os_family: format!("{} (Simulated)", node.kind.label()),

@@ -412,6 +412,13 @@ fn render_open_actions(
             }
         }
         NodeEngine::Simulation => {
+            if node.kind == NodeKind::Proxmox {
+                let kind = if running { BtnKind::Primary } else { BtnKind::Neutral };
+                if action_button(ui, p, "Open Proxmox UI (:8006)", kind, true).clicked() {
+                    actions.push(CanvasAction::OpenProxmoxPanel(nid));
+                }
+                ui.add_space(SP_XS);
+            }
             if node.kind == NodeKind::Pc {
                 if action_button(ui, p, "Open Desktop", BtnKind::Neutral, true).clicked() {
                     actions.push(CanvasAction::OpenDesktop(nid));
@@ -630,6 +637,34 @@ fn render_runtime(
                 kv_row(ui, p, "Boot ISO", RichText::new("Attached").size(11.5).color(p.readable_accent(p.info)));
             }
         }
+        if engine == NodeEngine::Simulation && node.kind == NodeKind::Proxmox {
+            let run_g = node.proxmox.running_guest_count();
+            let tot_g = node.proxmox.guests.len();
+            let br_list: String = node
+                .proxmox
+                .bridges
+                .iter()
+                .map(|b| b.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            kv_row(
+                ui,
+                p,
+                "Guests",
+                RichText::new(format!("{run_g} / {tot_g} running"))
+                    .size(11.5)
+                    .color(if run_g > 0 { p.readable_accent(p.accent) } else { p.fg_muted }),
+            );
+            kv_row(
+                ui,
+                p,
+                "Bridges",
+                RichText::new(if br_list.is_empty() { "none".to_string() } else { br_list })
+                    .monospace()
+                    .size(11.0)
+                    .color(p.fg),
+            );
+        }
     });
 
     // Host access ports (only for engines that expose localhost ports)
@@ -763,7 +798,7 @@ fn render_node_tools(
                 },
             ));
         }
-        if node.kind.is_l3_router() || node.kind == NodeKind::Server {
+        if node.kind.is_l3_router() || matches!(node.kind, NodeKind::Server | NodeKind::Proxmox) {
             tools.push((
                 "Firewall ACLs".to_string(),
                 CanvasAction::OpenPacketFlowDebugger {

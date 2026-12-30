@@ -391,6 +391,7 @@ pub fn render_catalog_page(
                         NodeKind::Fingerprint,
                         NodeKind::Olt,
                         NodeKind::Server,
+                        NodeKind::Proxmox,
                         NodeKind::Pc,
                     ] {
                         let active = state.device_filter == Some(dev);

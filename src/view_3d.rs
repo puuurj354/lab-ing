@@ -164,6 +164,7 @@ fn node_box_dimensions(kind: NodeKind) -> (f32, f32, f32) {
     // (half_w, half_d, height)
     match kind {
         NodeKind::Server | NodeKind::Nas | NodeKind::Olt => (36.0, 26.0, 48.0),
+        NodeKind::Proxmox => (38.0, 28.0, 50.0),
         NodeKind::Router | NodeKind::Firewall => (36.0, 24.0, 26.0),
         NodeKind::Switch | NodeKind::Hub => (42.0, 22.0, 20.0),
         NodeKind::WifiAp => (28.0, 28.0, 14.0),
@@ -181,6 +182,7 @@ fn node_accent_color(kind: NodeKind, p: &ThemePalette) -> Color32 {
         NodeKind::Switch | NodeKind::Hub => p.info,
         NodeKind::WifiAp => p.violet,
         NodeKind::Server | NodeKind::Nas => p.accent,
+        NodeKind::Proxmox => Color32::from_rgb(0xE5, 0x70, 0x00),
         NodeKind::Olt | NodeKind::Onu | NodeKind::Splitter => Color32::from_rgb(0xEA, 0xB3, 0x08),
         NodeKind::Printer | NodeKind::IpCamera | NodeKind::IpPhone | NodeKind::Fingerprint => p.warn,
         NodeKind::Pc => p.primary,
@@ -464,6 +466,8 @@ pub fn render_topology_3d_canvas(
                         } else {
                             actions.push(CanvasAction::BootAndOpenTerminal(nid));
                         }
+                    } else if !is_real && n.kind == NodeKind::Proxmox {
+                        actions.push(CanvasAction::OpenProxmoxPanel(nid));
                     } else if !is_real && n.kind.has_console() {
                         actions.push(CanvasAction::OpenConsole(nid));
                     }
@@ -841,6 +845,7 @@ fn draw_3d_node(
         NodeKind::Firewall => "FW",
         NodeKind::WifiAp => "AP",
         NodeKind::Server => "SRV",
+        NodeKind::Proxmox => "PVE",
         NodeKind::Pc => "PC",
         NodeKind::Printer => "PRN",
         NodeKind::Nas => "NAS",
