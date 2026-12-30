@@ -556,6 +556,91 @@ impl Default for RfNodeConfig {
     }
 }
 
+/// OLT vendor CLI/UI flavor for FTTH GPON labs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum PonOltVendor {
+    #[default]
+    Huawei,
+    Zte,
+    Vsol,
+    Generic,
+}
+
+impl PonOltVendor {
+    pub const ALL: &'static [PonOltVendor] = &[
+        Self::Huawei,
+        Self::Zte,
+        Self::Vsol,
+        Self::Generic,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Huawei => "Huawei MA5608T / MA5800",
+            Self::Zte => "ZTE C320 / C600",
+            Self::Vsol => "VSOL V1600G",
+            Self::Generic => "Generic GPON OLT",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Huawei => "Huawei",
+            Self::Zte => "ZTE",
+            Self::Vsol => "VSOL",
+            Self::Generic => "Generic",
+        }
+    }
+}
+
+/// ONU operating mode on the subscriber side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum PonOnuMode {
+    #[default]
+    Bridge,
+    RouterPppoe,
+}
+
+impl PonOnuMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bridge => "Bridge (Transparent / VLAN Tagging)",
+            Self::RouterPppoe => "Router / PPPoE Client",
+        }
+    }
+}
+
+fn default_pon_rate_mbps() -> u32 {
+    1000
+}
+
+fn default_pon_line_profile() -> String {
+    "1G-FTTH".to_string()
+}
+
+/// Single authorized ONU / GPON service-port mapping provisioned on an OLT.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PonOnuProvision {
+    pub ont_id: u16,
+    pub serial_number: String,
+    #[serde(default)]
+    pub description: String,
+    /// Optional 802.1Q Service VLAN (1..=4094). Upstream frames from ONU LAN get tagged with this VID
+    /// and downstream frames matching this VID get stripped on egress to the customer port (unless `vlan_tagged_lan` is true).
+    #[serde(default)]
+    pub service_vlan: Option<u16>,
+    /// When false (default, Access/Bridge VLAN mode), ONU tags untagged customer frames upstream and strips downstream.
+    /// When true (Trunk mode), customer port carries 802.1Q tags transparently.
+    #[serde(default)]
+    pub vlan_tagged_lan: bool,
+    #[serde(default = "default_pon_line_profile")]
+    pub line_profile: String,
+    #[serde(default = "default_pon_rate_mbps")]
+    pub rate_limit_mbps: u32,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
 /// FTTH / GPON optical settings on OLT / Splitter / ONU nodes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PonNodeConfig {
@@ -565,6 +650,24 @@ pub struct PonNodeConfig {
     pub gpon_password: String,
     pub loid: String,
     pub power_adapter_on: bool, // false = dying gasp / offline
+    #[serde(default)]
+    pub vendor_profile: PonOltVendor,
+    /// When true on an OLT, only ONUs listed & enabled in `provisioned_onus` can pass L2/PPPoE/VLAN traffic.
+    #[serde(default)]
+    pub enforce_provisioning: bool,
+    #[serde(default)]
+    pub provisioned_onus: Vec<PonOnuProvision>,
+    #[serde(default)]
+    pub onu_mode: PonOnuMode,
+    /// Optional local VLAN override on an ONU when OLT provisioning does not specify one.
+    #[serde(default)]
+    pub lan_vlan: Option<u16>,
+    #[serde(default)]
+    pub pppoe_user: String,
+    #[serde(default)]
+    pub pppoe_pass: String,
+    #[serde(default)]
+    pub pppoe_service: String,
 }
 
 impl Default for PonNodeConfig {
@@ -576,6 +679,14 @@ impl Default for PonNodeConfig {
             gpon_password: String::new(),
             loid: String::new(),
             power_adapter_on: true,
+            vendor_profile: PonOltVendor::Huawei,
+            enforce_provisioning: false,
+            provisioned_onus: Vec::new(),
+            onu_mode: PonOnuMode::Bridge,
+            lan_vlan: None,
+            pppoe_user: String::new(),
+            pppoe_pass: String::new(),
+            pppoe_service: String::new(),
         }
     }
 }
@@ -591,6 +702,34 @@ impl PonNodeConfig {
             "1:64" => 20.5,
             _ => 10.5,
         }
+    }
+
+    pub fn next_ont_id(&self) -> u16 {
+        self.provisioned_onus
+            .iter()
+            .map(|p| p.ont_id)
+            .max()
+            .map(|m| m.saturating_add(1))
+            .unwrap_or(0)
+    }
+
+    pub fn find_provision_by_sn(&self, sn: &str) -> Option<&PonOnuProvision> {
+        let needle = sn.trim();
+        self.provisioned_onus
+            .iter()
+            .find(|p| p.serial_number.eq_ignore_ascii_case(needle))
+    }
+
+    pub fn find_provision_mut(&mut self, sn_or_id: &str) -> Option<&mut PonOnuProvision> {
+        let needle = sn_or_id.trim();
+        if let Ok(id) = needle.parse::<u16>() {
+            if let Some(idx) = self.provisioned_onus.iter().position(|p| p.ont_id == id) {
+                return self.provisioned_onus.get_mut(idx);
+            }
+        }
+        self.provisioned_onus
+            .iter_mut()
+            .find(|p| p.serial_number.eq_ignore_ascii_case(needle))
     }
 }
 
@@ -1298,6 +1437,7 @@ impl Node {
             gpon_password: String::new(),
             loid: format!("ONU-{id:03}"),
             power_adapter_on: true,
+            ..Default::default()
         };
         let proxmox = if kind == NodeKind::Proxmox {
             ProxmoxNodeConfig::default_for_node(id)

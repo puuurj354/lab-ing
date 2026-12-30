@@ -203,6 +203,13 @@ fn l2_reachable_l3_peers(lab: &Lab, start_node: u32, start_port: &str) -> Vec<(u
             continue;
         };
         if curr_node.kind.is_l2_transparent() {
+            if curr_node.kind == NodeKind::Onu {
+                let paths = crate::pro_tools::compute_pon_paths_for_lab(lab, 1490);
+                let has_any = paths.iter().any(|pt| pt.onu_id == curr_id);
+                if has_any && !paths.iter().any(|pt| pt.onu_id == curr_id && pt.data_plane_up) {
+                    continue;
+                }
+            }
             let (in_ok, seg_vlan) = if curr_node.kind == NodeKind::Switch {
                 vlan_switch_ingress(in_vlan, curr_node.interface(&curr_port))
             } else {
@@ -2492,15 +2499,22 @@ pub fn execute_console_command(lab: &mut Lab, node_id: u32, raw_cmd: &str) -> Ve
         }
         if node_snapshot.kind.is_fiber_device() {
             return vec![
-                format!("Available {} GPON commands:", node_snapshot.kind.label()),
-                "  show onu                   List connected ONUs, states & Rx power".to_string(),
-                "  show optical               Optical power budget & path loss details".to_string(),
-                "  show pon                   Show PON ports, TX power & serial number".to_string(),
-                "  show autofind              Discover ONUs connected on PON ports".to_string(),
-                "  pon tx-power <dBm>         Set optical TX power (-2.0 to 9.0 dBm)".to_string(),
-                "  ip address print           Show management IPv4 address".to_string(),
-                "  ping <ip|node>             Test management IP reachability".to_string(),
-                "  clear                      Clear console".to_string(),
+                format!(
+                    "Available {} GPON commands ({}):",
+                    node_snapshot.kind.label(),
+                    node_snapshot.pon.vendor_profile.label()
+                ),
+                "  show onu  |  display ont info                     List ONUs, Auth, VLAN, Rate & Rx power".to_string(),
+                "  show autofind  |  display ont autofind all        Discover ONUs on PON tree".to_string(),
+                "  show service-port                                 List provisioned ONU VLANs & speed caps".to_string(),
+                "  ont add <sn> [vlan <vid>] [rate <mbps>] [tagged]  Authorize ONU + map Service VLAN (PPPoE/L2)".to_string(),
+                "  ont set <sn|id> vlan <vid|none> | rate <mbps> | enable | disable | tagged | untagged".to_string(),
+                "  ont delete <sn|id>                                De-authorize ONU".to_string(),
+                "  service-port vlan <vid> ont <sn|id>               Bind Service VLAN to an ONU".to_string(),
+                "  olt auth strict | open                            Require OMCI ONU authorization or auto-pass".to_string(),
+                "  olt vendor huawei|zte|vsol|generic                Switch OLT vendor profile".to_string(),
+                "  show optical  |  show pon  |  pon tx-power <dBm>  Optical power budget & TX level".to_string(),
+                "  ip address print  |  ping <ip|node>               Management IP & reachability".to_string(),
             ];
         }
         return if node_snapshot.kind.is_endpoint() {
@@ -2595,121 +2609,8 @@ pub fn execute_console_command(lab: &mut Lab, node_id: u32, raw_cmd: &str) -> Ve
 
     // GPON / FTTH OLT & ONU CLI commands (works in both Simulation and Real VM canvases!)
     if node_snapshot.kind.is_fiber_device() {
-        if lower == "show onu" || lower == "show onu all" || lower.starts_with("display ont") {
-            let paths = crate::pro_tools::compute_pon_paths_for_lab(lab, 1490);
-            let relevant: Vec<_> = paths
-                .iter()
-                .filter(|pt| pt.olt_id == node_id || pt.onu_id == node_id)
-                .collect();
-            if relevant.is_empty() {
-                return vec![
-                    "No ONUs detected on PON ports.".to_string(),
-                    "Connect OLT -> Splitter -> ONU with cables to bring optical links online.".to_string(),
-                ];
-            }
-            let mut out = vec![
-                "ONU     SN              STATE                    ONU Rx      OLT Rx      DIST".to_string(),
-                "------  --------------  -----------------------  ----------  ----------  -------".to_string(),
-            ];
-            for pt in relevant {
-                let sn = lab
-                    .node(pt.onu_id)
-                    .map(|n| n.pon.serial_number.as_str())
-                    .unwrap_or("-");
-                let orx = pt.onu_rx_dbm.map(|v| format!("{v:+.1} dBm")).unwrap_or_else(|| "LOS".into());
-                let lrx = pt.olt_rx_dbm.map(|v| format!("{v:+.1} dBm")).unwrap_or_else(|| "LOS".into());
-                out.push(format!(
-                    "{:<6}  {:<14}  {:<23}  {:<10}  {:<10}  {:.0} m",
-                    pt.onu_name,
-                    sn,
-                    pt.state_label,
-                    orx,
-                    lrx,
-                    pt.total_km * 1000.0
-                ));
-            }
+        if let Some(out) = execute_pon_cli(lab, node_id, &node_snapshot, &tokens, &lower) {
             return out;
-        }
-        if lower == "show optical" || lower == "show pon power" {
-            let paths = crate::pro_tools::compute_pon_paths_for_lab(lab, 1490);
-            let relevant: Vec<_> = paths
-                .iter()
-                .filter(|pt| pt.olt_id == node_id || pt.onu_id == node_id)
-                .collect();
-            let mut out = vec![format!(
-                "{} Optical Transceiver: TX {:+.1} dBm · SN {} · Adapter {}",
-                node_snapshot.name,
-                node_snapshot.pon.tx_power_dbm,
-                node_snapshot.pon.serial_number,
-                if node_snapshot.pon.power_adapter_on { "ON" } else { "OFF (Dying Gasp)" }
-            )];
-            if relevant.is_empty() {
-                out.push("No active optical paths. Right-click OLT/ONU -> OTDR Optical Trace for fiber analysis.".to_string());
-            } else {
-                for pt in relevant {
-                    let orx = pt.onu_rx_dbm.map(|v| format!("{v:+.1} dBm")).unwrap_or_else(|| "LOS".into());
-                    out.push(format!(
-                        "  {} -> {}: loss -{:.2} dB @ 1490nm · ONU Rx {} · {:.0} m [{}]",
-                        pt.olt_name,
-                        pt.onu_name,
-                        pt.downstream_loss_db,
-                        orx,
-                        pt.total_km * 1000.0,
-                        pt.state_label
-                    ));
-                }
-            }
-            return out;
-        }
-        if lower == "show pon" || lower == "show interface" {
-            let mut out = vec![
-                format!("PON DEVICE: {} ({}) · SN {}", node_snapshot.name, node_snapshot.kind.label(), node_snapshot.pon.serial_number),
-                format!("TX POWER:   {:+.1} dBm", node_snapshot.pon.tx_power_dbm),
-                "PORTS:".to_string(),
-            ];
-            for iface in &node_snapshot.interfaces {
-                let linked = lab.links.iter().any(|l| {
-                    l.up && ((l.a_node == node_id && l.a_port == iface.name)
-                        || (l.b_node == node_id && l.b_port == iface.name))
-                });
-                out.push(format!(
-                    "  {:<8}  MAC {}  [{}]",
-                    iface.name,
-                    iface.mac,
-                    if linked { "OPTICAL-UP" } else { "NO-SIGNAL" }
-                ));
-            }
-            return out;
-        }
-        if lower == "show autofind" {
-            let paths = crate::pro_tools::compute_pon_paths_for_lab(lab, 1490);
-            let mut out = vec!["Autofind ONUs discovered on PON tree:".to_string()];
-            let mut count = 0usize;
-            for pt in &paths {
-                if pt.olt_id == node_id {
-                    if let Some(onu) = lab.node(pt.onu_id) {
-                        count += 1;
-                        out.push(format!(
-                            "  #{count} {}  SN={}  LOID={}  Status={}",
-                            onu.name, onu.pon.serial_number, onu.pon.loid, pt.state_label
-                        ));
-                    }
-                }
-            }
-            if count == 0 {
-                out.push("  (no ONUs discovered on this OLT)".to_string());
-            }
-            return out;
-        }
-        if lower.starts_with("pon tx-power ") {
-            if let Some(val) = tokens.get(2).and_then(|s| s.parse::<f32>().ok()) {
-                let clamped = val.clamp(-2.0, 9.0);
-                if let Some(n) = lab.node_mut(node_id) {
-                    n.pon.tx_power_dbm = clamped;
-                }
-                return vec![format!("Set {} optical TX power to {:+.1} dBm.", node_snapshot.name, clamped)];
-            }
-            return vec!["Usage: pon tx-power <dBm> (e.g. pon tx-power 3.5)".to_string()];
         }
     }
 
@@ -4697,6 +4598,457 @@ fn handle_proxmox_guest_cmd(
     }
 }
 
+fn execute_pon_cli(
+    lab: &mut Lab,
+    node_id: u32,
+    node_snapshot: &Node,
+    tokens: &[&str],
+    lower: &str,
+) -> Option<Vec<String>> {
+    if lower == "show autofind" || lower == "display ont autofind all" || lower == "show gpon onu uncfg" {
+        let paths = crate::pro_tools::compute_pon_paths_for_lab(lab, 1490);
+        let mut out = vec![format!(
+            "Autofind ONUs discovered on {} ({}):",
+            node_snapshot.name,
+            node_snapshot.pon.vendor_profile.short_label()
+        )];
+        let mut count = 0usize;
+        for pt in &paths {
+            if pt.olt_id == node_id {
+                if let Some(onu) = lab.node(pt.onu_id) {
+                    count += 1;
+                    let registered = node_snapshot
+                        .pon
+                        .find_provision_by_sn(&onu.pon.serial_number)
+                        .is_some();
+                    let rx = pt.onu_rx_dbm.map(|v| format!("{v:+.1} dBm")).unwrap_or_else(|| "LOS".into());
+                    out.push(format!(
+                        "  #{count} {}  SN={}  LOID={}  Rx={}  [{}]  ({})",
+                        onu.name,
+                        onu.pon.serial_number,
+                        onu.pon.loid,
+                        rx,
+                        if registered { "REGISTERED" } else { "UNREGISTERED" },
+                        pt.state_label
+                    ));
+                }
+            }
+        }
+        if count == 0 {
+            out.push("  (no ONUs discovered on this OLT)".to_string());
+        }
+        return Some(out);
+    }
+
+    if lower == "show onu"
+        || lower == "show onu all"
+        || lower.starts_with("display ont info")
+        || lower == "show gpon onu state"
+    {
+        let paths = crate::pro_tools::compute_pon_paths_for_lab(lab, 1490);
+        let relevant: Vec<_> = paths
+            .iter()
+            .filter(|pt| pt.olt_id == node_id || pt.onu_id == node_id)
+            .collect();
+        if relevant.is_empty() {
+            return Some(vec![
+                "No ONUs detected on PON ports.".to_string(),
+                "Connect OLT -> Splitter -> ONU with cables to bring optical links online.".to_string(),
+            ]);
+        }
+        let mut out = vec![
+            "ONT  ONU        SN              AUTH  VLAN  RATE   ONU Rx     STATE".to_string(),
+            "---  ---------  --------------  ----  ----  -----  ---------  -----------------------".to_string(),
+        ];
+        for pt in relevant {
+            let ont_s = pt.ont_id.map(|id| id.to_string()).unwrap_or_else(|| "-".into());
+            let auth_s = if pt.authorized { "OK" } else { "DENY" };
+            let vlan_s = pt.service_vlan.map(|v| v.to_string()).unwrap_or_else(|| "untag".into());
+            let orx = pt.onu_rx_dbm.map(|v| format!("{v:+.1} dBm")).unwrap_or_else(|| "LOS".into());
+            out.push(format!(
+                "{:<3}  {:<9}  {:<14}  {:<4}  {:<4}  {:>4}M  {:<9}  {}",
+                ont_s,
+                pt.onu_name,
+                pt.onu_sn,
+                auth_s,
+                vlan_s,
+                pt.rate_limit_mbps,
+                orx,
+                pt.state_label
+            ));
+        }
+        return Some(out);
+    }
+
+    if lower == "show service-port" || lower == "display service-port all" {
+        if node_snapshot.kind != NodeKind::Olt {
+            return Some(vec!["Command only applies to an FTTH OLT.".to_string()]);
+        }
+        let mut out = vec![format!(
+            "GPON Service-Ports on {} (Auth Mode: {}, Vendor: {}):",
+            node_snapshot.name,
+            if node_snapshot.pon.enforce_provisioning { "STRICT OMCI" } else { "OPEN" },
+            node_snapshot.pon.vendor_profile.short_label()
+        )];
+        if node_snapshot.pon.provisioned_onus.is_empty() {
+            out.push("  (no provisioned ONUs — use 'ont add <sn> vlan <vid> [rate <mbps>]')".to_string());
+            return Some(out);
+        }
+        out.push("ONT  SERIAL          VLAN   MODE      RATE   STATUS   DESCRIPTION".to_string());
+        out.push("---  --------------  -----  --------  -----  -------  ----------------".to_string());
+        for pr in &node_snapshot.pon.provisioned_onus {
+            let vlan_s = pr.service_vlan.map(|v| v.to_string()).unwrap_or_else(|| "untag".into());
+            out.push(format!(
+                "{:<3}  {:<14}  {:<5}  {:<8}  {:>4}M  {:<7}  {}",
+                pr.ont_id,
+                pr.serial_number,
+                vlan_s,
+                if pr.vlan_tagged_lan { "trunk" } else { "access" },
+                pr.rate_limit_mbps,
+                if pr.enabled { "active" } else { "suspend" },
+                pr.description
+            ));
+        }
+        return Some(out);
+    }
+
+    if lower == "show optical" || lower == "show pon power" {
+        let paths = crate::pro_tools::compute_pon_paths_for_lab(lab, 1490);
+        let relevant: Vec<_> = paths
+            .iter()
+            .filter(|pt| pt.olt_id == node_id || pt.onu_id == node_id)
+            .collect();
+        let mut out = vec![format!(
+            "{} Optical Transceiver: TX {:+.1} dBm · SN {} · Adapter {}",
+            node_snapshot.name,
+            node_snapshot.pon.tx_power_dbm,
+            node_snapshot.pon.serial_number,
+            if node_snapshot.pon.power_adapter_on { "ON" } else { "OFF (Dying Gasp)" }
+        )];
+        if relevant.is_empty() {
+            out.push("No active optical paths. Open FTTH Optical Lab -> OTDR for fiber analysis.".to_string());
+        } else {
+            for pt in relevant {
+                let orx = pt.onu_rx_dbm.map(|v| format!("{v:+.1} dBm")).unwrap_or_else(|| "LOS".into());
+                out.push(format!(
+                    "  {} -> {}: loss -{:.2} dB @ 1490nm · ONU Rx {} · {:.0} m [{}]",
+                    pt.olt_name,
+                    pt.onu_name,
+                    pt.downstream_loss_db,
+                    orx,
+                    pt.total_km * 1000.0,
+                    pt.state_label
+                ));
+            }
+        }
+        return Some(out);
+    }
+
+    if lower == "show pon" || lower == "show interface" {
+        let mut out = vec![
+            format!(
+                "PON DEVICE: {} ({}) · SN {}",
+                node_snapshot.name,
+                node_snapshot.kind.label(),
+                node_snapshot.pon.serial_number
+            ),
+            format!("TX POWER:   {:+.1} dBm", node_snapshot.pon.tx_power_dbm),
+            "PORTS:".to_string(),
+        ];
+        for iface in &node_snapshot.interfaces {
+            let linked = lab.links.iter().any(|l| {
+                l.up && ((l.a_node == node_id && l.a_port == iface.name)
+                    || (l.b_node == node_id && l.b_port == iface.name))
+            });
+            out.push(format!(
+                "  {:<8}  MAC {}  [{}]",
+                iface.name,
+                iface.mac,
+                if linked { "OPTICAL-UP" } else { "NO-SIGNAL" }
+            ));
+        }
+        return Some(out);
+    }
+
+    if lower.starts_with("pon tx-power ") {
+        if let Some(val) = tokens.get(2).and_then(|s| s.parse::<f32>().ok()) {
+            let clamped = val.clamp(-2.0, 9.0);
+            if let Some(n) = lab.node_mut(node_id) {
+                n.pon.tx_power_dbm = clamped;
+            }
+            return Some(vec![format!(
+                "Set {} optical TX power to {:+.1} dBm.",
+                node_snapshot.name, clamped
+            )]);
+        }
+        return Some(vec!["Usage: pon tx-power <dBm> (e.g. pon tx-power 3.5)".to_string()]);
+    }
+
+    // OLT Provisioning & Policy Commands
+    let first = tokens.first().map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+    if first == "olt" {
+        if node_snapshot.kind != NodeKind::Olt {
+            return Some(vec!["Command 'olt' only applies to an FTTH OLT.".to_string()]);
+        }
+        let sub = tokens.get(1).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+        let val = tokens.get(2).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+        if sub == "auth" {
+            let strict = match val.as_str() {
+                "strict" | "on" | "enable" => true,
+                "open" | "off" | "disable" => false,
+                _ => return Some(vec!["Usage: olt auth strict | open".to_string()]),
+            };
+            if let Some(n) = lab.node_mut(node_id) {
+                n.pon.enforce_provisioning = strict;
+            }
+            return Some(vec![format!(
+                "{} OMCI ONU authorization set to {}.",
+                node_snapshot.name,
+                if strict { "STRICT (unregistered ONUs blocked)" } else { "OPEN (auto-pass)" }
+            )]);
+        }
+        if sub == "vendor" {
+            let vendor = match val.as_str() {
+                "huawei" => PonOltVendor::Huawei,
+                "zte" => PonOltVendor::Zte,
+                "vsol" => PonOltVendor::Vsol,
+                "generic" => PonOltVendor::Generic,
+                _ => return Some(vec!["Usage: olt vendor huawei | zte | vsol | generic".to_string()]),
+            };
+            if let Some(n) = lab.node_mut(node_id) {
+                n.pon.vendor_profile = vendor;
+            }
+            return Some(vec![format!(
+                "{} vendor profile switched to {}.",
+                node_snapshot.name,
+                vendor.label()
+            )]);
+        }
+        return Some(vec!["Usage: olt auth <strict|open>  |  olt vendor <huawei|zte|vsol|generic>".to_string()]);
+    }
+
+    if first == "service-port" {
+        if node_snapshot.kind != NodeKind::Olt {
+            return Some(vec!["Command 'service-port' only applies to an FTTH OLT.".to_string()]);
+        }
+        // Syntax: service-port vlan <vid|none> ont <sn|id>
+        let mut vlan_opt: Option<Option<u16>> = None;
+        let mut target_key: Option<String> = None;
+        let mut i = 1usize;
+        while i + 1 < tokens.len() {
+            match tokens[i].to_ascii_lowercase().as_str() {
+                "vlan" => {
+                    let v = tokens[i + 1];
+                    if v.eq_ignore_ascii_case("none") || v == "0" {
+                        vlan_opt = Some(None);
+                    } else if let Ok(vid) = v.parse::<u16>() {
+                        if (1..=4094).contains(&vid) {
+                            vlan_opt = Some(Some(vid));
+                        } else {
+                            return Some(vec!["VLAN ID must be between 1 and 4094.".to_string()]);
+                        }
+                    } else {
+                        return Some(vec![format!("Invalid VLAN ID '{v}'.")]);
+                    }
+                    i += 2;
+                }
+                "ont" | "onu" => {
+                    target_key = Some(tokens[i + 1].to_string());
+                    i += 2;
+                }
+                _ => i += 1,
+            }
+        }
+        let (Some(vlan_val), Some(key)) = (vlan_opt, target_key) else {
+            return Some(vec!["Usage: service-port vlan <1..4094|none> ont <sn|ont_id>".to_string()]);
+        };
+        if let Some(n) = lab.node_mut(node_id) {
+            if let Some(pr) = n.pon.find_provision_mut(&key) {
+                pr.service_vlan = vlan_val;
+                return Some(vec![format!(
+                    "Mapped ONT {} ({}) to {}.",
+                    pr.ont_id,
+                    pr.serial_number,
+                    vlan_val.map(|v| format!("VLAN {v}")).unwrap_or_else(|| "Untagged".into())
+                )]);
+            }
+        }
+        return Some(vec![format!("Provisioned ONT '{key}' not found. Run 'ont add {key} vlan ...' first.")]);
+    }
+
+    if first == "ont" || first == "onu" {
+        if node_snapshot.kind != NodeKind::Olt {
+            return Some(vec!["ONT/ONU provisioning commands must be run on an FTTH OLT.".to_string()]);
+        }
+        let sub = tokens.get(1).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+        match sub.as_str() {
+            "add" | "authorize" | "confirm" => {
+                let Some(sn) = tokens.get(2).copied() else {
+                    return Some(vec![
+                        "Usage: ont add <serial_number> [vlan <1..4094>] [rate <mbps>] [tagged|untagged] [desc <text>]".to_string(),
+                    ]);
+                };
+                let mut service_vlan: Option<u16> = None;
+                let mut rate_limit_mbps = 1000u32;
+                let mut vlan_tagged_lan = false;
+                let mut description = String::new();
+                let mut i = 3usize;
+                while i < tokens.len() {
+                    match tokens[i].to_ascii_lowercase().as_str() {
+                        "vlan" if i + 1 < tokens.len() => {
+                            if let Ok(vid) = tokens[i + 1].parse::<u16>() {
+                                if (1..=4094).contains(&vid) {
+                                    service_vlan = Some(vid);
+                                } else {
+                                    return Some(vec!["VLAN ID must be 1..4094.".to_string()]);
+                                }
+                            } else {
+                                return Some(vec![format!("Invalid VLAN '{}'.", tokens[i + 1])]);
+                            }
+                            i += 2;
+                        }
+                        "rate" | "speed" if i + 1 < tokens.len() => {
+                            if let Ok(r) = tokens[i + 1].parse::<u32>() {
+                                rate_limit_mbps = r.clamp(1, 10000);
+                            }
+                            i += 2;
+                        }
+                        "desc" | "description" | "name" if i + 1 < tokens.len() => {
+                            description = tokens[i + 1].to_string();
+                            i += 2;
+                        }
+                        "tagged" | "trunk" => {
+                            vlan_tagged_lan = true;
+                            i += 1;
+                        }
+                        "untagged" | "access" => {
+                            vlan_tagged_lan = false;
+                            i += 1;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                if let Some(n) = lab.node_mut(node_id) {
+                    if let Some(existing) = n.pon.find_provision_mut(sn) {
+                        existing.service_vlan = service_vlan;
+                        existing.rate_limit_mbps = rate_limit_mbps;
+                        existing.line_profile = format!("{rate_limit_mbps}M-FTTH");
+                        existing.vlan_tagged_lan = vlan_tagged_lan;
+                        if !description.is_empty() {
+                            existing.description = description;
+                        }
+                        existing.enabled = true;
+                        return Some(vec![format!(
+                            "Updated ONT {} ({}) · {} · {} Mbps.",
+                            existing.ont_id,
+                            existing.serial_number,
+                            service_vlan.map(|v| format!("VLAN {v}")).unwrap_or_else(|| "Untagged".into()),
+                            rate_limit_mbps
+                        )]);
+                    }
+                    let ont_id = n.pon.next_ont_id();
+                    n.pon.provisioned_onus.push(PonOnuProvision {
+                        ont_id,
+                        serial_number: sn.to_string(),
+                        description,
+                        service_vlan,
+                        vlan_tagged_lan,
+                        line_profile: format!("{rate_limit_mbps}M-FTTH"),
+                        rate_limit_mbps,
+                        enabled: true,
+                    });
+                    return Some(vec![format!(
+                        "Authorized ONT {ont_id} ({sn}) · {} · {} Mbps ({}).",
+                        service_vlan.map(|v| format!("VLAN {v}")).unwrap_or_else(|| "Untagged".into()),
+                        rate_limit_mbps,
+                        if vlan_tagged_lan { "trunk" } else { "access-untag" }
+                    )]);
+                }
+                return Some(vec!["Error: OLT not found.".to_string()]);
+            }
+            "delete" | "remove" | "del" => {
+                let Some(key) = tokens.get(2).copied() else {
+                    return Some(vec!["Usage: ont delete <sn|ont_id>".to_string()]);
+                };
+                if let Some(n) = lab.node_mut(node_id) {
+                    let before = n.pon.provisioned_onus.len();
+                    let id_opt = key.parse::<u16>().ok();
+                    n.pon.provisioned_onus.retain(|p| {
+                        !(p.serial_number.eq_ignore_ascii_case(key) || id_opt == Some(p.ont_id))
+                    });
+                    if n.pon.provisioned_onus.len() < before {
+                        return Some(vec![format!("De-authorized ONT '{key}'.")]);
+                    }
+                }
+                return Some(vec![format!("ONT '{key}' not found in provisioning table.")]);
+            }
+            "set" => {
+                let Some(key) = tokens.get(2).copied() else {
+                    return Some(vec![
+                        "Usage: ont set <sn|id> vlan <vid|none> | rate <mbps> | enable | disable | tagged | untagged".to_string(),
+                    ]);
+                };
+                if let Some(n) = lab.node_mut(node_id) {
+                    let Some(pr) = n.pon.find_provision_mut(key) else {
+                        return Some(vec![format!("ONT '{key}' not found.")]);
+                    };
+                    let mut i = 3usize;
+                    while i < tokens.len() {
+                        match tokens[i].to_ascii_lowercase().as_str() {
+                            "vlan" if i + 1 < tokens.len() => {
+                                let v = tokens[i + 1];
+                                if v.eq_ignore_ascii_case("none") || v == "0" {
+                                    pr.service_vlan = None;
+                                } else if let Ok(vid) = v.parse::<u16>() {
+                                    if (1..=4094).contains(&vid) {
+                                        pr.service_vlan = Some(vid);
+                                    } else {
+                                        return Some(vec!["VLAN ID must be 1..4094.".to_string()]);
+                                    }
+                                }
+                                i += 2;
+                            }
+                            "rate" | "speed" if i + 1 < tokens.len() => {
+                                if let Ok(r) = tokens[i + 1].parse::<u32>() {
+                                    pr.rate_limit_mbps = r.clamp(1, 10000);
+                                    pr.line_profile = format!("{}M-FTTH", pr.rate_limit_mbps);
+                                }
+                                i += 2;
+                            }
+                            "enable" | "active" => {
+                                pr.enabled = true;
+                                i += 1;
+                            }
+                            "disable" | "suspend" => {
+                                pr.enabled = false;
+                                i += 1;
+                            }
+                            "tagged" | "trunk" => {
+                                pr.vlan_tagged_lan = true;
+                                i += 1;
+                            }
+                            "untagged" | "access" => {
+                                pr.vlan_tagged_lan = false;
+                                i += 1;
+                            }
+                            _ => i += 1,
+                        }
+                    }
+                    return Some(vec![format!("Updated ONT {} ({}).", pr.ont_id, pr.serial_number)]);
+                }
+                return Some(vec!["Error: OLT not found.".to_string()]);
+            }
+            _ => {
+                return Some(vec![
+                    "Usage: ont <add|set|delete> ... (type 'help' for full GPON OLT syntax)".to_string(),
+                ]);
+            }
+        }
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5109,5 +5461,47 @@ mod tests {
         assert!(execute_console_command(&mut lab, pve, "brctl show").iter().any(|l| l.contains("tap100i0")));
         assert!(execute_console_command(&mut lab, pve, "pvesm status").iter().any(|l| l.contains("local-lvm")));
         assert!(execute_console_command(&mut lab, pve, "pvesh get /nodes/PVE1/status").iter().any(|l| l.contains("2 running")));
+    }
+
+    #[test]
+    fn gpon_olt_cli_provisioning_and_sim_data_plane_gate() {
+        let mut lab = Lab::empty("gpon-cli-test".into(), "GPON CLI".into(), String::new());
+        let olt = lab.add_node("OLT-1".into(), NodeKind::Olt, 0.0, 0.0, 4, 256, 1);
+        let spl = lab.add_node("SPL-1x8".into(), NodeKind::Splitter, 120.0, 0.0, 4, 0, 1);
+        let onu = lab.add_node("ONU-1".into(), NodeKind::Onu, 240.0, 0.0, 2, 64, 1);
+        let pc = lab.add_node("PC-1".into(), NodeKind::Pc, 360.0, 0.0, 1, 64, 1);
+
+        lab.add_link(olt, "pon1".into(), spl, "opt1".into());
+        lab.add_link(spl, "opt2".into(), onu, "lan1".into());
+        lab.add_link(onu, "lan2".into(), pc, "eth1".into());
+        lab.node_mut(olt).unwrap().set_ip("pon1", "100.64.10.1/24");
+        lab.node_mut(pc).unwrap().set_ip("eth1", "100.64.10.10/24");
+        lab.node_mut(pc).unwrap().default_gateway = Some("100.64.10.1".into());
+        lab.start_all();
+
+        let sn = lab.node(onu).unwrap().pon.serial_number.clone();
+
+        // Enable strict OMCI auth -> unregistered ONU blocks PC-1 -> OLT-1 ping!
+        execute_console_command(&mut lab, olt, "olt auth strict");
+        assert!(!simulate_ping(&lab, pc, "100.64.10.1", 2).success);
+
+        // Autofind discovers ONU-1 as UNREGISTERED
+        let af = execute_console_command(&mut lab, olt, "display ont autofind all");
+        assert!(af.iter().any(|l| l.contains(&sn) && l.contains("UNREGISTERED")));
+
+        // Authorize ONU-1 with VLAN 100 and 50 Mbps line profile
+        let add_out = execute_console_command(&mut lab, olt, &format!("ont add {sn} vlan 100 rate 50 desc Sub1"));
+        assert!(add_out.iter().any(|l| l.contains("Authorized") && l.contains("VLAN 100")));
+        assert!(simulate_ping(&lab, pc, "100.64.10.1", 2).success);
+
+        // Update VLAN via Huawei-style `service-port` command & verify `show service-port`
+        let sp_out = execute_console_command(&mut lab, olt, &format!("service-port vlan 200 ont {sn}"));
+        assert!(sp_out.iter().any(|l| l.contains("VLAN 200")));
+        let list_out = execute_console_command(&mut lab, olt, "show service-port");
+        assert!(list_out.iter().any(|l| l.contains(&sn) && l.contains("200") && l.contains("50M")));
+
+        // Suspend ONU -> blocks traffic immediately
+        execute_console_command(&mut lab, olt, &format!("ont set {sn} disable"));
+        assert!(!simulate_ping(&lab, pc, "100.64.10.1", 2).success);
     }
 }

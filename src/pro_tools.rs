@@ -371,6 +371,7 @@ pub struct PonOpticalPath {
     pub olt_name: String,
     pub onu_id: u32,
     pub onu_name: String,
+    pub onu_sn: String,
     pub total_km: f32,
     pub downstream_loss_db: f32,
     pub upstream_loss_db: f32,
@@ -380,6 +381,15 @@ pub struct PonOpticalPath {
     pub onu_rx_dbm: Option<f32>,
     pub olt_rx_dbm: Option<f32>,
     pub cut_at_km: Option<f32>,
+    pub optical_ok: bool,
+    pub authorized: bool,
+    pub data_plane_up: bool,
+    pub ont_id: Option<u16>,
+    pub service_vlan: Option<u16>,
+    pub vlan_tagged_lan: bool,
+    pub line_profile: String,
+    pub rate_limit_mbps: u32,
+    pub onu_pon_port_idx: Option<usize>,
     pub state_label: String,
     pub events: Vec<OtdrEvent>,
 }
@@ -433,10 +443,10 @@ pub fn compute_pon_paths_for_lab(lab: &Lab, wavelength_nm: u16) -> Vec<PonOptica
 
         while let Some((cur, visited, dist_km, down_loss, up_loss, otdr_loss, cut_km, events)) = queue.pop_front() {
             for link in &lab.links {
-                let next_id = if link.a_node == cur {
-                    link.b_node
+                let (next_id, next_in_port) = if link.a_node == cur {
+                    (link.b_node, link.b_port.as_str())
                 } else if link.b_node == cur {
-                    link.a_node
+                    (link.a_node, link.a_port.as_str())
                 } else {
                     continue;
                 };
@@ -547,32 +557,58 @@ pub fn compute_pon_paths_for_lab(lab: &Lab, wavelength_nm: u16) -> Vec<PonOptica
                     });
                     let olt_tx = olt.pon.tx_power_dbm;
                     let onu_tx = next_node.pon.tx_power_dbm;
-                    let (onu_rx, olt_rx, state_label) = if next_cut.is_some() {
-                        (None, None, "LOS (Fiber Cut)".to_string())
+                    let prov = olt.pon.find_provision_by_sn(&next_node.pon.serial_number);
+                    let authorized = if olt.pon.enforce_provisioning {
+                        prov.is_some_and(|pr| pr.enabled)
+                    } else {
+                        prov.map(|pr| pr.enabled).unwrap_or(true)
+                    };
+                    let service_vlan = prov.and_then(|pr| pr.service_vlan).or(next_node.pon.lan_vlan);
+                    let vlan_tagged_lan = prov.map(|pr| pr.vlan_tagged_lan).unwrap_or(false);
+                    let line_profile = prov
+                        .map(|pr| pr.line_profile.clone())
+                        .unwrap_or_else(|| "default-1G".to_string());
+                    let rate_limit_mbps = prov.map(|pr| pr.rate_limit_mbps.max(1)).unwrap_or(1000);
+                    let ont_id = prov.map(|pr| pr.ont_id);
+                    let onu_pon_port_idx = next_node
+                        .interfaces
+                        .iter()
+                        .position(|i| i.name == next_in_port);
+
+                    let (onu_rx, olt_rx, optical_ok, state_label) = if next_cut.is_some() {
+                        (None, None, false, "LOS (Fiber Cut)".to_string())
                     } else if !next_node.pon.power_adapter_on {
-                        (None, None, "Dying Gasp (Power Off)".to_string())
+                        (None, None, false, "Dying Gasp (Power Off)".to_string())
                     } else if olt.state != NodeState::Running || next_node.state != NodeState::Running {
-                        (None, None, "Offline (Stopped)".to_string())
+                        (None, None, false, "Offline (Stopped)".to_string())
                     } else {
                         let orx = olt_tx - new_down;
                         let lrx = onu_tx - new_up;
-                        let st = if orx < -28.0 {
-                            "LOS (Too Weak < -28 dBm)"
+                        if orx < -28.0 {
+                            (Some(orx), Some(lrx), false, "LOS (Too Weak < -28 dBm)".to_string())
                         } else if orx > -7.0 {
-                            "Overload (> -7 dBm)"
+                            (Some(orx), Some(lrx), false, "Overload (> -7 dBm)".to_string())
+                        } else if !authorized {
+                            let reason = if prov.is_some() {
+                                "Online (Suspended on OLT)"
+                            } else {
+                                "Online (Unregistered — Auth Required)"
+                            };
+                            (Some(orx), Some(lrx), true, reason.to_string())
                         } else if orx < -25.0 {
-                            "Marginal Signal"
+                            (Some(orx), Some(lrx), true, "Marginal Signal".to_string())
                         } else {
-                            "Online (Working)"
-                        };
-                        (Some(orx), Some(lrx), st.to_string())
+                            (Some(orx), Some(lrx), true, "Online (Working)".to_string())
+                        }
                     };
+                    let data_plane_up = optical_ok && authorized;
 
                     results.push(PonOpticalPath {
                         olt_id: olt.id,
                         olt_name: olt.name.clone(),
                         onu_id: next_node.id,
                         onu_name: next_node.name.clone(),
+                        onu_sn: next_node.pon.serial_number.clone(),
                         total_km: new_dist,
                         downstream_loss_db: new_down,
                         upstream_loss_db: new_up,
@@ -582,6 +618,15 @@ pub fn compute_pon_paths_for_lab(lab: &Lab, wavelength_nm: u16) -> Vec<PonOptica
                         onu_rx_dbm: onu_rx,
                         olt_rx_dbm: olt_rx,
                         cut_at_km: next_cut,
+                        optical_ok,
+                        authorized,
+                        data_plane_up,
+                        ont_id,
+                        service_vlan,
+                        vlan_tagged_lan,
+                        line_profile,
+                        rate_limit_mbps,
+                        onu_pon_port_idx,
                         state_label,
                         events: next_events,
                     });
@@ -987,6 +1032,7 @@ pub enum RfPanelTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PonPanelTab {
     Status,
+    Provisioning,
     Settings,
     Otdr,
 }
@@ -1004,6 +1050,10 @@ pub struct ProToolsUiState {
     pub pon_window_open: bool,
     pub pon_tab: PonPanelTab,
     pub pon_selected_node_id: Option<u32>,
+    pub pon_prov_olt_id: Option<u32>,
+    pub pon_prov_vlan_input: String,
+    pub pon_prov_rate_mbps: u32,
+    pub pon_prov_tagged_lan: bool,
     pub pon_otdr_onu_id: Option<u32>,
     pub pon_otdr_wavelength: u16,
     pub pon_otdr_pulse_ns: u16,
@@ -1025,6 +1075,10 @@ impl Default for ProToolsUiState {
             pon_window_open: false,
             pon_tab: PonPanelTab::Status,
             pon_selected_node_id: None,
+            pon_prov_olt_id: None,
+            pon_prov_vlan_input: "100".to_string(),
+            pon_prov_rate_mbps: 100,
+            pon_prov_tagged_lan: false,
             pon_otdr_onu_id: None,
             pon_otdr_wavelength: 1650,
             pon_otdr_pulse_ns: 100,
@@ -1073,6 +1127,7 @@ impl ProToolsUiState {
         self.rf_wall_start_world = None;
         self.pon_window_open = false;
         self.pon_selected_node_id = None;
+        self.pon_prov_olt_id = None;
         self.pon_otdr_onu_id = None;
         self.fiber_modal_link_id = None;
         self.nmap.open = false;
@@ -1514,9 +1569,10 @@ fn render_pon_lab_window(
                 &mut pro.pon_tab,
                 pon_accent,
                 &[
-                    (PonPanelTab::Status, "Optical Status & Budget"),
+                    (PonPanelTab::Status, "Optical Status"),
+                    (PonPanelTab::Provisioning, "ONU & VLAN Provisioning"),
                     (PonPanelTab::Settings, "Device Config"),
-                    (PonPanelTab::Otdr, "OTDR & VFL Trace"),
+                    (PonPanelTab::Otdr, "OTDR & VFL"),
                 ],
             );
             ui.add_space(8.0);
@@ -1525,6 +1581,9 @@ fn render_pon_lab_window(
                 .id_salt("pro_pon_scroll")
                 .show(ui, |ui| match pro.pon_tab {
                     PonPanelTab::Status => render_pon_status_tab(ui, p, lab, pro),
+                    PonPanelTab::Provisioning => {
+                        render_pon_provisioning_tab(ui, p, lab, pro, workspace_dirty, toast)
+                    }
                     PonPanelTab::Settings => render_pon_settings_tab(ui, p, lab, pro, &fiber_nodes, workspace_dirty, toast),
                     PonPanelTab::Otdr => render_pon_otdr_tab(ui, p, lab, pro),
                 });
@@ -1568,29 +1627,30 @@ fn render_pon_status_tab(
 
     section_card(ui, p, "ACTIVE GPON OPTICAL PATHS", None, |ui| {
         let mut jump_otdr: Option<u32> = None;
-        egui::Grid::new("pon_status_tbl").striped(true).spacing([12.0, 6.0]).show(ui, |ui| {
-            for h in ["OLT -> ONU", "State", "ONU Rx (1490nm)", "OLT Rx (1310nm)", "Path Loss", "Dist", "OTDR"] {
+        egui::Grid::new("pon_status_tbl").striped(true).spacing([10.0, 6.0]).show(ui, |ui| {
+            for h in ["OLT -> ONU", "State", "VLAN / Rate", "ONU Rx", "Loss", "Dist", "OTDR"] {
                 ui.label(RichText::new(h).size(10.5).strong().color(p.fg_dim));
             }
             ui.end_row();
             for pt in &paths {
                 ui.label(format!("{} -> {}", pt.olt_name, pt.onu_name));
-                let st_col = if pt.state_label.starts_with("Online") {
+                let st_col = if pt.data_plane_up && pt.state_label.starts_with("Online") {
                     p.accent
-                } else if pt.state_label.starts_with("Marginal") {
+                } else if pt.state_label.starts_with("Marginal") || !pt.authorized {
                     p.warn
                 } else {
                     p.danger
                 };
-                status_dot_pill(ui, p, &pt.state_label, st_col, pt.state_label.starts_with("Online"));
+                status_dot_pill(ui, p, &pt.state_label, st_col, pt.data_plane_up);
+                let vlan_txt = match pt.service_vlan {
+                    Some(v) => format!("VLAN {v} · {}M", pt.rate_limit_mbps),
+                    None => format!("Untagged · {}M", pt.rate_limit_mbps),
+                };
+                ui.label(RichText::new(vlan_txt).monospace().size(11.0).color(p.readable_accent(p.info)));
                 ui.label(
                     RichText::new(pt.onu_rx_dbm.map(|v| format!("{v:.1} dBm")).unwrap_or_else(|| "LOS".into()))
                         .monospace()
                         .color(st_col),
-                );
-                ui.label(
-                    RichText::new(pt.olt_rx_dbm.map(|v| format!("{v:.1} dBm")).unwrap_or_else(|| "LOS".into()))
-                        .monospace(),
                 );
                 ui.label(RichText::new(format!("-{:.1} dB", pt.downstream_loss_db)).monospace());
                 ui.label(format!("{:.0} m", pt.total_km * 1000.0));
@@ -1603,6 +1663,296 @@ fn render_pon_status_tab(
         if let Some(onu_id) = jump_otdr {
             pro.pon_otdr_onu_id = Some(onu_id);
             pro.pon_tab = PonPanelTab::Otdr;
+        }
+    });
+}
+
+fn render_pon_provisioning_tab(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    lab: &mut Lab,
+    pro: &mut ProToolsUiState,
+    workspace_dirty: &mut bool,
+    toast: &mut Option<String>,
+) {
+    let olts: Vec<(u32, String)> = lab
+        .nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Olt)
+        .map(|n| (n.id, n.name.clone()))
+        .collect();
+    if olts.is_empty() {
+        notice_banner(ui, p, "Add an FTTH OLT to the topology to provision ONUs and Service VLANs.", p.info);
+        return;
+    }
+    if pro.pon_prov_olt_id.is_none()
+        || !olts.iter().any(|(id, _)| Some(*id) == pro.pon_prov_olt_id)
+    {
+        pro.pon_prov_olt_id = pro
+            .pon_selected_node_id
+            .filter(|id| olts.iter().any(|(oid, _)| oid == id))
+            .or_else(|| Some(olts[0].0));
+    }
+    let Some(olt_id) = pro.pon_prov_olt_id else {
+        return;
+    };
+    let olt_name = olts
+        .iter()
+        .find(|(id, _)| *id == olt_id)
+        .map(|(_, s)| s.clone())
+        .unwrap_or_else(|| "OLT".to_string());
+
+    // OLT Header Controls: Vendor + Strict OMCI Authorization
+    section_card(ui, p, "OLT GPON CONTROLLER & DATA-PLANE POLICY", None, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("OLT:");
+            egui::ComboBox::from_id_salt("pon_prov_olt_sel")
+                .selected_text(&olt_name)
+                .width(120.0)
+                .show_ui(ui, |ui| {
+                    for (id, nm) in &olts {
+                        ui.selectable_value(&mut pro.pon_prov_olt_id, Some(*id), nm);
+                    }
+                });
+
+            if let Some(olt) = lab.node_mut(olt_id) {
+                ui.label("Vendor:");
+                egui::ComboBox::from_id_salt(("pon_vendor_sel", olt_id))
+                    .selected_text(olt.pon.vendor_profile.short_label())
+                    .width(95.0)
+                    .show_ui(ui, |ui| {
+                        for &v in PonOltVendor::ALL {
+                            if ui.selectable_value(&mut olt.pon.vendor_profile, v, v.label()).changed() {
+                                *workspace_dirty = true;
+                            }
+                        }
+                    });
+
+                if ui
+                    .checkbox(&mut olt.pon.enforce_provisioning, "Strict ONU Auth (OMCI)")
+                    .on_hover_text("When enabled, unregistered ONUs cannot pass Real QEMU PPPoE / VLAN / L2 traffic until authorized below")
+                    .changed()
+                {
+                    *workspace_dirty = true;
+                    *toast = Some(if olt.pon.enforce_provisioning {
+                        format!("{olt_name}: Strict GPON OMCI authorization enabled")
+                    } else {
+                        format!("{olt_name}: Open GPON bridge mode enabled")
+                    });
+                }
+            }
+        });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Real QEMU PPPoE/VLAN: Cable MikroTik CHR (BNG) <-> OLT <-> Splitter <-> ONU <-> Client. Authorizing an ONU with VLAN 100 tags untagged client PPPoE frames with 802.1Q VID 100 upstream and strips VID 100 downstream.")
+                .size(11.0)
+                .color(p.fg_dim),
+        );
+    });
+
+    ui.add_space(8.0);
+
+    // Discovered ONUs (Autofind)
+    let paths = compute_pon_paths_for_lab(lab, 1490);
+    let olt_paths: Vec<PonOpticalPath> = paths.into_iter().filter(|pt| pt.olt_id == olt_id).collect();
+    let mut authorize_req: Option<(String, String)> = None;
+
+    section_card(ui, p, "AUTOFIND ONUS (OPTICALLY DISCOVERED)", None, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Default VLAN:");
+            ui.add(
+                egui::TextEdit::singleline(&mut pro.pon_prov_vlan_input)
+                    .hint_text("100 (or blank)")
+                    .desired_width(64.0),
+            );
+            ui.label("Speed Cap:");
+            egui::ComboBox::from_id_salt("pon_prov_rate_sel")
+                .selected_text(format!("{} Mbps", pro.pon_prov_rate_mbps))
+                .width(96.0)
+                .show_ui(ui, |ui| {
+                    for r in [20u32, 50, 100, 300, 500, 1000] {
+                        ui.selectable_value(&mut pro.pon_prov_rate_mbps, r, format!("{r} Mbps"));
+                    }
+                });
+            ui.checkbox(&mut pro.pon_prov_tagged_lan, "Trunk LAN")
+                .on_hover_text("Unchecked = Access/Bridge VLAN (tags untagged client PPPoE frames); Checked = keep 802.1Q tag on client port");
+        });
+        ui.add_space(6.0);
+
+        if olt_paths.is_empty() {
+            ui.label(RichText::new("No ONUs connected on this OLT's PON ports yet.").size(11.5).color(p.fg_dim));
+        } else {
+            egui::Grid::new(("pon_autofind_grid", olt_id)).striped(true).spacing([10.0, 5.0]).show(ui, |ui| {
+                for h in ["ONU", "Serial Number", "Rx Power", "Auth", "Action"] {
+                    ui.label(RichText::new(h).size(10.5).strong().color(p.fg_dim));
+                }
+                ui.end_row();
+                for pt in &olt_paths {
+                    ui.label(RichText::new(&pt.onu_name).strong().size(11.5));
+                    ui.label(RichText::new(&pt.onu_sn).monospace().size(11.0));
+                    let rx_s = pt.onu_rx_dbm.map(|v| format!("{v:+.1} dBm")).unwrap_or_else(|| "LOS".into());
+                    ui.label(RichText::new(rx_s).monospace().size(11.0));
+                    let registered = lab
+                        .node(olt_id)
+                        .and_then(|o| o.pon.find_provision_by_sn(&pt.onu_sn))
+                        .is_some();
+                    if registered {
+                        status_dot_pill(ui, p, "Provisioned", p.accent, true);
+                        ui.label(RichText::new("Active").size(11.0).color(p.fg_dim));
+                    } else {
+                        status_dot_pill(ui, p, "Unregistered", p.warn, false);
+                        if primary_button(ui, p, "+ Authorize").clicked() {
+                            authorize_req = Some((pt.onu_sn.clone(), pt.onu_name.clone()));
+                        }
+                    }
+                    ui.end_row();
+                }
+            });
+        }
+    });
+
+    if let Some((sn, desc)) = authorize_req {
+        let parsed_vlan = if pro.pon_prov_vlan_input.trim().is_empty() {
+            None
+        } else {
+            match pro.pon_prov_vlan_input.trim().parse::<u16>() {
+                Ok(v) if (1..=4094).contains(&v) => Some(v),
+                _ => {
+                    *toast = Some("Invalid Service VLAN (use 1..4094 or leave empty for untagged)".to_string());
+                    return;
+                }
+            }
+        };
+        if let Some(olt) = lab.node_mut(olt_id) {
+            let ont_id = olt.pon.next_ont_id();
+            let rate = pro.pon_prov_rate_mbps.max(1);
+            olt.pon.provisioned_onus.push(PonOnuProvision {
+                ont_id,
+                serial_number: sn.clone(),
+                description: desc,
+                service_vlan: parsed_vlan,
+                vlan_tagged_lan: pro.pon_prov_tagged_lan,
+                line_profile: format!("{rate}M-FTTH"),
+                rate_limit_mbps: rate,
+                enabled: true,
+            });
+            *workspace_dirty = true;
+            *toast = Some(format!(
+                "Authorized ONT {ont_id} ({sn}) · {} · {rate} Mbps",
+                parsed_vlan.map(|v| format!("VLAN {v}")).unwrap_or_else(|| "Untagged".into())
+            ));
+        }
+    }
+
+    ui.add_space(8.0);
+
+    // Provisioned Service-Ports table
+    section_card(ui, p, "PROVISIONED SERVICE-PORTS (ONU -> VLAN -> BNG)", None, |ui| {
+        let provs: Vec<PonOnuProvision> = lab
+            .node(olt_id)
+            .map(|o| o.pon.provisioned_onus.clone())
+            .unwrap_or_default();
+        if provs.is_empty() {
+            ui.label(
+                RichText::new("No ONUs provisioned yet. Click '+ Authorize' above or run 'ont add <sn> vlan 100' in the OLT console.")
+                    .size(11.5)
+                    .color(p.fg_dim),
+            );
+            return;
+        }
+        let mut toggle_idx: Option<usize> = None;
+        let mut remove_idx: Option<usize> = None;
+        let mut cycle_vlan_idx: Option<(usize, Option<u16>)> = None;
+        let mut cycle_rate_idx: Option<(usize, u32)> = None;
+
+        egui::Grid::new(("pon_prov_tbl", olt_id)).striped(true).spacing([10.0, 5.0]).show(ui, |ui| {
+            for h in ["ONT", "Serial Number", "Service VLAN", "LAN Mode", "Rate", "Actions"] {
+                ui.label(RichText::new(h).size(10.5).strong().color(p.fg_dim));
+            }
+            ui.end_row();
+            for (idx, pr) in provs.iter().enumerate() {
+                ui.label(RichText::new(format!("0/1/{}", pr.ont_id)).monospace().strong().size(11.0));
+                ui.label(RichText::new(&pr.serial_number).monospace().size(11.0));
+                let mut cur_v = pr.service_vlan;
+                egui::ComboBox::from_id_salt(("pon_row_vlan", olt_id, pr.ont_id))
+                    .selected_text(cur_v.map(|v| format!("VLAN {v}")).unwrap_or_else(|| "Untagged".into()))
+                    .width(86.0)
+                    .show_ui(ui, |ui| {
+                        for cand in [None, Some(10), Some(20), Some(100), Some(200), Some(300), Some(400)] {
+                            let lbl = cand.map(|v| format!("VLAN {v}")).unwrap_or_else(|| "Untagged".into());
+                            if ui.selectable_value(&mut cur_v, cand, lbl).changed() {
+                                cycle_vlan_idx = Some((idx, cur_v));
+                            }
+                        }
+                    });
+                ui.label(
+                    RichText::new(if pr.vlan_tagged_lan { "Trunk" } else { "Access (Untag)" })
+                        .size(11.0)
+                        .color(p.fg_muted),
+                );
+                let mut cur_r = pr.rate_limit_mbps;
+                egui::ComboBox::from_id_salt(("pon_row_rate", olt_id, pr.ont_id))
+                    .selected_text(format!("{cur_r}M"))
+                    .width(66.0)
+                    .show_ui(ui, |ui| {
+                        for r in [10u32, 20, 50, 100, 300, 1000] {
+                            if ui.selectable_value(&mut cur_r, r, format!("{r}M")).changed() {
+                                cycle_rate_idx = Some((idx, cur_r));
+                            }
+                        }
+                    });
+                ui.horizontal(|ui| {
+                    let lbl = if pr.enabled { "Suspend" } else { "Enable" };
+                    if subtle_button(ui, p, lbl, pr.enabled).clicked() {
+                        toggle_idx = Some(idx);
+                    }
+                    if danger_button(ui, p, "Del").clicked() {
+                        remove_idx = Some(idx);
+                    }
+                });
+                ui.end_row();
+            }
+        });
+
+        if let Some((idx, v)) = cycle_vlan_idx {
+            if let Some(olt) = lab.node_mut(olt_id) {
+                if let Some(pr) = olt.pon.provisioned_onus.get_mut(idx) {
+                    pr.service_vlan = v;
+                    *workspace_dirty = true;
+                }
+            }
+        }
+        if let Some((idx, r)) = cycle_rate_idx {
+            if let Some(olt) = lab.node_mut(olt_id) {
+                if let Some(pr) = olt.pon.provisioned_onus.get_mut(idx) {
+                    pr.rate_limit_mbps = r;
+                    pr.line_profile = format!("{r}M-FTTH");
+                    *workspace_dirty = true;
+                }
+            }
+        }
+        if let Some(idx) = toggle_idx {
+            if let Some(olt) = lab.node_mut(olt_id) {
+                if let Some(pr) = olt.pon.provisioned_onus.get_mut(idx) {
+                    pr.enabled = !pr.enabled;
+                    *workspace_dirty = true;
+                    *toast = Some(format!(
+                        "ONT {} ({}) {}",
+                        pr.ont_id,
+                        pr.serial_number,
+                        if pr.enabled { "enabled" } else { "suspended" }
+                    ));
+                }
+            }
+        }
+        if let Some(idx) = remove_idx {
+            if let Some(olt) = lab.node_mut(olt_id) {
+                if idx < olt.pon.provisioned_onus.len() {
+                    let rem = olt.pon.provisioned_onus.remove(idx);
+                    *workspace_dirty = true;
+                    *toast = Some(format!("Removed ONT {} ({})", rem.ont_id, rem.serial_number));
+                }
+            }
         }
     });
 }
@@ -1674,6 +2024,19 @@ fn render_pon_settings_tab(
                     ui.end_row();
 
                     if n.kind == NodeKind::Onu {
+                        ui.label("ONU Mode:");
+                        egui::ComboBox::from_id_salt(("pon_onu_mode", nid))
+                            .selected_text(n.pon.onu_mode.label())
+                            .width(230.0)
+                            .show_ui(ui, |ui| {
+                                for m in [PonOnuMode::Bridge, PonOnuMode::RouterPppoe] {
+                                    if ui.selectable_value(&mut n.pon.onu_mode, m, m.label()).changed() {
+                                        *workspace_dirty = true;
+                                    }
+                                }
+                            });
+                        ui.end_row();
+
                         ui.label("Power Adapter:");
                         if ui.checkbox(&mut n.pon.power_adapter_on, "Plugged in (uncheck to simulate Dying Gasp)").changed() {
                             *workspace_dirty = true;

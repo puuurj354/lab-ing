@@ -902,11 +902,29 @@ pub struct FabricPortVlan {
     pub tagged: bool,
 }
 
-/// L2Fabric node descriptor distinguishing Managed 802.1Q Switches from dumb Hubs/Splitters.
+/// GPON optical & provisioning data-plane role inside `L2Fabric`.
+#[derive(Debug, Clone)]
+pub enum FabricPonRole {
+    /// OLT bridges uplink Ethernet (MikroTik CHR BNG / Router / Switch) <-> PON ports when powered on.
+    Olt { running: bool },
+    /// Passive Optical Splitter: forwards OLT <-> ONU without reflecting ONU1 directly to ONU2.
+    Splitter { upstream_ports: Vec<usize> },
+    /// GPON ONU OMCI Gate + IEEE 802.1Q Service VLAN Bridge.
+    Onu {
+        data_plane_up: bool,
+        pon_port_idx: Option<usize>,
+        service_vlan: Option<u16>,
+        vlan_tagged_lan: bool,
+        rate_limit_mbps: f32,
+    },
+}
+
+/// L2Fabric node descriptor distinguishing Managed 802.1Q Switches, GPON OLT/Splitter/ONU, and dumb Hubs.
 #[derive(Debug, Clone)]
 pub struct FabricL2Node {
     pub is_managed_switch: bool,
     pub ports: Vec<FabricPortVlan>,
+    pub pon_role: Option<FabricPonRole>,
 }
 
 /// Learned CAM/FDB entry inside a Managed Virtual Switch.
@@ -1294,10 +1312,16 @@ impl QemuRuntimeManager {
             let Ok(mut shared) = self.fabric.lock() else {
                 return;
             };
+            let pon_paths = crate::pro_tools::compute_pon_paths_for_lab(lab, 1490);
+            let splitter_upstreams = compute_splitter_upstream_ports(lab);
+
             let l2_nodes: HashMap<u32, FabricL2Node> = lab
                 .nodes
                 .iter()
-                .filter(|n| n.kind.is_l2_transparent() && n.vm_image_path.is_none())
+                .filter(|n| {
+                    (n.kind.is_l2_transparent() && n.vm_image_path.is_none())
+                        || n.kind == NodeKind::Olt
+                })
                 .map(|n| {
                     let ports = n
                         .interfaces
@@ -1309,11 +1333,46 @@ impl QemuRuntimeManager {
                             tagged: iface.vlan_tagged,
                         })
                         .collect();
+                    let pon_role = match n.kind {
+                        NodeKind::Olt => Some(FabricPonRole::Olt {
+                            running: n.state == crate::model::NodeState::Running,
+                        }),
+                        NodeKind::Splitter => Some(FabricPonRole::Splitter {
+                            upstream_ports: splitter_upstreams
+                                .get(&n.id)
+                                .cloned()
+                                .unwrap_or_default(),
+                        }),
+                        NodeKind::Onu => {
+                            let matched = pon_paths
+                                .iter()
+                                .find(|pt| pt.onu_id == n.id && pt.data_plane_up)
+                                .or_else(|| pon_paths.iter().find(|pt| pt.onu_id == n.id));
+                            Some(match matched {
+                                Some(pt) => FabricPonRole::Onu {
+                                    data_plane_up: pt.data_plane_up,
+                                    pon_port_idx: pt.onu_pon_port_idx,
+                                    service_vlan: pt.service_vlan,
+                                    vlan_tagged_lan: pt.vlan_tagged_lan,
+                                    rate_limit_mbps: pt.rate_limit_mbps.max(1) as f32,
+                                },
+                                None => FabricPonRole::Onu {
+                                    data_plane_up: false,
+                                    pon_port_idx: None,
+                                    service_vlan: n.pon.lan_vlan,
+                                    vlan_tagged_lan: false,
+                                    rate_limit_mbps: 1000.0,
+                                },
+                            })
+                        }
+                        _ => None,
+                    };
                     (
                         n.id,
                         FabricL2Node {
                             is_managed_switch: n.kind == NodeKind::Switch,
                             ports,
+                            pon_role,
                         },
                     )
                 })
@@ -1387,6 +1446,12 @@ impl QemuRuntimeManager {
         };
         if peer.interface(peer_port).is_some_and(|pi| !pi.enabled) {
             return false;
+        }
+        if peer.kind == NodeKind::Onu {
+            return peer.state == crate::model::NodeState::Running && peer.pon.power_adapter_on;
+        }
+        if peer.kind == NodeKind::Olt {
+            return peer.state == crate::model::NodeState::Running;
         }
         let peer_always_on = peer.kind == NodeKind::Internet
             || (peer.kind.is_l2_transparent() && peer.vm_image_path.is_none());
@@ -2508,6 +2573,48 @@ pub fn build_qemu_network_and_machine_args(
     (machine_arg, net_args, needs_udp_relay)
 }
 
+/// Identifies OLT-facing upstream port indices for each optical `Splitter` via BFS from all OLTs,
+/// ensuring passive splitters never reflect ONU-to-ONU frames directly (authentic GPON P2MP behavior).
+fn compute_splitter_upstream_ports(lab: &Lab) -> HashMap<u32, Vec<usize>> {
+    let mut out: HashMap<u32, Vec<usize>> = HashMap::new();
+    let mut queue: VecDeque<u32> = VecDeque::new();
+    let mut visited: HashSet<u32> = HashSet::new();
+
+    for n in &lab.nodes {
+        if n.kind == NodeKind::Olt {
+            visited.insert(n.id);
+            queue.push_back(n.id);
+        }
+    }
+    while let Some(cur) = queue.pop_front() {
+        for l in &lab.links {
+            let (next_id, next_port_name) = if l.a_node == cur {
+                (l.b_node, l.b_port.as_str())
+            } else if l.b_node == cur {
+                (l.a_node, l.a_port.as_str())
+            } else {
+                continue;
+            };
+            let Some(next_node) = lab.node(next_id) else {
+                continue;
+            };
+            if next_node.kind != NodeKind::Splitter {
+                continue;
+            }
+            if let Some(pidx) = next_node.interfaces.iter().position(|i| i.name == next_port_name) {
+                let vec = out.entry(next_id).or_default();
+                if !vec.contains(&pidx) {
+                    vec.push(pidx);
+                }
+            }
+            if visited.insert(next_id) {
+                queue.push_back(next_id);
+            }
+        }
+    }
+    out
+}
+
 /// Parses an Ethernet frame's optional IEEE 802.1Q VLAN header (`0x8100`).
 /// Returns `(vlan_id_if_tagged, ethernet_header_len)`.
 pub fn parse_frame_vlan(frame: &[u8]) -> (Option<u16>, usize) {
@@ -2648,6 +2755,125 @@ pub fn forward_l2_fabric_frame(
         let Some(l2_node) = l2_snap.get(&hop.node_id) else {
             continue;
         };
+
+        if let Some(pon_role) = &l2_node.pon_role {
+            if !visited_dumb.insert(hop.node_id) {
+                continue;
+            }
+            let (out_frame, cap_bw, upstream_filter) = match pon_role {
+                    FabricPonRole::Olt { running } => {
+                        if !*running {
+                            continue;
+                        }
+                        (hop.frame.clone(), f32::INFINITY, None)
+                    }
+                    FabricPonRole::Splitter { upstream_ports } => {
+                        if upstream_ports.is_empty() {
+                            (hop.frame.clone(), f32::INFINITY, None)
+                        } else {
+                            let in_is_up = upstream_ports.contains(&hop.in_port);
+                            (hop.frame.clone(), f32::INFINITY, Some((in_is_up, upstream_ports.as_slice())))
+                        }
+                    }
+                    FabricPonRole::Onu {
+                        data_plane_up,
+                        pon_port_idx,
+                        service_vlan,
+                        vlan_tagged_lan,
+                        rate_limit_mbps,
+                    } => {
+                        if !*data_plane_up {
+                            continue;
+                        }
+                        let from_pon = *pon_port_idx == Some(hop.in_port);
+                        let transformed = match *service_vlan {
+                            None => hop.frame.clone(),
+                            Some(vid) if from_pon => {
+                                // Downstream (PON -> Customer LAN): match service VLAN, then untag for Access bridge
+                                let (frame_vid, _) = parse_frame_vlan(&hop.frame);
+                                if frame_vid != Some(vid) {
+                                    continue;
+                                }
+                                if *vlan_tagged_lan {
+                                    hop.frame.clone()
+                                } else {
+                                    strip_vlan_tag(&hop.frame)
+                                }
+                            }
+                            Some(vid) => {
+                                // Upstream (Customer LAN -> PON): insert service VLAN tag for Access bridge
+                                if *vlan_tagged_lan {
+                                    let (frame_vid, _) = parse_frame_vlan(&hop.frame);
+                                    if frame_vid != Some(vid) {
+                                        continue;
+                                    }
+                                    hop.frame.clone()
+                                } else {
+                                    set_or_insert_vlan_tag(&hop.frame, vid)
+                                }
+                            }
+                        };
+                        (transformed, *rate_limit_mbps, None)
+                    }
+                };
+
+            let cur_l3_len = ethernet_l3_payload_len(&out_frame);
+            for l in links_snap.iter() {
+                if !l.up || cur_l3_len > l.mtu as usize {
+                    continue;
+                }
+                let out = if l.a_node == hop.node_id && l.a_port_idx != hop.in_port {
+                    Some((l.a_port_idx, l.b_node, l.b_port_idx))
+                } else if l.b_node == hop.node_id && l.b_port_idx != hop.in_port {
+                    Some((l.b_port_idx, l.a_node, l.a_port_idx))
+                } else {
+                    None
+                };
+                let Some((out_port, pn, pp)) = out else {
+                    continue;
+                };
+                if let Some((in_is_up, up_ports)) = upstream_filter {
+                    let out_is_up = up_ports.contains(&out_port);
+                    // Downstream frames only go to ONU-side ports; upstream frames only go to OLT-side ports
+                    if in_is_up == out_is_up {
+                        continue;
+                    }
+                }
+                if pn == src_node && pp == src_port_idx {
+                    continue;
+                }
+                let combined_loss = 100.0
+                    * (1.0
+                        - (1.0 - (hop.loss_pct / 100.0).clamp(0.0, 1.0))
+                            * (1.0 - (l.loss_pct / 100.0).clamp(0.0, 1.0)));
+                let next_dly = hop.delay_ms.saturating_add(l.delay_ms);
+                let next_jit = hop.jitter_ms + l.jitter_ms;
+                let next_bw = hop.bw_mbps.min(l.bandwidth_mbps).min(cap_bw);
+                traversed_links.push((l.link_id, out_frame.clone()));
+                if l2_snap.contains_key(&pn) {
+                    queue.push_back(HopState {
+                        node_id: pn,
+                        in_port: pp,
+                        delay_ms: next_dly,
+                        jitter_ms: next_jit,
+                        loss_pct: combined_loss,
+                        bw_mbps: next_bw,
+                        frame: out_frame.clone(),
+                    });
+                } else {
+                    dests.push(ResolvedFabricEgress {
+                        dst_node: pn,
+                        dst_port_idx: pp,
+                        delay_ms: next_dly,
+                        jitter_ms: next_jit,
+                        loss_pct: combined_loss,
+                        bandwidth_mbps: next_bw,
+                        payload: out_frame.clone(),
+                    });
+                }
+            }
+            continue;
+        }
 
         if !l2_node.is_managed_switch {
             if !visited_dumb.insert(hop.node_id) {
@@ -4264,10 +4490,10 @@ mod tests {
 
     #[test]
     fn l2_fabric_sync_applies_rf_distance_shaping_to_wireless_links() {
-        use crate::model::{LabMode, RfBand, RfWall, RfWallMaterial};
+        use crate::model::{RfBand, RfWall, RfWallMaterial};
         let mgr = QemuRuntimeManager::new();
         let mut lab = Lab::empty("rf-fab".into(), "RF Fabric Test".into(), String::new());
-        lab.mode = LabMode::RealQemu;
+        lab.mode = crate::model::LabMode::RealQemu;
         lab.rf_cfg.enabled = true;
         lab.rf_cfg.scale_m_per_100px = 5.0;
 
@@ -4340,9 +4566,9 @@ mod tests {
             }
         };
         let mut l2_nodes = HashMap::new();
-        l2_nodes.insert(10, FabricL2Node { is_managed_switch: true, ports: sw_ports(true) });
-        l2_nodes.insert(11, FabricL2Node { is_managed_switch: true, ports: sw_ports(false) });
-        l2_nodes.insert(12, FabricL2Node { is_managed_switch: true, ports: sw_ports(false) });
+        l2_nodes.insert(10, FabricL2Node { is_managed_switch: true, ports: sw_ports(true), pon_role: None });
+        l2_nodes.insert(11, FabricL2Node { is_managed_switch: true, ports: sw_ports(false), pon_role: None });
+        l2_nodes.insert(12, FabricL2Node { is_managed_switch: true, ports: sw_ports(false), pon_role: None });
         shared.l2_nodes = Arc::new(l2_nodes);
 
         shared.links = Arc::new(vec![
@@ -4666,6 +4892,122 @@ mod tests {
             assert!(!img.path.exists());
             assert!(host.images.is_empty());
             let _ = fs::remove_dir_all(&tmp_dir);
+        }
+    }
+
+    #[test]
+    fn l2_fabric_gpon_olt_splitter_onu_pppoe_vlan_and_los_gate() {
+        let mut lab = Lab::empty("gpon-l2-test".into(), "GPON L2".into(), String::new());
+        lab.mode = crate::model::LabMode::RealQemu;
+        let bng = lab.add_node("BNG-CHR".into(), NodeKind::Router, 0.0, 0.0, 4, 256, 1);
+        let olt = lab.add_node("OLT-1".into(), NodeKind::Olt, 150.0, 0.0, 4, 256, 1);
+        let spl = lab.add_node("SPL-1x8".into(), NodeKind::Splitter, 300.0, 0.0, 4, 0, 1);
+        let onu1 = lab.add_node("ONU-1".into(), NodeKind::Onu, 450.0, -80.0, 2, 64, 1);
+        let onu2 = lab.add_node("ONU-2".into(), NodeKind::Onu, 450.0, 80.0, 2, 64, 1);
+        let cpe1 = lab.add_node("CPE-1".into(), NodeKind::Pc, 600.0, -80.0, 1, 256, 1);
+        let cpe2 = lab.add_node("CPE-2".into(), NodeKind::Pc, 600.0, 80.0, 1, 256, 1);
+
+        lab.add_link(bng, "ether1".into(), olt, "pon1".into());
+        let l_feeder = lab.add_link(olt, "pon2".into(), spl, "opt1".into()).unwrap();
+        let l_drop1 = lab.add_link(spl, "opt2".into(), onu1, "lan1".into()).unwrap();
+        lab.add_link(spl, "opt3".into(), onu2, "lan1".into());
+        lab.add_link(onu1, "lan2".into(), cpe1, "eth1".into());
+        lab.add_link(onu2, "lan2".into(), cpe2, "eth1".into());
+        lab.start_all();
+
+        let sn1 = lab.node(onu1).unwrap().pon.serial_number.clone();
+        let sn2 = lab.node(onu2).unwrap().pon.serial_number.clone();
+
+        // Build an authentic untagged PPPoE Discovery (PADI, EtherType 0x8863) frame from CPE-1
+        let mut padi = vec![0u8; 60];
+        padi[0..6].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]); // Broadcast
+        padi[6..12].copy_from_slice(&[0x02, 0x11, 0x22, 0x33, 0x44, 0x01]); // CPE-1 MAC
+        padi[12..14].copy_from_slice(&0x8863u16.to_be_bytes()); // PPPoE Discovery
+
+        // Enable strict OLT provisioning without authorizing ONU-1 yet -> MUST DROP!
+        lab.node_mut(olt).unwrap().pon.enforce_provisioning = true;
+        let mgr = QemuRuntimeManager::new();
+        mgr.sync_fabric(&lab);
+        {
+            let mut sh = mgr.fabric.lock().unwrap();
+            let (dests, _) = forward_l2_fabric_frame(&mut sh, cpe1, 0, &padi, 1.0);
+            assert!(dests.is_empty(), "Unregistered ONU must drop PPPoE frames when OLT auth is strict");
+        }
+
+        // Provision ONU-1 (VLAN 100, 50 Mbps) & ONU-2 (VLAN 200, 100 Mbps) on OLT
+        lab.node_mut(olt).unwrap().pon.provisioned_onus.push(crate::model::PonOnuProvision {
+            ont_id: 0,
+            serial_number: sn1,
+            description: "Home-1".into(),
+            service_vlan: Some(100),
+            vlan_tagged_lan: false,
+            line_profile: "50M-FTTH".into(),
+            rate_limit_mbps: 50,
+            enabled: true,
+        });
+        lab.node_mut(olt).unwrap().pon.provisioned_onus.push(crate::model::PonOnuProvision {
+            ont_id: 1,
+            serial_number: sn2,
+            description: "Home-2".into(),
+            service_vlan: Some(200),
+            vlan_tagged_lan: false,
+            line_profile: "100M-FTTH".into(),
+            rate_limit_mbps: 100,
+            enabled: true,
+        });
+        mgr.sync_fabric(&lab);
+
+        // Upstream: CPE-1 sends untagged PPPoE PADI -> BNG-CHR receives it TAGGED VLAN 100, capped at 50 Mbps, and CPE-2 does NOT receive it!
+        {
+            let mut sh = mgr.fabric.lock().unwrap();
+            let (dests, _) = forward_l2_fabric_frame(&mut sh, cpe1, 0, &padi, 2.0);
+            assert_eq!(dests.len(), 1, "Only BNG-CHR should receive upstream PPPoE PADI, never CPE-2: {dests:?}");
+            assert_eq!(dests[0].dst_node, bng);
+            assert_eq!(parse_frame_vlan(&dests[0].payload), (Some(100), 18));
+            assert_eq!(&dests[0].payload[16..18], &0x8863u16.to_be_bytes());
+            assert!((dests[0].bandwidth_mbps - 50.0).abs() < 0.1, "Rate profile must cap at 50 Mbps");
+        }
+
+        // Downstream: BNG-CHR replies with VLAN 100 tagged PPPoE PADO -> CPE-1 receives it UNTAGGED, CPE-2 (VLAN 200) drops it!
+        let mut pado_untagged = vec![0u8; 60];
+        pado_untagged[0..6].copy_from_slice(&[0x02, 0x11, 0x22, 0x33, 0x44, 0x01]);
+        pado_untagged[6..12].copy_from_slice(&[0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01]);
+        pado_untagged[12..14].copy_from_slice(&0x8863u16.to_be_bytes());
+        let pado_v100 = set_or_insert_vlan_tag(&pado_untagged, 100);
+        {
+            let mut sh = mgr.fabric.lock().unwrap();
+            let (dests, _) = forward_l2_fabric_frame(&mut sh, bng, 0, &pado_v100, 3.0);
+            assert_eq!(dests.len(), 1, "Only CPE-1 (VLAN 100) should receive PADO: {dests:?}");
+            assert_eq!(dests[0].dst_node, cpe1);
+            assert_eq!(parse_frame_vlan(&dests[0].payload), (None, 14), "ONU must strip VLAN 100 on Access LAN");
+            assert_eq!(&dests[0].payload[12..14], &0x8863u16.to_be_bytes());
+        }
+
+        // Fiber Cut (LOS) on drop1 -> CPE-1 immediately loses data-plane forwarding!
+        lab.link_mut(l_drop1).unwrap().up = false;
+        mgr.sync_fabric(&lab);
+        {
+            let mut sh = mgr.fabric.lock().unwrap();
+            let (dests, _) = forward_l2_fabric_frame(&mut sh, cpe1, 0, &padi, 4.0);
+            assert!(dests.is_empty(), "Fiber cut (LOS) must stop PPPoE traffic immediately");
+        }
+        lab.link_mut(l_drop1).unwrap().up = true;
+
+        // Dying Gasp (ONU-1 power adapter off) -> QMP carrier drops on CPE-1 AND data plane stops!
+        lab.node_mut(onu1).unwrap().pon.power_adapter_on = false;
+        assert!(!QemuRuntimeManager::desired_port_carrier(&lab, lab.node(cpe1).unwrap(), 0));
+        lab.node_mut(onu1).unwrap().pon.power_adapter_on = true;
+        assert!(QemuRuntimeManager::desired_port_carrier(&lab, lab.node(cpe1).unwrap(), 0));
+
+        // High optical attenuation (feeder 80 km + dirty connector + tight bends -> Rx < -28 dBm LOS) -> drops traffic!
+        lab.link_mut(l_feeder).unwrap().fiber_cfg.length_km = 80.0;
+        lab.link_mut(l_feeder).unwrap().fiber_cfg.dirty_connector = true;
+        lab.link_mut(l_feeder).unwrap().fiber_cfg.tight_bends = 8;
+        mgr.sync_fabric(&lab);
+        {
+            let mut sh = mgr.fabric.lock().unwrap();
+            let (dests, _) = forward_l2_fabric_frame(&mut sh, cpe1, 0, &padi, 5.0);
+            assert!(dests.is_empty(), "Weak optical signal (< -28 dBm LOS) must block data plane");
         }
     }
 }

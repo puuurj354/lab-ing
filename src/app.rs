@@ -4711,13 +4711,20 @@ impl eframe::App for LabingApp {
         // Floating windows & modals scoped to the open lab
         if let Some(idx) = self.active_lab_idx {
             let nodes_before = self.saved_labs[idx].nodes.len();
+            let mut cons_dirty = false;
             render_console_windows(
                 ctx,
                 &p,
                 &mut self.saved_labs[idx],
                 &mut self.consoles,
-                &mut self.workspace_dirty,
+                &mut cons_dirty,
             );
+            if cons_dirty {
+                self.workspace_dirty = true;
+                if self.saved_labs[idx].mode == LabMode::RealQemu {
+                    self.qemu.sync_fabric(&self.saved_labs[idx]);
+                }
+            }
             let office_panel_res = render_office_device_panels(
                 ctx,
                 &p,
@@ -4753,17 +4760,20 @@ impl eframe::App for LabingApp {
                     .collect();
                 self.handle_canvas_actions(pwr_actions, now);
             }
-            let dirty_before_pro = self.workspace_dirty;
+            let mut pro_dirty = false;
             render_pro_tool_windows(
                 ctx,
                 &p,
                 &mut self.saved_labs[idx],
                 &mut self.pro,
-                &mut self.workspace_dirty,
+                &mut pro_dirty,
                 &mut page_toast,
             );
-            if self.workspace_dirty != dirty_before_pro && self.saved_labs[idx].mode == LabMode::RealQemu {
-                self.qemu.sync_fabric(&self.saved_labs[idx]);
+            if pro_dirty {
+                self.workspace_dirty = true;
+                if self.saved_labs[idx].mode == LabMode::RealQemu {
+                    self.qemu.sync_fabric(&self.saved_labs[idx]);
+                }
             }
             render_subnet_planner_window(
                 ctx,
