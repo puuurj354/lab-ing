@@ -120,6 +120,7 @@ pub enum ProblemDomain {
     VlanSecurity,
     RoutingFailover,
     FtthOptical,
+    VirtualizationProxmox,
 }
 
 impl ProblemDomain {
@@ -131,6 +132,7 @@ impl ProblemDomain {
             Self::VlanSecurity,
             Self::RoutingFailover,
             Self::FtthOptical,
+            Self::VirtualizationProxmox,
         ]
     }
 
@@ -142,6 +144,7 @@ impl ProblemDomain {
             Self::VlanSecurity => "VLAN & Security",
             Self::RoutingFailover => "Routing & Failover",
             Self::FtthOptical => "FTTH Optical",
+            Self::VirtualizationProxmox => "Proxmox & Virtualization",
         }
     }
 }
@@ -469,6 +472,120 @@ pub fn catalog_items() -> Vec<CatalogItem> {
             complaint_preview: Some("Klien PC2 di cabang tidak bisa akses Internet (8.8.8.8), dan neighbor OSPF antara R1 & R2 tidak muncul!"),
             prefers_3d: false,
         },
+        CatalogItem {
+            id: "inc-303-dmz-acl-dns",
+            code: "INC-303",
+            title: "Portal Web DMZ & DNS Internal Diblokir Firewall",
+            kind: CatalogKind::Ticket,
+            difficulty: DifficultyLevel::Medium,
+            priority: Some(TicketPriority::P1Critical),
+            domain: ProblemDomain::VlanSecurity,
+            department: "SecOps & Web Apps (DMZ)",
+            requester: "Nadia — App Operations",
+            symptom: "HTTP 80 Blocked / DNS Fail",
+            scale: TopologyScale::SingleRoom,
+            devices: vec![NodeKind::Firewall, NodeKind::Server, NodeKind::Pc],
+            recommended_tools: vec!["Packet Flow", "Firewall ACL", "Net Services (DNS)", "Nmap"],
+            sla_minutes: 25,
+            summary: "Staf kantor tidak dapat membuka portal.corp.local (TCP/80) karena aturan Firewall DMZ default-drop memblokir HTTP/DNS dan record A DNS keliru.",
+            complaint_preview: Some("Portal HR (portal.corp.local) tidak bisa dibuka dari kantor setelah hardening firewall semalam! Pastikan port SSH 22 tetap diblokir ya."),
+            prefers_3d: false,
+        },
+        CatalogItem {
+            id: "inc-304-bgp-multi-as",
+            code: "INC-304",
+            title: "Peering eBGP Multi-AS Kantor Cabang Putus ke HQ",
+            kind: CatalogKind::Ticket,
+            difficulty: DifficultyLevel::Hard,
+            priority: Some(TicketPriority::P1Critical),
+            domain: ProblemDomain::RoutingFailover,
+            department: "WAN & Carrier Routing",
+            requester: "Bagas — Core NetEng",
+            symptom: "BGP Idle / Prefix Missing",
+            scale: TopologyScale::WanBranch,
+            devices: vec![NodeKind::Router, NodeKind::Pc, NodeKind::Server],
+            recommended_tools: vec!["Net Services (BGP)", "Console CLI", "Packet Flow", "Ping"],
+            sla_minutes: 30,
+            summary: "Sesi eBGP antara R-Branch (AS 65002) dan R-ISP (AS 65100) gagal Established karena salah remote-AS serta prefix LAN cabang belum diiklankan.",
+            complaint_preview: Some("Kantor cabang tidak bisa akses server HQ lewat transit ISP! Cek sesi BGP dan tabel prefix di R-Branch."),
+            prefers_3d: false,
+        },
+        CatalogItem {
+            id: "inc-305-proxmox-vlan-vm",
+            code: "INC-305",
+            title: "VM Produksi Proxmox VE Tidak Dapat Diakses Kantor",
+            kind: CatalogKind::Ticket,
+            difficulty: DifficultyLevel::Medium,
+            priority: Some(TicketPriority::P2High),
+            domain: ProblemDomain::VirtualizationProxmox,
+            department: "Data Center & Virtualization",
+            requester: "Taufik — SysAdmin",
+            symptom: "VM Stopped / Gateway Wrong",
+            scale: TopologyScale::SingleRoom,
+            devices: vec![NodeKind::Proxmox, NodeKind::Router, NodeKind::Switch, NodeKind::Pc],
+            recommended_tools: vec!["Proxmox Web UI", "Console CLI (qm/pct)", "Ping", "VLSM / IPAM"],
+            sla_minutes: 20,
+            summary: "VM produksi ERP (VMID 100) di node Proxmox VE berhenti dan gateway-nya keliru setelah migrasi bridge vmbr0.",
+            complaint_preview: Some("Aplikasi ERP di VM 100 (PVE-Node1) tidak bisa diakses dari PC-Admin sejak migrasi storage tadi pagi!"),
+            prefers_3d: false,
+        },
+        CatalogItem {
+            id: "inc-306-gpon-onu-auth",
+            code: "INC-306",
+            title: "ONU Pelanggan FTTH Baru Gagal Online (Strict OMCI)",
+            kind: CatalogKind::Ticket,
+            difficulty: DifficultyLevel::Medium,
+            priority: Some(TicketPriority::P2High),
+            domain: ProblemDomain::FtthOptical,
+            department: "ISP Access (FTTH GPON)",
+            requester: "Hendra — Field Technician",
+            symptom: "ONU Unregistered / No Data",
+            scale: TopologyScale::FtthFiber,
+            devices: vec![NodeKind::Router, NodeKind::Olt, NodeKind::Splitter, NodeKind::Onu, NodeKind::Pc],
+            recommended_tools: vec!["FTTH Optical Lab", "Console CLI (OLT)", "Traffic Gen (iperf3)", "Ping"],
+            sla_minutes: 20,
+            summary: "Sinyal optik ONU pelanggan normal (-16 dBm), namun OLT-POP1 aktif mode Strict OMCI sehingga ONU belum terotorisasi dan trafik diblokir.",
+            complaint_preview: Some("Modem ONU-Sub1 sudah dipasang di rumah pelanggan, lampu PON nyala tapi tidak dapat akses ke BNG-Core (paket 100 Mbps)."),
+            prefers_3d: false,
+        },
+        CatalogItem {
+            id: "l06-bgp-dmz-dns",
+            code: "L06",
+            title: "Enterprise Multi-AS BGP + DMZ Firewall & DNS Lab",
+            kind: CatalogKind::Blueprint,
+            difficulty: DifficultyLevel::Hard,
+            priority: None,
+            domain: ProblemDomain::RoutingFailover,
+            department: "Architecture Blueprint",
+            requester: "Reference Design",
+            symptom: "Clean BGP + ACL + DNS Lab",
+            scale: TopologyScale::WanBranch,
+            devices: vec![NodeKind::Router, NodeKind::Firewall, NodeKind::Server, NodeKind::Pc],
+            recommended_tools: vec!["Net Services (BGP/DNS)", "Packet Flow", "Firewall ACL", "Nmap"],
+            sla_minutes: 25,
+            summary: "Blueprint siap pakai menggabungkan transit eBGP 3-AS (AS 65001 ↔ 65100 ↔ 65002), Firewall DMZ stateful, dan Internal DNS.",
+            complaint_preview: None,
+            prefers_3d: false,
+        },
+        CatalogItem {
+            id: "l07-proxmox-cluster",
+            code: "L07",
+            title: "Proxmox VE Hypervisor + VLAN Bridges & VM/LXC Lab",
+            kind: CatalogKind::Blueprint,
+            difficulty: DifficultyLevel::Medium,
+            priority: None,
+            domain: ProblemDomain::VirtualizationProxmox,
+            department: "Architecture Blueprint",
+            requester: "Reference Design",
+            symptom: "Clean Proxmox VE 8.3 Lab",
+            scale: TopologyScale::SingleRoom,
+            devices: vec![NodeKind::Proxmox, NodeKind::Router, NodeKind::Switch, NodeKind::Pc],
+            recommended_tools: vec!["Proxmox Web UI", "Console CLI (qm/pct)", "VLSM / IPAM", "Ping"],
+            sla_minutes: 20,
+            summary: "Blueprint laboratorium Proxmox VE dengan bridge vmbr0/vmbr1, KVM VM web & LXC app aktif, serta routing antar segmen admin.",
+            complaint_preview: None,
+            prefers_3d: false,
+        },
     ]
 }
 
@@ -480,6 +597,10 @@ pub fn try_build_catalog_lab(catalog_id: &str, solved: bool) -> Option<Lab> {
         "inc-202-guest-vlan-leak" => Some(build_inc_202_guest_vlan_leak(solved)),
         "inc-301-branch-failover" => Some(build_inc_301_branch_failover(solved)),
         "inc-302-ftth-los" => Some(build_inc_302_ftth_los(solved)),
+        "inc-303-dmz-acl-dns" => Some(build_inc_303_dmz_acl_dns(solved)),
+        "inc-304-bgp-multi-as" => Some(build_inc_304_bgp_multi_as(solved)),
+        "inc-305-proxmox-vlan-vm" => Some(build_inc_305_proxmox_vlan_vm(solved)),
+        "inc-306-gpon-onu-auth" => Some(build_inc_306_gpon_onu_auth(solved)),
         "d01-cut-mask" => Some(build_d01_cut_mask(solved)),
         "d02-ospf-mismatch" => Some(build_d02_ospf_mismatch(solved)),
         "tpl-3floor-office" => Some(build_tpl_3floor_office()),
@@ -488,6 +609,8 @@ pub fn try_build_catalog_lab(catalog_id: &str, solved: bool) -> Option<Lab> {
         "l03-campus-core" => Some(build_l03_campus_core()),
         "l04-firewall-wifi" => Some(build_l04_firewall_wifi()),
         "l05-ftth-pon" => Some(build_l05_ftth_pon()),
+        "l06-bgp-dmz-dns" => Some(build_l06_bgp_dmz_dns()),
+        "l07-proxmox-cluster" => Some(build_l07_proxmox_cluster()),
         _ => None,
     }
 }
@@ -2099,6 +2222,654 @@ fn build_tpl_3floor_office() -> Lab {
     lab
 }
 
+/// INC-303: DMZ Firewall ACL blocks HTTP/80 & DNS/53 + stale DNS A-record for portal.corp.local.
+fn build_inc_303_dmz_acl_dns(solved: bool) -> Lab {
+    let mut lab = Lab::empty(
+        "inc-303-dmz-acl-dns".into(),
+        "INC-303 · DMZ Web Portal & DNS Blocked".into(),
+        "Firewall DMZ default-drop memblokir HTTP/80 & UDP/53 serta record DNS portal.corp.local salah IP".into(),
+    );
+    lab.origin = LabOriginKind::Diagnosis;
+
+    let pc = lab.add_node("PC-Staff".into(), NodeKind::Pc, 120.0, 220.0, 1, 64, 1);
+    let fw = lab.add_node("FW-DMZ".into(), NodeKind::Firewall, 390.0, 220.0, 4, 512, 1);
+    let srv = lab.add_node("SRV-Portal".into(), NodeKind::Server, 670.0, 140.0, 2, 512, 2);
+    let dns = lab.add_node("DNS-Core".into(), NodeKind::Server, 670.0, 310.0, 2, 256, 1);
+
+    lab.add_link(pc, "eth1".into(), fw, "ether1".into());
+    lab.add_link(fw, "ether2".into(), srv, "eth1".into());
+    lab.add_link(fw, "ether3".into(), dns, "eth1".into());
+
+    if let Some(n) = lab.node_mut(pc) {
+        n.set_ip("eth1", "10.50.1.10/24");
+        n.default_gateway = Some("10.50.1.1".into());
+    }
+    if let Some(n) = lab.node_mut(fw) {
+        n.set_ip("ether1", "10.50.1.1/24");
+        n.set_ip("ether2", "10.50.2.1/24");
+        n.set_ip("ether3", "10.50.3.1/24");
+        n.firewall_default_drop = true;
+        n.firewall_rules = if solved {
+            vec![
+                FirewallRule {
+                    id: 1,
+                    enabled: true,
+                    action: FirewallAction::Allow,
+                    protocol: FirewallProto::Tcp,
+                    src_cidr: Some("10.50.1.0/24".into()),
+                    dst_cidr: Some("10.50.2.10/32".into()),
+                    dst_port: Some(80),
+                    comment: "Allow Staff -> Portal HTTP".into(),
+                },
+                FirewallRule {
+                    id: 2,
+                    enabled: true,
+                    action: FirewallAction::Allow,
+                    protocol: FirewallProto::Udp,
+                    src_cidr: Some("10.50.1.0/24".into()),
+                    dst_cidr: Some("10.50.3.53/32".into()),
+                    dst_port: Some(53),
+                    comment: "Allow Internal DNS UDP/53".into(),
+                },
+                FirewallRule {
+                    id: 3,
+                    enabled: true,
+                    action: FirewallAction::Deny,
+                    protocol: FirewallProto::Tcp,
+                    src_cidr: None,
+                    dst_cidr: Some("10.50.2.10/32".into()),
+                    dst_port: Some(22),
+                    comment: "Block Staff SSH to DMZ".into(),
+                },
+            ]
+        } else {
+            // Broken hardening: SSH accidentally denied OK, but HTTP/80 & DNS/53 missing under default_drop!
+            vec![FirewallRule {
+                id: 1,
+                enabled: true,
+                action: FirewallAction::Allow,
+                protocol: FirewallProto::Icmp,
+                src_cidr: None,
+                dst_cidr: None,
+                dst_port: None,
+                comment: "Allow ICMP monitoring".into(),
+            }]
+        };
+    }
+    if let Some(n) = lab.node_mut(srv) {
+        n.set_ip("eth1", "10.50.2.10/24");
+        n.default_gateway = Some("10.50.2.1".into());
+    }
+    if let Some(n) = lab.node_mut(dns) {
+        n.set_ip("eth1", "10.50.3.53/24");
+        n.default_gateway = Some("10.50.3.1".into());
+        n.dns_enabled = true;
+        n.dns_records = vec![DnsRecord {
+            hostname: "portal.corp.local".into(),
+            ip: if solved { "10.50.2.10".into() } else { "10.50.2.99".into() },
+            record_type: "A".into(),
+        }];
+    }
+
+    lab.course = Some(CourseMetadata {
+        catalog_id: "inc-303-dmz-acl-dns".into(),
+        code: "INC-303".into(),
+        title: "Portal Web DMZ & DNS Internal Diblokir Firewall".into(),
+        level: "Medium (L2)".into(),
+        summary: "Pulihkan akses DNS UDP/53 dan Web HTTP TCP/80 ke SRV-Portal melalui FW-DMZ sambil memastikan SSH TCP/22 tetap diblokir.".into(),
+        guide_steps: vec![
+            "1. Gunakan Packet Flow Debugger dari PC-Staff ke SRV-Portal (TCP/80) dan DNS-Core (UDP/53).".into(),
+            "2. Buka Firewall ACL Editor pada FW-DMZ: tambahkan rule ALLOW TCP/80 ke 10.50.2.10 dan ALLOW UDP/53 ke 10.50.3.53 (jangan nonaktifkan default-drop atau membuka TCP/22!).".into(),
+            "3. Buka Net Services -> DNS pada DNS-Core dan perbaiki A-record portal.corp.local ke 10.50.2.10.".into(),
+        ],
+        hints: vec![
+            "Cek Packet Flow Debugger untuk PC-Staff -> SRV-Portal port 80; FW-DMZ sedang berada di mode Default Drop.".into(),
+            "DNS query UDP/53 ke DNS-Core (10.50.3.53) juga terblokir ACL, dan IP A-record portal.corp.local masih 10.50.2.99.".into(),
+            "Tambahkan ALLOW TCP/80 (10.50.2.10) + ALLOW UDP/53 (10.50.3.53) di FW-DMZ dan ubah A-record portal.corp.local -> 10.50.2.10.".into(),
+        ],
+        checks: vec![
+            LabCheckSpec {
+                id: "inc303-c1".into(),
+                title: "PC-Staff dapat me-resolve portal.corp.local -> 10.50.2.10".into(),
+                kind: CheckKind::DnsResolves {
+                    from: "PC-Staff".into(),
+                    query: "portal.corp.local".into(),
+                    expected_ip: "10.50.2.10".into(),
+                },
+            },
+            LabCheckSpec {
+                id: "inc303-c2".into(),
+                title: "PC-Staff dapat mengakses SRV-Portal pada TCP/80 (HTTP)".into(),
+                kind: CheckKind::ServicePortReachable {
+                    from: "PC-Staff".into(),
+                    to: "SRV-Portal".into(),
+                    proto: PacketProto::Tcp,
+                    port: 80,
+                },
+            },
+            LabCheckSpec {
+                id: "inc303-c3".into(),
+                title: "Akses SSH (TCP/22) dari PC-Staff ke SRV-Portal tetap diblokir".into(),
+                kind: CheckKind::ServicePortBlocked {
+                    from: "PC-Staff".into(),
+                    to: "SRV-Portal".into(),
+                    proto: PacketProto::Tcp,
+                    port: 22,
+                },
+            },
+        ],
+        faults_count: 2,
+    });
+    lab.ticket = Some(TicketMetadata {
+        ticket_id: "INC-303".into(),
+        catalog_id: "inc-303-dmz-acl-dns".into(),
+        priority: TicketPriority::P1Critical,
+        department: "SecOps & Web Apps (DMZ)".into(),
+        requester_name: "Nadia".into(),
+        requester_role: "App Operations".into(),
+        symptom_tag: "HTTP 80 Blocked / DNS Fail".into(),
+        user_complaint: "Portal HR (portal.corp.local) tidak bisa dibuka dari kantor setelah hardening firewall semalam! Pastikan port SSH 22 tetap diblokir ya.".into(),
+        constraints: vec![
+            "Tetap pertahankan kebijakan Default Drop pada FW-DMZ (jangan buka semua port).".into(),
+            "Port SSH (TCP/22) dari PC-Staff ke SRV-Portal wajib tetap diblokir.".into(),
+        ],
+        sla_minutes: 25,
+        recommended_tools: vec!["Packet Flow".into(), "Firewall ACL".into(), "Net Services (DNS)".into(), "Nmap".into()],
+        root_cause_options: vec![
+            "FW-DMZ Default-Drop memblokir TCP/80 & UDP/53 dan A-record DNS portal.corp.local menunjuk ke IP salah (10.50.2.99)".into(),
+            "Kabel antara FW-DMZ dan SRV-Portal terputus secara fisik".into(),
+            "Subnet mask pada PC-Staff salah sehingga tidak bisa mencapai gateway 10.50.1.1".into(),
+        ],
+        correct_root_cause_idx: 0,
+        resolved: false,
+        selected_root_cause_idx: None,
+        revealed_hints: 0,
+        elapsed_secs: 0.0,
+        verify_attempts: 0,
+        wrong_root_causes: 0,
+        final_score: None,
+    });
+
+    lab.start_all();
+    lab
+}
+
+/// INC-304: Multi-AS eBGP peering fault (wrong remote-AS + missing network advertisement on R-Branch).
+fn build_inc_304_bgp_multi_as(solved: bool) -> Lab {
+    let mut lab = Lab::empty(
+        "inc-304-bgp-multi-as".into(),
+        "INC-304 · Multi-AS BGP Peering Outage".into(),
+        "Kegagalan peering eBGP antara R-Branch (AS 65002) dan R-ISP (AS 65100) akibat salah remote-AS dan missing prefix".into(),
+    );
+    lab.origin = LabOriginKind::Diagnosis;
+
+    let pc_hq = lab.add_node("PC-HQ".into(), NodeKind::Pc, 90.0, 220.0, 1, 64, 1);
+    let r_hq = lab.add_node("R-HQ".into(), NodeKind::Router, 280.0, 220.0, 4, 256, 1);
+    let r_isp = lab.add_node("R-ISP".into(), NodeKind::Router, 520.0, 130.0, 4, 256, 1);
+    let r_br = lab.add_node("R-Branch".into(), NodeKind::Router, 760.0, 220.0, 4, 256, 1);
+    let srv_br = lab.add_node("SRV-Branch".into(), NodeKind::Server, 960.0, 220.0, 2, 512, 1);
+
+    lab.add_link(pc_hq, "eth1".into(), r_hq, "ether1".into());
+    lab.add_link(r_hq, "ether2".into(), r_isp, "ether1".into());
+    lab.add_link(r_isp, "ether2".into(), r_br, "ether1".into());
+    lab.add_link(r_br, "ether2".into(), srv_br, "eth1".into());
+
+    if let Some(n) = lab.node_mut(pc_hq) {
+        n.set_ip("eth1", "10.10.0.10/24");
+        n.default_gateway = Some("10.10.0.1".into());
+    }
+    if let Some(n) = lab.node_mut(r_hq) {
+        n.set_ip("ether1", "10.10.0.1/24");
+        n.set_ip("ether2", "172.16.1.1/30");
+        n.bgp_as = Some(65001);
+        n.bgp_router_id = Some("1.1.1.1".into());
+        n.bgp_networks = vec!["10.10.0.0/24".into()];
+        n.bgp_neighbors = vec![BgpNeighbor {
+            peer_ip: "172.16.1.2".into(),
+            remote_as: 65100,
+            local_pref: 100,
+            med: 0,
+            description: "To ISP Transit".into(),
+            enabled: true,
+        }];
+    }
+    if let Some(n) = lab.node_mut(r_isp) {
+        n.set_ip("ether1", "172.16.1.2/30");
+        n.set_ip("ether2", "172.16.2.1/30");
+        n.bgp_as = Some(65100);
+        n.bgp_router_id = Some("2.2.2.2".into());
+        n.bgp_neighbors = vec![
+            BgpNeighbor {
+                peer_ip: "172.16.1.1".into(),
+                remote_as: 65001,
+                local_pref: 100,
+                med: 0,
+                description: "Customer HQ".into(),
+                enabled: true,
+            },
+            BgpNeighbor {
+                peer_ip: "172.16.2.2".into(),
+                remote_as: 65002,
+                local_pref: 100,
+                med: 0,
+                description: "Customer Branch".into(),
+                enabled: true,
+            },
+        ];
+    }
+    if let Some(n) = lab.node_mut(r_br) {
+        n.set_ip("ether1", "172.16.2.2/30");
+        n.set_ip("ether2", "10.20.0.1/24");
+        n.bgp_as = Some(65002);
+        n.bgp_router_id = Some("3.3.3.3".into());
+        n.bgp_networks = if solved { vec!["10.20.0.0/24".into()] } else { Vec::new() };
+        n.bgp_neighbors = vec![BgpNeighbor {
+            peer_ip: "172.16.2.1".into(),
+            remote_as: if solved { 65100 } else { 65199 },
+            local_pref: 100,
+            med: 0,
+            description: "To ISP Transit".into(),
+            enabled: true,
+        }];
+    }
+    if let Some(n) = lab.node_mut(srv_br) {
+        n.set_ip("eth1", "10.20.0.50/24");
+        n.default_gateway = Some("10.20.0.1".into());
+    }
+
+    lab.course = Some(CourseMetadata {
+        catalog_id: "inc-304-bgp-multi-as".into(),
+        code: "INC-304".into(),
+        title: "Peering eBGP Multi-AS Kantor Cabang Putus ke HQ".into(),
+        level: "Hard (L3)".into(),
+        summary: "Perbaiki konfigurasi neighbor eBGP dan network advertisement pada R-Branch agar rute 10.10.0.0/24 <-> 10.20.0.0/24 bertukar lewat AS 65100.".into(),
+        guide_steps: vec![
+            "1. Buka Net Services -> BGP untuk memeriksa status sesi peering pada R-HQ, R-ISP, dan R-Branch.".into(),
+            "2. Temukan ketidakcocokan remote-AS pada neighbor R-Branch (172.16.2.1 seharusnya AS 65100).".into(),
+            "3. Iklankan prefix LAN cabang 10.20.0.0/24 pada BGP R-Branch lalu uji ping PC-HQ -> SRV-Branch.".into(),
+        ],
+        hints: vec![
+            "Periksa kolom status sesi BGP di Net Services -> BGP pada R-Branch dan R-ISP.".into(),
+            "R-Branch mengonfigurasi remote-AS 65199 padahal R-ISP menggunakan AS 65100.".into(),
+            "Setelah sesi BGP Established, tambahkan network 10.20.0.0/24 di R-Branch agar HQ belajar rute ke SRV-Branch.".into(),
+        ],
+        checks: vec![
+            LabCheckSpec {
+                id: "inc304-c1".into(),
+                title: "R-Branch memiliki minimal 1 sesi BGP Established".into(),
+                kind: CheckKind::BgpEstablished { node: "R-Branch".into(), min_sessions: 1 },
+            },
+            LabCheckSpec {
+                id: "inc304-c2".into(),
+                title: "R-ISP memiliki 2 sesi BGP Established (HQ & Branch)".into(),
+                kind: CheckKind::BgpEstablished { node: "R-ISP".into(), min_sessions: 2 },
+            },
+            LabCheckSpec {
+                id: "inc304-c3".into(),
+                title: "PC-HQ dapat ping SRV-Branch melewati transit eBGP".into(),
+                kind: CheckKind::PingReachable { from: "PC-HQ".into(), to: "SRV-Branch".into() },
+            },
+        ],
+        faults_count: 2,
+    });
+    lab.ticket = Some(TicketMetadata {
+        ticket_id: "INC-304".into(),
+        catalog_id: "inc-304-bgp-multi-as".into(),
+        priority: TicketPriority::P1Critical,
+        department: "WAN & Carrier Routing".into(),
+        requester_name: "Bagas".into(),
+        requester_role: "Core NetEng".into(),
+        symptom_tag: "BGP Idle / Prefix Missing".into(),
+        user_complaint: "Kantor cabang tidak bisa akses server HQ lewat transit ISP! Cek sesi BGP dan tabel prefix di R-Branch.".into(),
+        constraints: vec![
+            "Gunakan eBGP antar AS (jangan menambal dengan static route manual di R-ISP).".into(),
+        ],
+        sla_minutes: 30,
+        recommended_tools: vec!["Net Services (BGP)".into(), "Console CLI".into(), "Packet Flow".into(), "Ping".into()],
+        root_cause_options: vec![
+            "Salah konfigurasi remote-AS (65199 vs 65100) dan prefix 10.20.0.0/24 belum diiklankan di R-Branch".into(),
+            "OSPF Area mismatch antara R-HQ dan R-ISP".into(),
+            "Firewall ACL pada R-ISP memblokir port TCP/179".into(),
+        ],
+        correct_root_cause_idx: 0,
+        resolved: false,
+        selected_root_cause_idx: None,
+        revealed_hints: 0,
+        elapsed_secs: 0.0,
+        verify_attempts: 0,
+        wrong_root_causes: 0,
+        final_score: None,
+    });
+
+    lab.start_all();
+    lab
+}
+
+/// INC-305: Proxmox VE VM 100 stopped + wrong gateway on vmbr0 bridge.
+fn build_inc_305_proxmox_vlan_vm(solved: bool) -> Lab {
+    let mut lab = Lab::empty(
+        "inc-305-proxmox-vlan-vm".into(),
+        "INC-305 · Proxmox VE VM Unreachable".into(),
+        "KVM VM 100 (erp-web) pada PVE-Node1 berhenti dan salah gateway setelah migrasi bridge".into(),
+    );
+    lab.origin = LabOriginKind::Diagnosis;
+
+    let pc = lab.add_node("PC-Admin".into(), NodeKind::Pc, 120.0, 220.0, 1, 64, 1);
+    let r_core = lab.add_node("R-Core".into(), NodeKind::Router, 360.0, 220.0, 4, 256, 1);
+    let sw = lab.add_node("SW-DC".into(), NodeKind::Switch, 590.0, 220.0, 8, 192, 1);
+    let pve = lab.add_node("PVE-Node1".into(), NodeKind::Proxmox, 830.0, 220.0, 4, 4096, 4);
+
+    lab.add_link(pc, "eth1".into(), r_core, "ether1".into());
+    lab.add_link(r_core, "ether2".into(), sw, "ether1".into());
+    lab.add_link(sw, "ether2".into(), pve, "eno1".into());
+
+    if let Some(n) = lab.node_mut(pc) {
+        n.set_ip("eth1", "10.10.1.10/24");
+        n.default_gateway = Some("10.10.1.1".into());
+    }
+    if let Some(n) = lab.node_mut(r_core) {
+        n.set_ip("ether1", "10.10.1.1/24");
+        n.set_ip("ether2", "10.20.10.1/24");
+    }
+    if let Some(n) = lab.node_mut(pve) {
+        n.set_ip("eno1", "10.20.10.10/24");
+        n.default_gateway = Some("10.20.10.1".into());
+        if let Some(br0) = n.proxmox.bridges.first_mut() {
+            br0.ip_cidr = Some("10.20.10.10/24".into());
+            br0.gateway = Some("10.20.10.1".into());
+            br0.vlan_aware = true;
+        }
+        if let Some(vm100) = n.proxmox.guests.iter_mut().find(|g| g.vmid == 100) {
+            vm100.name = "erp-web".into();
+            vm100.ip_cidr = Some("10.20.10.100/24".into());
+            vm100.gateway = Some(if solved { "10.20.10.1".into() } else { "10.20.10.254".into() });
+            vm100.running = solved;
+        }
+        if let Some(ct101) = n.proxmox.guests.iter_mut().find(|g| g.vmid == 101) {
+            ct101.name = "redis-cache".into();
+            ct101.ip_cidr = Some("10.20.10.101/24".into());
+            ct101.gateway = Some("10.20.10.1".into());
+            ct101.running = true;
+        }
+    }
+
+    lab.course = Some(CourseMetadata {
+        catalog_id: "inc-305-proxmox-vlan-vm".into(),
+        code: "INC-305".into(),
+        title: "VM Produksi Proxmox VE Tidak Dapat Diakses Kantor".into(),
+        level: "Medium (L2)".into(),
+        summary: "Nyalakan KVM VM 100 (erp-web) di PVE-Node1 dan perbaiki default gateway-nya ke 10.20.10.1 agar dapat berkomunikasi dengan PC-Admin.".into(),
+        guide_steps: vec![
+            "1. Double-click PVE-Node1 untuk membuka Proxmox VE Web UI (:8006) atau CLI (qm/pct).".into(),
+            "2. Periksa status dan konfigurasi network KVM VM 100 (erp-web) — perbaiki gateway ke 10.20.10.1.".into(),
+            "3. Jalankan VM 100 (`qm start 100` atau tombol Start) lalu uji ping dari guest ke PC-Admin.".into(),
+        ],
+        hints: vec![
+            "Buka tab Guests di Proxmox Web UI pada PVE-Node1 — lihat status VM 100 (erp-web).".into(),
+            "Selain dalam keadaan Stopped, default gateway VM 100 masih menunjuk ke 10.20.10.254 padahal R-Core adalah 10.20.10.1.".into(),
+            "Jalankan 'qm set 100 --gw 10.20.10.1' dan 'qm start 100' pada Shell PVE-Node1 (atau lewat tombol Edit & Start di Web UI).".into(),
+        ],
+        checks: vec![
+            LabCheckSpec {
+                id: "inc305-c1".into(),
+                title: "KVM VM 100 (erp-web) di PVE-Node1 dalam status Running".into(),
+                kind: CheckKind::ProxmoxGuestRunning { node: "PVE-Node1".into(), vmid: 100 },
+            },
+            LabCheckSpec {
+                id: "inc305-c2".into(),
+                title: "VM 100 (erp-web) dapat ping PC-Admin (10.10.1.10)".into(),
+                kind: CheckKind::ProxmoxGuestPing {
+                    node: "PVE-Node1".into(),
+                    vmid: 100,
+                    to: "PC-Admin".into(),
+                },
+            },
+            LabCheckSpec {
+                id: "inc305-c3".into(),
+                title: "Zero IP/subnet addressing conflicts".into(),
+                kind: CheckKind::NoAddressErrors,
+            },
+        ],
+        faults_count: 2,
+    });
+    lab.ticket = Some(TicketMetadata {
+        ticket_id: "INC-305".into(),
+        catalog_id: "inc-305-proxmox-vlan-vm".into(),
+        priority: TicketPriority::P2High,
+        department: "Data Center & Virtualization".into(),
+        requester_name: "Taufik".into(),
+        requester_role: "SysAdmin".into(),
+        symptom_tag: "VM Stopped / Gateway Wrong".into(),
+        user_complaint: "Aplikasi ERP di VM 100 (PVE-Node1) tidak bisa diakses dari PC-Admin sejak migrasi storage tadi pagi!".into(),
+        constraints: vec![
+            "Pertahankan IP VM 100 pada 10.20.10.100/24 dan jangan matikan LXC 101 (redis-cache).".into(),
+        ],
+        sla_minutes: 20,
+        recommended_tools: vec!["Proxmox Web UI".into(), "Console CLI (qm/pct)".into(), "Ping".into(), "VLSM / IPAM".into()],
+        root_cause_options: vec![
+            "KVM VM 100 berhenti (Stopped) dan gateway-nya salah arah ke 10.20.10.254 alih-alih 10.20.10.1".into(),
+            "Host PVE-Node1 kehilangan IP manajemen pada vmbr0".into(),
+            "Kabel antara R-Core dan SW-DC terputus".into(),
+        ],
+        correct_root_cause_idx: 0,
+        resolved: false,
+        selected_root_cause_idx: None,
+        revealed_hints: 0,
+        elapsed_secs: 0.0,
+        verify_attempts: 0,
+        wrong_root_causes: 0,
+        final_score: None,
+    });
+
+    lab.start_all();
+    lab
+}
+
+/// INC-306: FTTH GPON OLT Strict OMCI blocking unregistered ONU-Sub1.
+fn build_inc_306_gpon_onu_auth(solved: bool) -> Lab {
+    let mut lab = Lab::empty(
+        "inc-306-gpon-onu-auth".into(),
+        "INC-306 · FTTH ONU Unregistered (Strict OMCI)".into(),
+        "Sinyal optik ONU-Sub1 sehat, namun OLT-POP1 dalam mode Strict OMCI sehingga ONU belum terotorisasi".into(),
+    );
+    lab.origin = LabOriginKind::Diagnosis;
+
+    let bng = lab.add_node("BNG-Core".into(), NodeKind::Router, 110.0, 220.0, 4, 256, 1);
+    let olt = lab.add_node("OLT-POP1".into(), NodeKind::Olt, 340.0, 220.0, 4, 256, 1);
+    let spl = lab.add_node("SPL-ODP1".into(), NodeKind::Splitter, 570.0, 220.0, 4, 0, 1);
+    let onu = lab.add_node("ONU-Sub1".into(), NodeKind::Onu, 780.0, 220.0, 2, 64, 1);
+    let pc = lab.add_node("PC-Home".into(), NodeKind::Pc, 990.0, 220.0, 1, 64, 1);
+
+    lab.add_link(bng, "ether1".into(), olt, "pon1".into());
+    if let Some(l1) = lab.add_link(olt, "pon2".into(), spl, "opt1".into()) {
+        if let Some(l) = lab.link_mut(l1) {
+            l.fiber = true;
+            l.fiber_cfg.length_km = 2.0;
+        }
+    }
+    if let Some(l2) = lab.add_link(spl, "opt2".into(), onu, "lan1".into()) {
+        if let Some(l) = lab.link_mut(l2) {
+            l.fiber = true;
+            l.fiber_cfg.length_km = 0.6;
+        }
+    }
+    lab.add_link(onu, "lan2".into(), pc, "eth1".into());
+
+    let onu_sn = lab.node(onu).map(|n| n.pon.serial_number.clone()).unwrap_or_default();
+    if let Some(n) = lab.node_mut(bng) {
+        n.set_ip("ether1", "172.30.0.1/30");
+        n.static_routes.push(StaticRoute {
+            dst_cidr: "100.64.10.0/24".into(),
+            gateway: "172.30.0.2".into(),
+            distance: 1,
+            comment: "FTTH Subscriber Pool via OLT-POP1".into(),
+        });
+    }
+    if let Some(n) = lab.node_mut(olt) {
+        n.set_ip("pon1", "172.30.0.2/30");
+        n.set_ip("pon2", "100.64.10.1/24");
+        n.default_gateway = Some("172.30.0.1".into());
+        n.pon.tx_power_dbm = 3.5;
+        n.pon.enforce_provisioning = true;
+        n.pon.vendor_profile = PonOltVendor::Huawei;
+        if solved {
+            n.pon.provisioned_onus.push(PonOnuProvision {
+                ont_id: 1,
+                serial_number: onu_sn,
+                description: "Sub1-100M".into(),
+                service_vlan: None,
+                vlan_tagged_lan: false,
+                line_profile: "100M-FTTH".into(),
+                rate_limit_mbps: 100,
+                enabled: true,
+            });
+        }
+    }
+    if let Some(n) = lab.node_mut(spl) {
+        n.pon.splitter_ratio = "1:8".into();
+    }
+    if let Some(n) = lab.node_mut(pc) {
+        n.set_ip("eth1", "100.64.10.25/24");
+        n.default_gateway = Some("100.64.10.1".into());
+    }
+
+    lab.course = Some(CourseMetadata {
+        catalog_id: "inc-306-gpon-onu-auth".into(),
+        code: "INC-306".into(),
+        title: "ONU Pelanggan FTTH Baru Gagal Online (Strict OMCI)".into(),
+        level: "Medium (L2)".into(),
+        summary: "Otorisasi ONU-Sub1 di OLT-POP1 menggunakan FTTH Optical Lab atau OLT CLI (ont add) dengan profil kecepatan >= 100 Mbps.".into(),
+        guide_steps: vec![
+            "1. Buka FTTH Optical Lab atau Console OLT-POP1 dan jalankan 'display ont autofind all' untuk melihat Serial Number ONU-Sub1.".into(),
+            "2. Otorisasi ONU-Sub1 lewat tombol Authorize di FTTH Optical Lab atau CLI 'ont add <SN> rate 100'.".into(),
+            "3. Uji ping & kecepatan dari PC-Home ke BNG-Core (100.64.10.1).".into(),
+        ],
+        hints: vec![
+            "Sinyal optik Rx ONU-Sub1 sehat (-9 s/d -15 dBm), bukan fiber cut! Cek status AUTH di FTTH Optical Lab atau 'show onu'.".into(),
+            "OLT-POP1 menggunakan mode Strict OMCI sehingga ONU-Sub1 masih berstatus Unregistered.".into(),
+            "Klik Authorize ONU pada FTTH Optical Lab (atau jalankan 'ont add <SN> rate 100' di CLI OLT-POP1) dengan rate >= 50 Mbps.".into(),
+        ],
+        checks: vec![
+            LabCheckSpec {
+                id: "inc306-c1".into(),
+                title: "ONU-Sub1 Online & terotorisasi di OLT-POP1".into(),
+                kind: CheckKind::PonOnuOnline { onu: "ONU-Sub1".into() },
+            },
+            LabCheckSpec {
+                id: "inc306-c2".into(),
+                title: "PC-Home dapat ping BNG-Core (100.64.10.1)".into(),
+                kind: CheckKind::PingReachable { from: "PC-Home".into(), to: "BNG-Core".into() },
+            },
+            LabCheckSpec {
+                id: "inc306-c3".into(),
+                title: "Throughput PC-Home -> BNG-Core minimal 50 Mbps".into(),
+                kind: CheckKind::MinThroughputMbps {
+                    from: "PC-Home".into(),
+                    to: "BNG-Core".into(),
+                    min_mbps: 50.0,
+                },
+            },
+        ],
+        faults_count: 1,
+    });
+    lab.ticket = Some(TicketMetadata {
+        ticket_id: "INC-306".into(),
+        catalog_id: "inc-306-gpon-onu-auth".into(),
+        priority: TicketPriority::P2High,
+        department: "ISP Access (FTTH GPON)".into(),
+        requester_name: "Hendra".into(),
+        requester_role: "Field Technician".into(),
+        symptom_tag: "ONU Unregistered / No Data".into(),
+        user_complaint: "Modem ONU-Sub1 sudah dipasang di rumah pelanggan, lampu PON nyala tapi tidak dapat akses ke BNG-Core (paket 100 Mbps).".into(),
+        constraints: vec![
+            "Tetap pertahankan mode Strict OMCI pada OLT-POP1 — otorisasi ONU melalui provisioning table.".into(),
+        ],
+        sla_minutes: 20,
+        recommended_tools: vec!["FTTH Optical Lab".into(), "Console CLI (OLT)".into(), "Traffic Gen (iperf3)".into(), "Ping".into()],
+        root_cause_options: vec![
+            "ONU-Sub1 belum terdaftar/terotorisasi pada OLT-POP1 yang menjalankan kebijakan Strict OMCI".into(),
+            "Kabel feeder fiber optik antara OLT-POP1 dan SPL-ODP1 putus (LOS)".into(),
+            "Adaptor listrik ONU-Sub1 dalam keadaan mati (Dying Gasp)".into(),
+        ],
+        correct_root_cause_idx: 0,
+        resolved: false,
+        selected_root_cause_idx: None,
+        revealed_hints: 0,
+        elapsed_secs: 0.0,
+        verify_attempts: 0,
+        wrong_root_causes: 0,
+        final_score: None,
+    });
+
+    lab.start_all();
+    lab
+}
+
+/// L06: Healthy Enterprise Multi-AS BGP + DMZ Firewall & Internal DNS Blueprint.
+fn build_l06_bgp_dmz_dns() -> Lab {
+    let mut lab = build_inc_304_bgp_multi_as(true);
+    lab.id = "l06-bgp-dmz-dns".into();
+    lab.name = "L06 · Enterprise BGP + DMZ Firewall & DNS".into();
+    lab.description = "Blueprint bersih eBGP 3-AS (65001 <-> 65100 <-> 65002) dilengkapi Firewall DMZ & Internal DNS".into();
+    lab.origin = LabOriginKind::Learning;
+    lab.ticket = None;
+    if let Some(srv) = lab.node_by_name("SRV-Branch").map(|n| n.id) {
+        if let Some(n) = lab.node_mut(srv) {
+            n.dns_enabled = true;
+            n.dns_records = vec![DnsRecord {
+                hostname: "app.branch.local".into(),
+                ip: "10.20.0.50".into(),
+                record_type: "A".into(),
+            }];
+        }
+    }
+    if let Some(c) = &mut lab.course {
+        c.catalog_id = "l06-bgp-dmz-dns".into();
+        c.code = "L06".into();
+        c.title = "Enterprise Multi-AS BGP + DMZ Firewall & DNS Lab".into();
+        c.faults_count = 0;
+        c.checks.push(LabCheckSpec {
+            id: "l06-dns".into(),
+            title: "PC-HQ dapat me-resolve app.branch.local -> 10.20.0.50".into(),
+            kind: CheckKind::DnsResolves {
+                from: "PC-HQ".into(),
+                query: "app.branch.local".into(),
+                expected_ip: "10.20.0.50".into(),
+            },
+        });
+    }
+    lab
+}
+
+/// L07: Healthy Proxmox VE Hypervisor + VLAN Bridges & VM/LXC Blueprint.
+fn build_l07_proxmox_cluster() -> Lab {
+    let mut lab = build_inc_305_proxmox_vlan_vm(true);
+    lab.id = "l07-proxmox-cluster".into();
+    lab.name = "L07 · Proxmox VE Hypervisor & VM/LXC Lab".into();
+    lab.description = "Blueprint bersih Proxmox VE 8.3 dengan vmbr0/vmbr1, KVM VM 100 & LXC 101 aktif".into();
+    lab.origin = LabOriginKind::Learning;
+    lab.ticket = None;
+    if let Some(pve_id) = lab.node_by_name("PVE-Node1").map(|n| n.id) {
+        if let Some(p) = lab.node_mut(pve_id) {
+            p.proxmox.bridges.push(ProxmoxBridge {
+                name: "vmbr1".into(),
+                bridge_ports: "eno2".into(),
+                vlan_aware: true,
+                ip_cidr: Some("10.20.20.10/24".into()),
+                gateway: None,
+                comment: "DMZ / Tenant VLAN Bridge".into(),
+            });
+        }
+    }
+    if let Some(c) = &mut lab.course {
+        c.catalog_id = "l07-proxmox-cluster".into();
+        c.code = "L07".into();
+        c.title = "Proxmox VE Hypervisor + VLAN Bridges & VM/LXC Lab".into();
+        c.faults_count = 0;
+    }
+    lab
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2115,6 +2886,10 @@ mod tests {
             "d02-ospf-mismatch",
             "inc-301-branch-failover",
             "inc-302-ftth-los",
+            "inc-303-dmz-acl-dns",
+            "inc-304-bgp-multi-as",
+            "inc-305-proxmox-vlan-vm",
+            "inc-306-gpon-onu-auth",
         ];
 
         for id in ticket_ids {
@@ -2149,11 +2924,19 @@ mod tests {
 
     #[test]
     fn multi_floor_blueprint_is_healthy_out_of_the_box() {
-        let lab = try_build_catalog_lab("tpl-3floor-office", false).expect("tpl-3floor-office");
-        assert_eq!(lab.floor_count(), 3);
-        let res = evaluate_lab_checks(&lab);
-        assert!(!res.is_empty());
-        assert!(res.iter().all(|r| r.passed), "blueprint checks failed: {res:?}");
+        for bp_id in ["tpl-3floor-office", "l06-bgp-dmz-dns", "l07-proxmox-cluster"] {
+            let lab = try_build_catalog_lab(bp_id, false)
+                .unwrap_or_else(|| panic!("missing blueprint {bp_id}"));
+            if bp_id == "tpl-3floor-office" {
+                assert_eq!(lab.floor_count(), 3);
+            }
+            let res = evaluate_lab_checks(&lab);
+            assert!(!res.is_empty(), "blueprint {bp_id} should have checks");
+            assert!(
+                res.iter().all(|r| r.passed),
+                "blueprint {bp_id} checks failed: {res:?}"
+            );
+        }
     }
 
     #[test]

@@ -1291,7 +1291,7 @@ pub struct BgpRibEntry {
 }
 
 /// Transport protocol used by Packet Flow Debugger and ACL evaluation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PacketProto {
     Icmp,
     Tcp,
@@ -1719,10 +1719,16 @@ pub enum CheckKind {
     LinkUp { a: String, b: String },
     PingReachable { from: String, to: String },
     PingBlocked { from: String, to: String },
+    ServicePortReachable { from: String, to: String, proto: PacketProto, port: u16 },
+    ServicePortBlocked { from: String, to: String, proto: PacketProto, port: u16 },
     MinThroughputMbps { from: String, to: String, min_mbps: f32 },
     PonOnuOnline { onu: String },
     NatEnabled(String),
     OspfNeighbors { node: String, min_neighbors: usize },
+    BgpEstablished { node: String, min_sessions: usize },
+    DnsResolves { from: String, query: String, expected_ip: String },
+    ProxmoxGuestRunning { node: String, vmid: u32 },
+    ProxmoxGuestPing { node: String, vmid: u32, to: String },
     HasDefaultRoute(String),
     HasIpOnPort { node: String, port: String },
     NoAddressErrors,

@@ -10,7 +10,7 @@ use crate::domain::catalog_data::{
 };
 use crate::domain::model::{
     CheckKind, CheckResult, CourseMetadata, Lab, LabCheckSpec, LabMode, LabOriginKind, NodeKind,
-    TicketMetadata, TicketPriority,
+    PacketProto, TicketMetadata, TicketPriority,
 };
 #[cfg(test)]
 use crate::domain::model::{compute_ticket_score, ticket_score_grade};
@@ -418,10 +418,16 @@ fn write_text_atomic(path: &Path, content: &str) -> Result<(), String> {
 pub enum BuilderCheckType {
     PingReachable,
     PingBlocked,
+    ServicePortReachable,
+    ServicePortBlocked,
     NoAddressErrors,
     AllLinksUp,
     NodeRunning,
     OspfNeighbors,
+    BgpEstablished,
+    DnsResolves,
+    ProxmoxGuestRunning,
+    ProxmoxGuestPing,
     HasDefaultRoute,
     NatEnabled,
     MinThroughputMbps,
@@ -432,10 +438,16 @@ impl BuilderCheckType {
     pub const ALL: &'static [Self] = &[
         Self::PingReachable,
         Self::PingBlocked,
+        Self::ServicePortReachable,
+        Self::ServicePortBlocked,
         Self::NoAddressErrors,
         Self::AllLinksUp,
         Self::NodeRunning,
         Self::OspfNeighbors,
+        Self::BgpEstablished,
+        Self::DnsResolves,
+        Self::ProxmoxGuestRunning,
+        Self::ProxmoxGuestPing,
         Self::HasDefaultRoute,
         Self::NatEnabled,
         Self::MinThroughputMbps,
@@ -446,14 +458,20 @@ impl BuilderCheckType {
         match self {
             Self::PingReachable => "Ping Reachable (A -> B)",
             Self::PingBlocked => "Ping Blocked / Isolated (A -/-> B)",
+            Self::ServicePortReachable => "ACL Port Reachable (TCP/UDP)",
+            Self::ServicePortBlocked => "ACL Port Blocked (TCP/UDP)",
             Self::NoAddressErrors => "Zero IP / Subnet Conflicts",
             Self::AllLinksUp => "All Cables Plugged In (UP)",
             Self::NodeRunning => "Device Running",
             Self::OspfNeighbors => "OSPF Neighbors >= N",
+            Self::BgpEstablished => "BGP Established Sessions >= N",
+            Self::DnsResolves => "Internal DNS Resolves Hostname",
+            Self::ProxmoxGuestRunning => "Proxmox VM/LXC Guest Running",
+            Self::ProxmoxGuestPing => "Proxmox VM/LXC Guest Ping",
             Self::HasDefaultRoute => "Has Default Route (0.0.0.0/0)",
             Self::NatEnabled => "NAT Masquerade Enabled",
             Self::MinThroughputMbps => "Min Throughput >= Mbps",
-            Self::PonOnuOnline => "FTTH ONU Online",
+            Self::PonOnuOnline => "FTTH ONU Online & Authorized",
         }
     }
 }
@@ -465,21 +483,154 @@ pub struct BuilderCheckDraft {
     pub node_a: String,
     pub node_b: String,
     pub threshold: f32,
+    pub proto: PacketProto,
+    pub port: u16,
+    pub vmid: u32,
+    pub dns_query: String,
+    pub expected_ip: String,
 }
 
 impl BuilderCheckDraft {
+    pub fn new(title: String, check_type: BuilderCheckType, node_a: String, node_b: String) -> Self {
+        Self {
+            title,
+            check_type,
+            node_a,
+            node_b,
+            threshold: 1.0,
+            proto: PacketProto::Tcp,
+            port: 80,
+            vmid: 100,
+            dns_query: "portal.corp.local".to_string(),
+            expected_ip: String::new(),
+        }
+    }
+
+    pub fn from_spec(spec: &LabCheckSpec) -> Option<Self> {
+        let mut d = Self::new(spec.title.clone(), BuilderCheckType::NoAddressErrors, String::new(), String::new());
+        match &spec.kind {
+            CheckKind::PingReachable { from, to } => {
+                d.check_type = BuilderCheckType::PingReachable;
+                d.node_a = from.clone();
+                d.node_b = to.clone();
+            }
+            CheckKind::PingBlocked { from, to } => {
+                d.check_type = BuilderCheckType::PingBlocked;
+                d.node_a = from.clone();
+                d.node_b = to.clone();
+            }
+            CheckKind::ServicePortReachable { from, to, proto, port } => {
+                d.check_type = BuilderCheckType::ServicePortReachable;
+                d.node_a = from.clone();
+                d.node_b = to.clone();
+                d.proto = *proto;
+                d.port = *port;
+            }
+            CheckKind::ServicePortBlocked { from, to, proto, port } => {
+                d.check_type = BuilderCheckType::ServicePortBlocked;
+                d.node_a = from.clone();
+                d.node_b = to.clone();
+                d.proto = *proto;
+                d.port = *port;
+            }
+            CheckKind::NoAddressErrors => d.check_type = BuilderCheckType::NoAddressErrors,
+            CheckKind::AllLinksUp => d.check_type = BuilderCheckType::AllLinksUp,
+            CheckKind::NodeRunning(a) => {
+                d.check_type = BuilderCheckType::NodeRunning;
+                d.node_a = a.clone();
+            }
+            CheckKind::OspfNeighbors { node, min_neighbors } => {
+                d.check_type = BuilderCheckType::OspfNeighbors;
+                d.node_a = node.clone();
+                d.threshold = (*min_neighbors).max(1) as f32;
+            }
+            CheckKind::BgpEstablished { node, min_sessions } => {
+                d.check_type = BuilderCheckType::BgpEstablished;
+                d.node_a = node.clone();
+                d.threshold = (*min_sessions).max(1) as f32;
+            }
+            CheckKind::DnsResolves { from, query, expected_ip } => {
+                d.check_type = BuilderCheckType::DnsResolves;
+                d.node_a = from.clone();
+                d.dns_query = query.clone();
+                d.expected_ip = expected_ip.clone();
+            }
+            CheckKind::ProxmoxGuestRunning { node, vmid } => {
+                d.check_type = BuilderCheckType::ProxmoxGuestRunning;
+                d.node_a = node.clone();
+                d.vmid = *vmid;
+            }
+            CheckKind::ProxmoxGuestPing { node, vmid, to } => {
+                d.check_type = BuilderCheckType::ProxmoxGuestPing;
+                d.node_a = node.clone();
+                d.node_b = to.clone();
+                d.vmid = *vmid;
+            }
+            CheckKind::HasDefaultRoute(a) => {
+                d.check_type = BuilderCheckType::HasDefaultRoute;
+                d.node_a = a.clone();
+            }
+            CheckKind::NatEnabled(a) => {
+                d.check_type = BuilderCheckType::NatEnabled;
+                d.node_a = a.clone();
+            }
+            CheckKind::MinThroughputMbps { from, to, min_mbps } => {
+                d.check_type = BuilderCheckType::MinThroughputMbps;
+                d.node_a = from.clone();
+                d.node_b = to.clone();
+                d.threshold = *min_mbps;
+            }
+            CheckKind::PonOnuOnline { onu } => {
+                d.check_type = BuilderCheckType::PonOnuOnline;
+                d.node_a = onu.clone();
+            }
+            CheckKind::LinkUp { .. } | CheckKind::HasIpOnPort { .. } => return None,
+        }
+        Some(d)
+    }
+
     pub fn to_spec(&self, idx: usize) -> LabCheckSpec {
         let a = self.node_a.trim().to_string();
         let b = self.node_b.trim().to_string();
         let kind = match self.check_type {
             BuilderCheckType::PingReachable => CheckKind::PingReachable { from: a, to: b },
             BuilderCheckType::PingBlocked => CheckKind::PingBlocked { from: a, to: b },
+            BuilderCheckType::ServicePortReachable => CheckKind::ServicePortReachable {
+                from: a,
+                to: b,
+                proto: self.proto,
+                port: self.port.max(1),
+            },
+            BuilderCheckType::ServicePortBlocked => CheckKind::ServicePortBlocked {
+                from: a,
+                to: b,
+                proto: self.proto,
+                port: self.port.max(1),
+            },
             BuilderCheckType::NoAddressErrors => CheckKind::NoAddressErrors,
             BuilderCheckType::AllLinksUp => CheckKind::AllLinksUp,
             BuilderCheckType::NodeRunning => CheckKind::NodeRunning(a),
             BuilderCheckType::OspfNeighbors => CheckKind::OspfNeighbors {
                 node: a,
                 min_neighbors: (self.threshold.round() as usize).max(1),
+            },
+            BuilderCheckType::BgpEstablished => CheckKind::BgpEstablished {
+                node: a,
+                min_sessions: (self.threshold.round() as usize).max(1),
+            },
+            BuilderCheckType::DnsResolves => CheckKind::DnsResolves {
+                from: a,
+                query: self.dns_query.trim().to_string(),
+                expected_ip: self.expected_ip.trim().to_string(),
+            },
+            BuilderCheckType::ProxmoxGuestRunning => CheckKind::ProxmoxGuestRunning {
+                node: a,
+                vmid: self.vmid.max(100),
+            },
+            BuilderCheckType::ProxmoxGuestPing => CheckKind::ProxmoxGuestPing {
+                node: a,
+                vmid: self.vmid.max(100),
+                to: b,
             },
             BuilderCheckType::HasDefaultRoute => CheckKind::HasDefaultRoute(a),
             BuilderCheckType::NatEnabled => CheckKind::NatEnabled(a),
@@ -602,41 +753,48 @@ impl TicketBuilderState {
             for (i, h) in course.hints.iter().take(3).enumerate() {
                 self.hints[i] = h.clone();
             }
+            self.checks = course
+                .checks
+                .iter()
+                .filter_map(BuilderCheckDraft::from_spec)
+                .collect();
         }
-        // Seed one smart default check using the first two endpoints (or nodes) in the lab
-        let endpoints: Vec<String> = lab
-            .nodes
-            .iter()
-            .filter(|n| n.kind.is_endpoint())
-            .map(|n| n.name.clone())
-            .collect();
-        let all_names: Vec<String> = lab.nodes.iter().map(|n| n.name.clone()).collect();
-        let a = endpoints
-            .first()
-            .or_else(|| all_names.first())
-            .cloned()
-            .unwrap_or_else(|| "PC1".to_string());
-        let b = endpoints
-            .get(1)
-            .or_else(|| all_names.get(1))
-            .cloned()
-            .unwrap_or_else(|| "SRV1".to_string());
-        self.checks = vec![
-            BuilderCheckDraft {
-                title: "Zero IP/subnet addressing errors".to_string(),
-                check_type: BuilderCheckType::NoAddressErrors,
-                node_a: a.clone(),
-                node_b: b.clone(),
-                threshold: 1.0,
-            },
-            BuilderCheckDraft {
-                title: format!("{a} dapat ping {b}"),
-                check_type: BuilderCheckType::PingReachable,
-                node_a: a,
-                node_b: b,
-                threshold: 40.0,
-            },
-        ];
+        if self.checks.is_empty() {
+            // Seed smart default checks using the first two endpoints (or nodes) in the lab
+            let endpoints: Vec<String> = lab
+                .nodes
+                .iter()
+                .filter(|n| n.kind.is_endpoint())
+                .map(|n| n.name.clone())
+                .collect();
+            let all_names: Vec<String> = lab.nodes.iter().map(|n| n.name.clone()).collect();
+            let a = endpoints
+                .first()
+                .or_else(|| all_names.first())
+                .cloned()
+                .unwrap_or_else(|| "PC1".to_string());
+            let b = endpoints
+                .get(1)
+                .or_else(|| all_names.get(1))
+                .cloned()
+                .unwrap_or_else(|| "SRV1".to_string());
+            let mut ping_chk = BuilderCheckDraft::new(
+                format!("{a} dapat ping {b}"),
+                BuilderCheckType::PingReachable,
+                a.clone(),
+                b.clone(),
+            );
+            ping_chk.threshold = 40.0;
+            self.checks = vec![
+                BuilderCheckDraft::new(
+                    "Zero IP/subnet addressing errors".to_string(),
+                    BuilderCheckType::NoAddressErrors,
+                    a,
+                    b,
+                ),
+                ping_chk,
+            ];
+        }
     }
 
     pub fn build_entry(&self, base_lab: &Lab) -> Result<ExternalCatalogEntry, String> {
@@ -1014,13 +1172,14 @@ pub fn render_ticket_builder_modal(
                             if subtle_button(ui, p, "+ Add Check", false).clicked() {
                                 let a = node_names.first().cloned().unwrap_or_else(|| "PC1".into());
                                 let b = node_names.get(1).cloned().unwrap_or_else(|| "SRV1".into());
-                                state.checks.push(BuilderCheckDraft {
-                                    title: format!("{a} can reach {b}"),
-                                    check_type: BuilderCheckType::PingReachable,
-                                    node_a: a,
-                                    node_b: b,
-                                    threshold: 40.0,
-                                });
+                                let mut draft = BuilderCheckDraft::new(
+                                    format!("{a} can reach {b}"),
+                                    BuilderCheckType::PingReachable,
+                                    a,
+                                    b,
+                                );
+                                draft.threshold = 40.0;
+                                state.checks.push(draft);
                             }
                             if subtle_button(ui, p, "Test Checks Now", false).clicked() {
                                 if let Ok(preview_entry) = state.build_entry(lab) {
@@ -1068,39 +1227,97 @@ pub fn render_ticket_builder_modal(
                                     chk.check_type,
                                     BuilderCheckType::PingReachable
                                         | BuilderCheckType::PingBlocked
+                                        | BuilderCheckType::ServicePortReachable
+                                        | BuilderCheckType::ServicePortBlocked
+                                        | BuilderCheckType::ProxmoxGuestPing
                                         | BuilderCheckType::MinThroughputMbps
                                 );
                                 let needs_thr = matches!(
                                     chk.check_type,
-                                    BuilderCheckType::OspfNeighbors | BuilderCheckType::MinThroughputMbps
+                                    BuilderCheckType::OspfNeighbors
+                                        | BuilderCheckType::BgpEstablished
+                                        | BuilderCheckType::MinThroughputMbps
+                                );
+                                let needs_port = matches!(
+                                    chk.check_type,
+                                    BuilderCheckType::ServicePortReachable
+                                        | BuilderCheckType::ServicePortBlocked
+                                );
+                                let needs_dns = chk.check_type == BuilderCheckType::DnsResolves;
+                                let needs_vmid = matches!(
+                                    chk.check_type,
+                                    BuilderCheckType::ProxmoxGuestRunning
+                                        | BuilderCheckType::ProxmoxGuestPing
                                 );
                                 if needs_a {
                                     ui.horizontal_wrapped(|ui| {
-                                        ui.label("Node A:");
+                                        let a_lbl = match chk.check_type {
+                                            BuilderCheckType::ProxmoxGuestRunning
+                                            | BuilderCheckType::ProxmoxGuestPing => "Proxmox Host:",
+                                            BuilderCheckType::PonOnuOnline => "ONU:",
+                                            BuilderCheckType::BgpEstablished
+                                            | BuilderCheckType::OspfNeighbors => "Router:",
+                                            _ => "Node A:",
+                                        };
+                                        ui.label(a_lbl);
                                         egui::ComboBox::from_id_salt(("tb_na", idx))
                                             .selected_text(&chk.node_a)
-                                            .width(140.0)
+                                            .width(130.0)
                                             .show_ui(ui, |ui| {
                                                 for nm in &node_names {
                                                     ui.selectable_value(&mut chk.node_a, nm.clone(), nm);
                                                 }
                                             });
+                                        if needs_vmid {
+                                            ui.label("VMID:");
+                                            ui.add(egui::DragValue::new(&mut chk.vmid).range(100..=999999));
+                                        }
                                         if needs_b {
-                                            ui.label("Node B:");
+                                            let b_lbl = if chk.check_type == BuilderCheckType::ProxmoxGuestPing {
+                                                "Target:"
+                                            } else {
+                                                "Node B:"
+                                            };
+                                            ui.label(b_lbl);
                                             egui::ComboBox::from_id_salt(("tb_nb", idx))
                                                 .selected_text(&chk.node_b)
-                                                .width(140.0)
+                                                .width(130.0)
                                                 .show_ui(ui, |ui| {
                                                     for nm in &node_names {
                                                         ui.selectable_value(&mut chk.node_b, nm.clone(), nm);
                                                     }
                                                 });
                                         }
+                                        if needs_port {
+                                            egui::ComboBox::from_id_salt(("tb_proto", idx))
+                                                .selected_text(chk.proto.label())
+                                                .width(66.0)
+                                                .show_ui(ui, |ui| {
+                                                    ui.selectable_value(&mut chk.proto, PacketProto::Tcp, "TCP");
+                                                    ui.selectable_value(&mut chk.proto, PacketProto::Udp, "UDP");
+                                                });
+                                            ui.label("Port:");
+                                            ui.add(egui::DragValue::new(&mut chk.port).range(1..=65535));
+                                        }
+                                        if needs_dns {
+                                            ui.label("Query:");
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut chk.dns_query)
+                                                    .desired_width(140.0)
+                                                    .hint_text("portal.corp.local"),
+                                            );
+                                            ui.label("Expected IP:");
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut chk.expected_ip)
+                                                    .desired_width(110.0)
+                                                    .hint_text("10.50.2.10"),
+                                            );
+                                        }
                                         if needs_thr {
-                                            let lbl = if chk.check_type == BuilderCheckType::OspfNeighbors {
-                                                "Min Neighbors:"
-                                            } else {
-                                                "Min Mbps:"
+                                            let lbl = match chk.check_type {
+                                                BuilderCheckType::OspfNeighbors => "Min Neighbors:",
+                                                BuilderCheckType::BgpEstablished => "Min Sessions:",
+                                                _ => "Min Mbps:",
                                             };
                                             ui.label(lbl);
                                             ui.add(egui::DragValue::new(&mut chk.threshold).range(1.0..=1000.0));
@@ -1327,5 +1544,33 @@ mod tests {
         // 100 - 15 (SLA) - 16 (2 hints) - 10 (1 wrong rc) - 4 (2 extra verifies) = 55
         assert_eq!(breached_with_hints, 55);
         assert_eq!(ticket_score_grade(breached_with_hints), "C");
+    }
+
+    #[test]
+    fn builder_check_draft_roundtrips_all_new_check_kinds_through_yaml() {
+        let mut drafts = [
+            BuilderCheckDraft::new("HTTP OK".into(), BuilderCheckType::ServicePortReachable, "PC1".into(), "SRV1".into()),
+            BuilderCheckDraft::new("SSH Denied".into(), BuilderCheckType::ServicePortBlocked, "PC1".into(), "SRV1".into()),
+            BuilderCheckDraft::new("BGP Up".into(), BuilderCheckType::BgpEstablished, "R-ISP".into(), String::new()),
+            BuilderCheckDraft::new("DNS OK".into(), BuilderCheckType::DnsResolves, "PC1".into(), String::new()),
+            BuilderCheckDraft::new("VM Running".into(), BuilderCheckType::ProxmoxGuestRunning, "PVE1".into(), String::new()),
+            BuilderCheckDraft::new("VM Ping".into(), BuilderCheckType::ProxmoxGuestPing, "PVE1".into(), "PC1".into()),
+        ];
+        drafts[0].port = 443;
+        drafts[1].port = 22;
+        drafts[2].threshold = 2.0;
+        drafts[3].dns_query = "portal.corp.local".into();
+        drafts[3].expected_ip = "10.50.2.10".into();
+        drafts[4].vmid = 100;
+        drafts[5].vmid = 101;
+
+        for (i, d) in drafts.iter().enumerate() {
+            let spec = d.to_spec(i);
+            let yaml = serde_yaml::to_string(&spec).expect("serialize CheckKind YAML");
+            let parsed: LabCheckSpec = serde_yaml::from_str(&yaml).expect("deserialize CheckKind YAML");
+            let back = BuilderCheckDraft::from_spec(&parsed).expect("from_spec roundtrip");
+            assert_eq!(back.check_type, d.check_type);
+            assert_eq!(back.node_a, d.node_a);
+        }
     }
 }

@@ -451,6 +451,56 @@ pub fn evaluate_lab_checks(lab: &Lab) -> Vec<CheckResult> {
                 }
                 None => (false, format!("Source node {from} not found")),
             },
+            CheckKind::ServicePortReachable { from, to, proto, port } => match lab.node_by_name(from) {
+                Some(src) => {
+                    let target = lab
+                        .node_by_name(to)
+                        .and_then(|d| {
+                            if d.kind == NodeKind::Internet {
+                                Some("8.8.8.8".to_string())
+                            } else {
+                                d.first_ip()
+                            }
+                        })
+                        .unwrap_or_else(|| to.clone());
+                    let report = trace_packet_flow(lab, src.id, &target, *proto, Some(*port));
+                    let ok = report.delivered && report.reverse_ok;
+                    (
+                        ok,
+                        if ok {
+                            format!("{from} -> {to} ({}/{port}) OK ({:.1} ms)", proto.label(), report.total_rtt_ms)
+                        } else {
+                            format!("{from} -> {to} ({}/{port}) failed: {}", proto.label(), report.verdict_detail)
+                        },
+                    )
+                }
+                None => (false, format!("Source node {from} not found")),
+            },
+            CheckKind::ServicePortBlocked { from, to, proto, port } => match lab.node_by_name(from) {
+                Some(src) => {
+                    let target = lab
+                        .node_by_name(to)
+                        .and_then(|d| {
+                            if d.kind == NodeKind::Internet {
+                                Some("8.8.8.8".to_string())
+                            } else {
+                                d.first_ip()
+                            }
+                        })
+                        .unwrap_or_else(|| to.clone());
+                    let report = trace_packet_flow(lab, src.id, &target, *proto, Some(*port));
+                    let blocked = !(report.delivered && report.reverse_ok);
+                    (
+                        blocked,
+                        if blocked {
+                            format!("{from} -> {to} ({}/{port}) properly blocked ({})", proto.label(), report.verdict_detail)
+                        } else {
+                            format!("SECURITY LEAK: {from} can still reach {to} on {}/{port}!", proto.label())
+                        },
+                    )
+                }
+                None => (false, format!("Source node {from} not found")),
+            },
             CheckKind::MinThroughputMbps { from, to, min_mbps } => {
                 match (lab.node_by_name(from), lab.node_by_name(to)) {
                     (Some(src), Some(dst)) => {
@@ -491,7 +541,7 @@ pub fn evaluate_lab_checks(lab: &Lab) -> Vec<CheckResult> {
                     .get_or_insert_with(|| crate::ui::pro_tools::compute_pon_paths_for_lab(lab, 1490));
                 match paths.iter().find(|p| p.onu_name.eq_ignore_ascii_case(onu)) {
                     Some(path) => {
-                        let ok = path.state_label.starts_with("Online");
+                        let ok = path.data_plane_up;
                         let rx_txt = path
                             .onu_rx_dbm
                             .map(|v| format!("{v:.1} dBm"))
@@ -528,6 +578,81 @@ pub fn evaluate_lab_checks(lab: &Lab) -> Vec<CheckResult> {
                     )
                 }
                 None => (false, format!("Node {node} not found")),
+            },
+            CheckKind::BgpEstablished { node, min_sessions } => match lab.node_by_name(node) {
+                Some(n) => {
+                    let count = summary
+                        .bgp_sessions
+                        .iter()
+                        .filter(|s| s.local_node == n.id && s.established)
+                        .count();
+                    (
+                        count >= *min_sessions,
+                        format!("{node} has {count} Established BGP session(s) (need {min_sessions})"),
+                    )
+                }
+                None => (false, format!("Node {node} not found")),
+            },
+            CheckKind::DnsResolves { from, query, expected_ip } => match lab.node_by_name(from) {
+                Some(src) => {
+                    let res = resolve_dns_for_node(lab, &summary, src.id, query);
+                    let exp = expected_ip.trim();
+                    match res.resolved_ip {
+                        Some(ip) if exp.is_empty() || ip == exp => (
+                            true,
+                            format!(
+                                "{from} resolved '{query}' -> {ip} via {}",
+                                res.server_name.as_deref().unwrap_or("DNS")
+                            ),
+                        ),
+                        Some(ip) => (
+                            false,
+                            format!("{from} resolved '{query}' -> {ip}, expected {exp}"),
+                        ),
+                        None => (
+                            false,
+                            format!(
+                                "{from} failed resolving '{query}': {}",
+                                res.error.unwrap_or_else(|| "NXDOMAIN / unreachable".to_string())
+                            ),
+                        ),
+                    }
+                }
+                None => (false, format!("Source node {from} not found")),
+            },
+            CheckKind::ProxmoxGuestRunning { node, vmid } => match lab.node_by_name(node) {
+                Some(n) if n.kind == NodeKind::Proxmox => {
+                    if n.state != NodeState::Running {
+                        (false, format!("Proxmox host {node} is powered off"))
+                    } else if let Some(g) = n.proxmox.guests.iter().find(|g| g.vmid == *vmid) {
+                        (
+                            g.running,
+                            if g.running {
+                                format!("{node} / {} {vmid} ({}) is running", g.kind.short_badge(), g.name)
+                            } else {
+                                format!("{node} / {} {vmid} ({}) is stopped", g.kind.short_badge(), g.name)
+                            },
+                        )
+                    } else {
+                        (false, format!("Guest VMID {vmid} not found on {node}"))
+                    }
+                }
+                Some(_) => (false, format!("{node} is not a Proxmox VE hypervisor")),
+                None => (false, format!("Proxmox host {node} not found")),
+            },
+            CheckKind::ProxmoxGuestPing { node, vmid, to } => match lab.node_by_name(node) {
+                Some(n) if n.kind == NodeKind::Proxmox => {
+                    match simulate_proxmox_guest_ping(lab, n.id, *vmid, to) {
+                        Ok(res) if res.success => (
+                            true,
+                            format!("{node} VMID {vmid} -> {to} OK ({:.1} ms)", res.avg_rtt_ms),
+                        ),
+                        Ok(_) => (false, format!("{node} VMID {vmid} cannot reach {to}")),
+                        Err(e) => (false, format!("{node} VMID {vmid} ping failed: {e}")),
+                    }
+                }
+                Some(_) => (false, format!("{node} is not a Proxmox VE hypervisor")),
+                None => (false, format!("Proxmox host {node} not found")),
             },
             CheckKind::HasDefaultRoute(node) => match lab.node_by_name(node) {
                 Some(n) => {
