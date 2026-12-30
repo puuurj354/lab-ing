@@ -318,6 +318,9 @@ pub struct CustomImageInputState {
     pub kind: NodeKind,
     pub docker_pull_ref: String,
     pub tab: ImagesTab,
+    pub blank_disk_name: String,
+    pub blank_disk_size_gb: u32,
+    pub blank_disk_kind: NodeKind,
 }
 
 impl Default for CustomImageInputState {
@@ -327,6 +330,9 @@ impl Default for CustomImageInputState {
             kind: NodeKind::Router,
             docker_pull_ref: String::new(),
             tab: ImagesTab::VmDisks,
+            blank_disk_name: "proxmox-ve-32g".to_string(),
+            blank_disk_size_gb: 32,
+            blank_disk_kind: NodeKind::Server,
         }
     }
 }
@@ -1936,7 +1942,7 @@ pub fn render_images_page(
                     ui,
                     p,
                     "Add VM Disk Image (.qcow2 / .img)",
-                    Some("Register a local RouterOS, OpenWrt, Ubuntu, or Firewall disk image from your computer."),
+                    Some("Register a ready-to-boot .qcow2 / .img / .vmdk disk. For installer .iso files, create a Blank .qcow2 below and attach the .iso in the node's Installer ISO field."),
                     |_| {},
                     |ui| {
                         ui.horizontal_wrapped(|ui| {
@@ -2011,13 +2017,14 @@ pub fn render_images_page(
 
                 ui.add_space(SP_M);
 
+                let img_count = qemu.host.images.len();
                 page_section_card(
                     ui,
                     p,
                     "Installed VM Disk Images",
                     Some("Images available immediately when adding Real QEMU nodes on the canvas."),
                     |ui| {
-                        soft_badge(ui, p, &format!("{} image(s)", qemu.host.images.len()), p.violet);
+                        soft_badge(ui, p, &format!("{img_count} image(s)"), p.violet);
                     },
                     |ui| {
                         if qemu.host.images.is_empty() {
@@ -2028,6 +2035,7 @@ pub fn render_images_page(
                                 "Use 'Browse...' above to add a .qcow2 or .img disk image (RouterOS CHR, OpenWrt, Ubuntu, etc.).",
                             );
                         } else {
+                            let mut remove_req: Option<(String, bool)> = None;
                             egui::Grid::new("qemu_real_images_tbl")
                                 .striped(true)
                                 .spacing([18.0, 8.0])
@@ -2035,7 +2043,7 @@ pub fn render_images_page(
                                     table_header_row(
                                         ui,
                                         p,
-                                        &["Icon", "Image", "Category", "Included Tools", "Default Specs", "Size"],
+                                        &["Icon", "Image", "Category", "Included Tools", "Default Specs", "Size", "Action"],
                                     );
                                     for img in &qemu.host.images {
                                         let (r, _) = ui.allocate_exact_size(egui::vec2(36.0, 26.0), egui::Sense::hover());
@@ -2059,9 +2067,32 @@ pub fn render_images_page(
                                                 .color(p.fg_dim),
                                         );
                                         ui.label(RichText::new(format!("{} MB", img.size_mb)).monospace().size(11.5));
+                                        if qemu.host.is_managed_local_image(&img.path) {
+                                            if action_button(ui, p, "Delete", BtnKind::Danger, false)
+                                                .on_hover_text("Delete this .qcow2 file from ~/.local/share/lab-ing/images/")
+                                                .clicked()
+                                            {
+                                                remove_req = Some((img.id.clone(), true));
+                                            }
+                                        } else if qemu.host.can_remove_image(img) {
+                                            if action_button(ui, p, "Remove", BtnKind::Ghost, false)
+                                                .on_hover_text("Remove from list (keeps original file on disk)")
+                                                .clicked()
+                                            {
+                                                remove_req = Some((img.id.clone(), false));
+                                            }
+                                        } else {
+                                            ui.label(RichText::new("Host lib").size(11.0).color(p.fg_dim));
+                                        }
                                         ui.end_row();
                                     }
                                 });
+                            if let Some((img_id, del_file)) = remove_req {
+                                match qemu.host.remove_image(&img_id, del_file) {
+                                    Ok(msg) => *toast = Some(msg),
+                                    Err(err) => *toast = Some(err),
+                                }
+                            }
                         }
                     },
                 );
@@ -2070,11 +2101,74 @@ pub fn render_images_page(
                 page_section_card(
                     ui,
                     p,
+                    "Create Blank Disk (.qcow2)",
+                    Some("Create a thin-provisioned empty disk (starts ~200 KB on host) for fresh ISO installations like Proxmox VE, VyOS, OPNsense, or Alpine."),
+                    |_| {},
+                    |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Name:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut custom_img.blank_disk_name)
+                                    .hint_text("e.g. proxmox-ve-32g")
+                                    .desired_width(175.0),
+                            );
+                            ui.label("Size (GB):");
+                            ui.add(egui::DragValue::new(&mut custom_img.blank_disk_size_gb).range(1..=512));
+                            for (lbl, sz) in [("8G", 8u32), ("16G", 16), ("32G Proxmox", 32), ("64G", 64)] {
+                                if subtle_button(ui, p, lbl, custom_img.blank_disk_size_gb == sz).clicked() {
+                                    custom_img.blank_disk_size_gb = sz;
+                                    if sz == 32 && custom_img.blank_disk_name.trim().is_empty() {
+                                        custom_img.blank_disk_name = "proxmox-ve-32g".to_string();
+                                        custom_img.blank_disk_kind = NodeKind::Server;
+                                    }
+                                }
+                            }
+                            egui::ComboBox::from_id_salt("blank_disk_kind")
+                                .selected_text(custom_img.blank_disk_kind.label())
+                                .show_ui(ui, |ui| {
+                                    for &k in &[
+                                        NodeKind::Server,
+                                        NodeKind::Router,
+                                        NodeKind::Switch,
+                                        NodeKind::Firewall,
+                                        NodeKind::Pc,
+                                        NodeKind::Nas,
+                                    ] {
+                                        ui.selectable_value(&mut custom_img.blank_disk_kind, k, k.label());
+                                    }
+                                });
+                            if primary_button(ui, p, "+ Create Blank .qcow2").clicked() {
+                                match qemu.host.create_blank_qcow2(
+                                    &custom_img.blank_disk_name,
+                                    custom_img.blank_disk_size_gb,
+                                    custom_img.blank_disk_kind,
+                                ) {
+                                    Ok(added) => {
+                                        *toast = Some(format!(
+                                            "Created {} GB blank disk '{}' ({})",
+                                            custom_img.blank_disk_size_gb,
+                                            added.label,
+                                            added.kind.label()
+                                        ));
+                                        custom_img.blank_disk_name.clear();
+                                    }
+                                    Err(e) => *toast = Some(e),
+                                }
+                            }
+                        });
+                    },
+                );
+
+                ui.add_space(SP_M);
+                page_section_card(
+                    ui,
+                    p,
                     "Free Network OS Downloads (QEMU / ISO)",
-                    Some("Official legal download pages for popular router, switch, and server appliances. Register downloaded .qcow2 / .vmdk / .iso files above."),
+                    Some("Official download pages. Register .qcow2/.img/.vmdk disks above; attach .iso installers in Add Device or Inspector → Hardware / Engine → Installer ISO."),
                     |_| {},
                     |ui| {
                         let links: &[(&str, &str, &str)] = &[
+                            ("Proxmox VE ISO (Free Hypervisor)", "Full Debian KVM/LXC hypervisor with HTTPS :8006 Web UI (install to 32G blank .qcow2)", "https://www.proxmox.com/en/downloads/proxmox-virtual-environment/iso"),
                             ("VyOS Rolling (Free ISO/QEMU)", "JunOS-style BGP/OSPF/WireGuard router (~450 MB, no account)", "https://github.com/vyos/vyos-rolling-nightly-builds/releases"),
                             ("Alpine Linux Virtual (Free, ~60 MB)", "Ultra-lightweight router/server — ideal for FRRouting ('apk add frr')", "https://alpinelinux.org/downloads/"),
                             ("Arista vEOS / cEOS (Free Account)", "Enterprise EOS switch (vEOS QEMU needs Aboot ISO; cEOS uses Docker .tar)", "https://www.arista.com/en/support/software-download"),
@@ -2295,6 +2389,22 @@ pub fn render_images_page(
                                         .monospace()
                                         .strong()
                                         .color(p.readable_accent(hypervisor_col)),
+                                );
+                                kv_row(
+                                    ui,
+                                    p,
+                                    "Nested KVM",
+                                    RichText::new(if qemu.host.nested_kvm_enabled {
+                                        "Enabled (Proxmox nested VMs ready)"
+                                    } else {
+                                        "Off (LXC works; enable kvm nested=1 for nested VMs)"
+                                    })
+                                    .size(11.5)
+                                    .color(if qemu.host.nested_kvm_enabled {
+                                        p.readable_accent(p.accent)
+                                    } else {
+                                        p.fg_muted
+                                    }),
                                 );
                                 kv_row(
                                     ui,
@@ -2908,7 +3018,7 @@ pub fn render_add_node_modal(
     ctx: &egui::Context,
     p: &ThemePalette,
     lab: &mut Lab,
-    qemu: &QemuRuntimeManager,
+    qemu: &mut QemuRuntimeManager,
     docker: &mut DockerRuntimeManager,
     modal: &mut AddNodeModalState,
     file_picker: &mut AsyncFilePicker,
@@ -2958,10 +3068,10 @@ pub fn render_add_node_modal(
     }
 
     // Category-matched QEMU disk images (Office devices can also reuse Linux Server images!)
-    let matching_imgs = if modal.kind.supports_real_vm_office() {
-        qemu.host.images_for_office_vm(modal.kind)
+    let matching_imgs: Vec<crate::qemu_engine::DiscoveredImage> = if modal.kind.supports_real_vm_office() {
+        qemu.host.images_for_office_vm(modal.kind).into_iter().cloned().collect()
     } else {
-        qemu.host.images_for_kind(modal.kind)
+        qemu.host.images_for_kind(modal.kind).into_iter().cloned().collect()
     };
     let is_docker_mode = is_real_vm && modal.kind.supports_docker() && modal.engine_mode == DeviceEngineMode::Docker;
     if modal.kind == NodeKind::Switch {
@@ -3365,7 +3475,17 @@ pub fn render_add_node_modal(
                                                 } else {
                                                     img.recommended_ports
                                                 };
-                                                if lower_lbl.contains("veos") || lower_lbl.contains("arista") {
+                                                if lower_lbl.contains("proxmox") || lower_lbl.contains("pve") {
+                                                    modal.qemu_mgmt_mode = QemuMgmtNicMode::Trailing;
+                                                    modal.qemu_nic_model = Some("virtio-net-pci".into());
+                                                    modal.qemu_disk_if = Some("virtio".into());
+                                                    modal.qemu_machine = Some("q35".into());
+                                                    modal.qemu_cpu_model = Some("host".into());
+                                                    modal.qemu_display = Some("vnc-std".into());
+                                                    modal.ram_mb = 4096;
+                                                    modal.cpus = 2;
+                                                    modal.ports = 4;
+                                                } else if lower_lbl.contains("veos") || lower_lbl.contains("arista") {
                                                     modal.qemu_mgmt_mode = QemuMgmtNicMode::Leading;
                                                     modal.qemu_nic_model = Some("e1000".into());
                                                     modal.qemu_disk_if = Some("ide".into());
@@ -3400,8 +3520,12 @@ pub fn render_add_node_modal(
                                     ],
                                     NodeKind::WifiAp => &[("OpenWrt…", "https://downloads.openwrt.org/")],
                                     NodeKind::Firewall => &[("OPNsense…", "https://opnsense.org/download/")],
-                                    NodeKind::Server
-                                    | NodeKind::Printer
+                                    NodeKind::Server => &[
+                                        ("Proxmox VE…", "https://www.proxmox.com/en/downloads/proxmox-virtual-environment/iso"),
+                                        ("Ubuntu Cloud…", "https://cloud-images.ubuntu.com/"),
+                                        ("Alpine…", "https://alpinelinux.org/downloads/"),
+                                    ],
+                                    NodeKind::Printer
                                     | NodeKind::Nas
                                     | NodeKind::IpCamera
                                     | NodeKind::IpPhone
@@ -3422,6 +3546,11 @@ pub fn render_add_node_modal(
                                     }
                                 }
                             });
+                            ui.label(
+                                RichText::new("Installing from an .iso? Create a Blank .qcow2 in Images → VM Disks, select it above, then attach the .iso in QEMU Hardware below.")
+                                    .size(10.5)
+                                    .color(p.fg_dim),
+                            );
                             if modal.kind.is_office_device() {
                                 let hint = match modal.kind {
                                     NodeKind::Printer => {

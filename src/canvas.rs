@@ -74,6 +74,7 @@ pub enum CanvasAction {
     ClearSwitchMacTable(u32),
     OpenRenameNode(u32),
     OpenEditEngine(u32),
+    ExportNodeDiskAsBase(u32),
     NodePowerToggle(u32),
     NodeGracefulShutdown(u32),
     NodeReboot(u32),

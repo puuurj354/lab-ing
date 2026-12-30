@@ -73,6 +73,7 @@ pub struct HostQemuInfo {
     pub qemu_img_bin: Option<PathBuf>,
     pub qemu_version: String,
     pub kvm_available: bool,
+    pub nested_kvm_enabled: bool,
     pub detected_terminal: Option<String>,
     pub detected_vnc_viewer: Option<String>,
     pub detected_shell: String,
@@ -99,6 +100,7 @@ impl HostQemuInfo {
             .write(true)
             .open("/dev/kvm")
             .is_ok();
+        let nested_kvm_enabled = kvm_available && detect_nested_kvm();
 
         let detected_terminal = detect_terminal_emulator();
         let detected_vnc_viewer = detect_vnc_viewer();
@@ -126,6 +128,7 @@ impl HostQemuInfo {
             qemu_img_bin,
             qemu_version,
             kvm_available,
+            nested_kvm_enabled,
             detected_terminal,
             detected_vnc_viewer,
             detected_shell,
@@ -140,6 +143,16 @@ impl HostQemuInfo {
         let path = PathBuf::from(path_str.trim());
         if !path.is_file() {
             return Err(format!("File not found: {}", path.display()));
+        }
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("iso"))
+        {
+            return Err(
+                "Installer .iso files are CD-ROMs, not VM hard disks. Create a Blank .qcow2 below and attach this .iso in the node's Installer ISO field."
+                    .to_string(),
+            );
         }
         let meta = fs::metadata(&path).map_err(|e| format!("Cannot read file: {e}"))?;
         let fname = path
@@ -186,6 +199,104 @@ impl HostQemuInfo {
             return Err(format!("Failed to persist custom image list: {err}"));
         }
         Ok(entry)
+    }
+
+    /// Creates a brand-new thin-provisioned `.qcow2` disk in `~/.local/share/lab-ing/images/`
+    /// using `qemu-img create -f qcow2` and immediately registers it for Real QEMU VMs (e.g. Proxmox VE / VyOS ISO install).
+    pub fn create_blank_qcow2(
+        &mut self,
+        raw_name: &str,
+        size_gb: u32,
+        kind: NodeKind,
+    ) -> Result<DiscoveredImage, String> {
+        let qemu_img_bin = self
+            .qemu_img_bin
+            .clone()
+            .ok_or_else(|| "qemu-img was not found on this machine.".to_string())?;
+        let trimmed = raw_name.trim().trim_end_matches(".qcow2").trim_end_matches(".QCOW2");
+        if trimmed.is_empty() {
+            return Err("Enter a disk filename (e.g. proxmox-ve-32g).".to_string());
+        }
+        let safe = sanitize_path_component(trimmed);
+        let gb = size_gb.clamp(1, 512);
+        let images_dir = self.data_dir.join("images");
+        fs::create_dir_all(&images_dir)
+            .map_err(|e| format!("Failed creating images directory: {e}"))?;
+        let target = images_dir.join(format!("{safe}.qcow2"));
+        if target.exists() {
+            return Err(format!(
+                "Disk '{}' already exists. Choose a different name.",
+                target.file_name().and_then(|s| s.to_str()).unwrap_or("disk.qcow2")
+            ));
+        }
+
+        let out = Command::new(&qemu_img_bin)
+            .args([
+                "create",
+                "-f",
+                "qcow2",
+                &target.to_string_lossy(),
+                &format!("{gb}G"),
+            ])
+            .output()
+            .map_err(|e| format!("Failed running qemu-img: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(format!("qemu-img create failed: {err}"));
+        }
+
+        let added = self.add_custom_image(&target.to_string_lossy(), kind)?;
+        Ok(added)
+    }
+
+    /// Returns true if `path` resides inside Lab-ing's own managed `~/.local/share/lab-ing/images/` directory.
+    pub fn is_managed_local_image(&self, path: &Path) -> bool {
+        path.starts_with(self.data_dir.join("images"))
+    }
+
+    /// Returns true if `img` can be removed from the catalog (everything except read-only `/var/lib/silab/images`).
+    pub fn can_remove_image(&self, img: &DiscoveredImage) -> bool {
+        img.source_note != "Host image library"
+    }
+
+    /// Removes a user-added or locally-created image from the catalog.
+    /// Only deletes the underlying file when `delete_local_file` is true AND the file lives inside
+    /// `~/.local/share/lab-ing/images/` — external uploaded files and `/var/lib/silab/images/` are never deleted.
+    pub fn remove_image(&mut self, id: &str, delete_local_file: bool) -> Result<String, String> {
+        let idx = self
+            .images
+            .iter()
+            .position(|i| i.id == id)
+            .ok_or_else(|| format!("Image '{id}' not found."))?;
+        if !self.can_remove_image(&self.images[idx]) {
+            return Err("Host image library (/var/lib/silab/images) entries are read-only.".to_string());
+        }
+        let removed = self.images.remove(idx);
+        if let Err(err) = save_persisted_custom_images(&self.data_dir, &self.images) {
+            self.images.insert(idx, removed);
+            return Err(format!("Failed updating custom image list: {err}"));
+        }
+        if delete_local_file && self.is_managed_local_image(&removed.path) {
+            if removed.path.is_file() {
+                if let Err(err) = fs::remove_file(&removed.path) {
+                    return Err(format!(
+                        "Removed from list, but failed deleting file {}: {err}",
+                        removed.path.display()
+                    ));
+                }
+            }
+            let fname = removed
+                .path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&removed.label);
+            Ok(format!("Deleted local disk '{fname}'."))
+        } else {
+            Ok(format!(
+                "Removed '{}' from list (original file kept on disk).",
+                removed.label
+            ))
+        }
     }
 
     /// Strict image filter: returns ONLY images relevant to `kind`.
@@ -259,7 +370,14 @@ pub fn infer_kind_from_filename(path: &Path) -> NodeKind {
         || lower.starts_with("ap")
     {
         NodeKind::WifiAp
-    } else if lower.contains("ubuntu") || lower.contains("debian") || lower.contains("alpine") || lower.contains("server") || lower.contains("centos") {
+    } else if lower.contains("proxmox")
+        || lower.contains("pve")
+        || lower.contains("ubuntu")
+        || lower.contains("debian")
+        || lower.contains("alpine")
+        || lower.contains("server")
+        || lower.contains("centos")
+    {
         NodeKind::Server
     } else if lower.contains("kali") || lower.contains("desktop") || lower.contains("win") || lower.contains("pc") {
         NodeKind::Pc
@@ -317,6 +435,38 @@ pub(crate) fn find_binary(name: &str, extras: &[&str]) -> Option<PathBuf> {
     None
 }
 
+fn detect_nested_kvm() -> bool {
+    for p in [
+        "/sys/module/kvm_intel/parameters/nested",
+        "/sys/module/kvm_amd/parameters/nested",
+    ] {
+        if let Ok(val) = fs::read_to_string(p) {
+            let t = val.trim();
+            if t.eq_ignore_ascii_case("y") || t == "1" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns true when `node` is configured as a Real QEMU Proxmox VE hypervisor VM.
+pub fn is_proxmox_node(node: &Node) -> bool {
+    if node.is_docker_node() || node.is_builtin_office() {
+        return false;
+    }
+    let hay = format!(
+        "{} {} {} {} {}",
+        node.name,
+        node.os_version,
+        node.vm_image_label.as_deref().unwrap_or(""),
+        node.vm_image_path.as_deref().unwrap_or(""),
+        node.qemu_iso_path.as_deref().unwrap_or("")
+    )
+    .to_ascii_lowercase();
+    hay.contains("proxmox") || hay.contains("pve-") || hay.contains("-pve") || hay.contains("/pve")
+}
+
 /// Returns per-image smart QEMU hardware defaults (NIC, Disk Bus, RAM, vCPU, Ports) based on filename + kind.
 pub fn default_hw_for_image(path: &Path, kind: NodeKind) -> (&'static str, &'static str, u32, u8, usize) {
     let lower = path
@@ -324,7 +474,9 @@ pub fn default_hw_for_image(path: &Path, kind: NodeKind) -> (&'static str, &'sta
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if lower.contains("veos") || lower.contains("arista") {
+    if lower.contains("proxmox") || lower.contains("pve") {
+        ("virtio-net-pci", "virtio", 4096, 2, 4)
+    } else if lower.contains("veos") || lower.contains("arista") {
         ("e1000", "ide", 2048, 2, 8)
     } else if lower.contains("vyos") {
         ("virtio-net-pci", "virtio", 512, 1, 4)
@@ -519,6 +671,9 @@ fn scan_silab_images(root: &Path, out: &mut Vec<DiscoveredImage>) {
         ("veos/vEOS-lab.vmdk", "Arista vEOS Switch", NodeKind::Switch, "4.31", "e1000", "ide", 2048, 2, 8),
         ("alpine/alpine-router.qcow2", "Alpine Linux Router", NodeKind::Router, "3.20", "virtio-net-pci", "virtio", 256, 1, 4),
         ("alpine/alpine.qcow2", "Alpine Linux Server", NodeKind::Server, "3.20", "virtio-net-pci", "virtio", 256, 1, 2),
+        ("proxmox/proxmox.qcow2", "Proxmox VE Hypervisor", NodeKind::Server, "PVE 8", "virtio-net-pci", "virtio", 4096, 2, 4),
+        ("proxmox/proxmox-ve.qcow2", "Proxmox VE Hypervisor", NodeKind::Server, "PVE 8", "virtio-net-pci", "virtio", 4096, 2, 4),
+        ("proxmox/pve.qcow2", "Proxmox VE Hypervisor", NodeKind::Server, "PVE 8", "virtio-net-pci", "virtio", 4096, 2, 4),
         ("ubuntu/kali.qcow2", "Kali Linux Workstation", NodeKind::Pc, "Rolling", "virtio-net-pci", "virtio", 2048, 2, 1),
     ];
     for (rel, label, kind, ver, nic, disk_if, ram, cpus, ports) in known {
@@ -951,6 +1106,69 @@ impl QemuRuntimeManager {
         self.host.data_dir.join("vms").join(safe_acct).join(safe_lab)
     }
 
+    pub fn has_node_overlay_disk(&self, lab_id: &str, node_id: u32) -> bool {
+        self.vm_lab_dir(lab_id)
+            .join(format!("node-{node_id}.qcow2"))
+            .is_file()
+    }
+
+    /// Flattens a stopped VM's overlay disk (`node-<id>.qcow2`) into a standalone reusable base image
+    /// in `~/.local/share/lab-ing/images/` and registers it in the VM Disk catalog.
+    pub fn export_node_disk_as_base_image(
+        &mut self,
+        lab_id: &str,
+        node: &Node,
+    ) -> Result<DiscoveredImage, String> {
+        if self.is_running(node.id) {
+            return Err(format!(
+                "Stop '{}' first before saving its disk as a reusable base image.",
+                node.name
+            ));
+        }
+        let qemu_img_bin = self
+            .host
+            .qemu_img_bin
+            .clone()
+            .ok_or_else(|| "qemu-img was not found on this machine.".to_string())?;
+        let overlay = self.vm_lab_dir(lab_id).join(format!("node-{}.qcow2", node.id));
+        if !overlay.is_file() {
+            return Err(format!(
+                "No installed disk found for '{}' yet. Boot the VM and install the OS first.",
+                node.name
+            ));
+        }
+
+        let images_dir = self.host.data_dir.join("images");
+        fs::create_dir_all(&images_dir)
+            .map_err(|e| format!("Failed creating images directory: {e}"))?;
+        let base_stem = format!("{}-installed", sanitize_path_component(&node.name.to_ascii_lowercase()));
+        let mut target = images_dir.join(format!("{base_stem}.qcow2"));
+        let mut suffix = 2u32;
+        while target.exists() {
+            target = images_dir.join(format!("{base_stem}-{suffix}.qcow2"));
+            suffix += 1;
+        }
+
+        let out = Command::new(&qemu_img_bin)
+            .args([
+                "convert",
+                "-O",
+                "qcow2",
+                &overlay.to_string_lossy(),
+                &target.to_string_lossy(),
+            ])
+            .output()
+            .map_err(|e| format!("Failed running qemu-img convert: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let _ = fs::remove_file(&target);
+            return Err(format!("qemu-img convert failed: {err}"));
+        }
+
+        self.host
+            .add_custom_image(&target.to_string_lossy(), node.kind)
+    }
+
     pub fn fabric_started_at(&self) -> Instant {
         self.fabric_started_at
     }
@@ -1315,7 +1533,7 @@ impl QemuRuntimeManager {
             Some("vnc-virtio") | Some("vnc-std") => return true,
             _ => {}
         }
-        if node.kind == NodeKind::Pc {
+        if node.kind == NodeKind::Pc || is_proxmox_node(node) {
             return true;
         }
         let hay = format!(
@@ -1810,6 +2028,7 @@ pub enum QemuHardwarePreset {
     OpnsenseFreebsd,
     AristaVeos,
     LinuxVyosFrr,
+    ProxmoxVe,
     DesktopGui,
 }
 
@@ -1833,6 +2052,7 @@ impl QemuHardwarePreset {
         Self::OpnsenseFreebsd,
         Self::AristaVeos,
         Self::LinuxVyosFrr,
+        Self::ProxmoxVe,
         Self::DesktopGui,
     ];
 
@@ -1896,6 +2116,18 @@ impl QemuHardwarePreset {
                 mgmt_mode: QemuMgmtNicMode::Trailing,
                 ram_mb: 512,
                 cpus: 1,
+                ports: 4,
+            },
+            Self::ProxmoxVe => QemuHardwarePresetSpec {
+                short_label: "Proxmox VE",
+                nic_model: "virtio-net-pci",
+                disk_if: "virtio",
+                machine: Some("q35"),
+                cpu_model: Some("host"),
+                display: Some("vnc-std"),
+                mgmt_mode: QemuMgmtNicMode::Trailing,
+                ram_mb: 4096,
+                cpus: 2,
                 ports: 4,
             },
             Self::DesktopGui => QemuHardwarePresetSpec {
@@ -2087,10 +2319,11 @@ pub fn build_qemu_storage_cpu_display_args(
     let mut args: Vec<String> = Vec::new();
 
     if let Some(disp) = vnc_disp {
-        let vga = if node.qemu_display.as_deref() == Some("vnc-std") {
-            "std"
-        } else {
-            "virtio"
+        let vga = match node.qemu_display.as_deref() {
+            Some("vnc-std") => "std",
+            Some("vnc-virtio") => "virtio",
+            _ if is_proxmox_node(node) => "std",
+            _ => "virtio",
         };
         args.extend([
             "-vga".into(),
@@ -3374,6 +3607,13 @@ fn build_hostfwd_suffix(node: &Node) -> String {
             ),
             _ => unreachable!("office_vm_ports only returns Some for Office devices"),
         }
+    } else if is_proxmox_node(node) {
+        let base = node.management_port();
+        let ssh_port = base + 1;
+        let web_port = base + 2;
+        format!(
+            "hostfwd=tcp:127.0.0.1:{ssh_port}-:22,hostfwd=tcp:127.0.0.1:{web_port}-:8006,hostfwd=tcp:127.0.0.1:{base}-:80"
+        )
     } else {
         let winbox_port = node.management_port();
         let ssh_port = winbox_port + 1;
@@ -3942,6 +4182,7 @@ mod tests {
             qemu_img_bin: None,
             qemu_version: String::new(),
             kvm_available: false,
+            nested_kvm_enabled: false,
             detected_terminal: None,
             detected_vnc_viewer: None,
             detected_shell: "/bin/sh".into(),
@@ -4339,5 +4580,71 @@ mod tests {
             default_hw_for_image(Path::new("alpine-router.qcow2"), NodeKind::Router),
             ("virtio-net-pci", "virtio", 256, 1, 4)
         );
+        assert_eq!(
+            default_hw_for_image(Path::new("proxmox-ve-32g.qcow2"), NodeKind::Server),
+            ("virtio-net-pci", "virtio", 4096, 2, 4)
+        );
+    }
+
+    #[test]
+    fn proxmox_ve_detection_port8006_and_create_blank_qcow2() {
+        let mut pve = Node::new(42, "PVE-Node1".into(), NodeKind::Server, 0.0, 0.0, 4);
+        pve.vm_image_path = Some("/tmp/proxmox-ve-32g.qcow2".into());
+        pve.vm_image_label = Some("Proxmox VE Hypervisor".into());
+        assert!(is_proxmox_node(&pve));
+        assert!(QemuRuntimeManager::is_desktop_node(&pve), "Proxmox VE defaults to VNC console");
+
+        let netdev = build_mgmt_netdev_arg(&pve);
+        let web_port = pve.management_port() + 2;
+        assert!(
+            netdev.contains(&format!("127.0.0.1:{web_port}-:8006")),
+            "Proxmox VE must forward HTTPS :8006: {netdev}"
+        );
+
+        let args = build_qemu_storage_cpu_display_args(&pve, Path::new("/tmp/o.qcow2"), "virtio", "q35", true, Some(15));
+        assert!(args.iter().any(|a| a == "std"), "Proxmox VE defaults to -vga std for Debian installer");
+
+        let spec = QemuHardwarePreset::ProxmoxVe.spec();
+        assert_eq!(spec.ram_mb, 4096);
+        assert_eq!(spec.cpus, 2);
+        assert_eq!(spec.machine, Some("q35"));
+
+        // Verify create_blank_qcow2 creates a real thin qcow2 disk when qemu-img is available
+        if let Some(qimg) = find_binary("qemu-img", &["/opt/silab/qemu/bin/qemu-img"]) {
+            let tmp_dir = std::env::temp_dir().join(format!("labing-blank-test-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&tmp_dir);
+            let mut host = HostQemuInfo {
+                qemu_bin: None,
+                qemu_img_bin: Some(qimg),
+                qemu_version: String::new(),
+                kvm_available: false,
+                nested_kvm_enabled: false,
+                detected_terminal: None,
+                detected_vnc_viewer: None,
+                detected_shell: "/bin/sh".into(),
+                has_socat: false,
+                has_file_picker: false,
+                data_dir: tmp_dir.clone(),
+                images: Vec::new(),
+            };
+            let img = host
+                .create_blank_qcow2("proxmox-ve-32g", 32, NodeKind::Server)
+                .expect("should create blank 32G qcow2");
+            assert!(img.path.is_file());
+            assert_eq!(img.recommended_ram_mb, 4096);
+            assert_eq!(img.recommended_cpus, 2);
+            // Must refuse overwriting an existing disk with the same name
+            assert!(host.create_blank_qcow2("proxmox-ve-32g", 32, NodeKind::Server).is_err());
+            // Must reject .iso files in add_custom_image so users don't confuse installers with VM disks
+            let fake_iso = tmp_dir.join("proxmox-ve_9.3.iso");
+            fs::write(&fake_iso, b"iso").expect("write fake iso");
+            assert!(host.add_custom_image(&fake_iso.to_string_lossy(), NodeKind::Server).is_err());
+            // Removing a managed local disk deletes the file and unregisters it
+            let del_msg = host.remove_image(&img.id, true).expect("should delete local disk");
+            assert!(del_msg.contains("Deleted"));
+            assert!(!img.path.exists());
+            assert!(host.images.is_empty());
+            let _ = fs::remove_dir_all(&tmp_dir);
+        }
     }
 }

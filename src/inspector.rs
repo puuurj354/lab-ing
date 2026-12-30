@@ -10,7 +10,7 @@ use crate::docker_engine::DockerRuntimeManager;
 use crate::model::*;
 use crate::pcap_capture::CaptureTarget;
 use crate::qemu_engine::{
-    compute_guest_port_mapping, node_has_host_port_forwards, QemuRuntimeManager,
+    compute_guest_port_mapping, is_proxmox_node, node_has_host_port_forwards, QemuRuntimeManager,
 };
 use crate::theme::{soft_badge, ThemePalette};
 use crate::ui_kit::{
@@ -648,7 +648,12 @@ fn render_runtime(
             if copy_chip(ui, p, &format!("ssh -p {ssh} 127.0.0.1"), p.primary) {
                 actions.push(CanvasAction::ShowToast("Copied SSH command".to_string()));
             }
-            if copy_chip(ui, p, &format!("http://127.0.0.1:{web}"), p.info) {
+            let web_url = if engine == NodeEngine::RealQemu && is_proxmox_node(node) {
+                format!("https://127.0.0.1:{web}")
+            } else {
+                format!("http://127.0.0.1:{web}")
+            };
+            if copy_chip(ui, p, &web_url, p.info) {
                 actions.push(CanvasAction::ShowToast("Copied Web URL".to_string()));
             }
             if engine == NodeEngine::RealQemu {
@@ -736,6 +741,12 @@ fn render_node_tools(
         && !node.kind.is_fiber_device()
     {
         tools.push(("Hardware / Engine".to_string(), CanvasAction::OpenEditEngine(nid)));
+        if engine == NodeEngine::RealQemu && c.qemu.has_node_overlay_disk(&c.lab.id, nid) {
+            tools.push((
+                "Save Disk as Base Image".to_string(),
+                CanvasAction::ExportNodeDiskAsBase(nid),
+            ));
+        }
     }
     if is_real && node.kind == NodeKind::Switch && node.vm_image_path.is_none() {
         tools.push(("Configure VLAN / Ports".to_string(), CanvasAction::OpenQuickConfig(nid)));

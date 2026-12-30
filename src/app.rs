@@ -23,8 +23,8 @@ use crate::pcap_capture::{CaptureEncapsulation, CaptureTarget, WiresharkManager}
 use crate::pro_tools::{render_pro_tool_windows, ProToolsUiState};
 use crate::qemu_engine::{
     build_office_vm_provision_script, compute_guest_port_mapping, infer_kind_from_filename,
-    node_has_host_port_forwards, AsyncFilePicker, FilePickResult, FilePickerContext,
-    QemuRuntimeManager,
+    is_proxmox_node, node_has_host_port_forwards, AsyncFilePicker, FilePickResult,
+    FilePickerContext, QemuRuntimeManager,
 };
 use crate::sim::{
     compute_routing_summary, evaluate_lab_checks, generate_capture_frames, simulate_ping,
@@ -971,6 +971,27 @@ impl LabingApp {
                     if let Some(n) = self.active_lab().and_then(|l| l.node(nid)).cloned() {
                         self.edit_engine_modal = EditEngineModalState::from_node(&n);
                         self.docker.host.refresh();
+                    }
+                }
+                CanvasAction::ExportNodeDiskAsBase(nid) => {
+                    let info = self.active_lab().and_then(|l| {
+                        l.node(nid).cloned().map(|n| (l.id.clone(), n))
+                    });
+                    if let Some((lab_id, node)) = info {
+                        match self.qemu.export_node_disk_as_base_image(&lab_id, &node) {
+                            Ok(img) => {
+                                self.toast = Some((
+                                    format!(
+                                        "Saved reusable base image '{}' ({} MB) — ready in Device Images!",
+                                        img.label, img.size_mb
+                                    ),
+                                    now + 5.0,
+                                ));
+                            }
+                            Err(err) => {
+                                self.toast = Some((err, now + 5.0));
+                            }
+                        }
                     }
                 }
                 CanvasAction::NodePowerToggle(nid) => {
@@ -3278,8 +3299,14 @@ impl LabingApp {
                                     ui.end_row();
 
                                     if show_web {
-                                        let web_url = format!("http://127.0.0.1:{web}");
-                                        ui.label(RichText::new("Web UI").strong());
+                                        let is_pve = is_vm && is_proxmox_node(&node);
+                                        let web_lbl = if is_pve { "Proxmox Web (:8006)" } else { "Web UI" };
+                                        let web_url = if is_pve {
+                                            format!("https://127.0.0.1:{web}")
+                                        } else {
+                                            format!("http://127.0.0.1:{web}")
+                                        };
+                                        ui.label(RichText::new(web_lbl).strong());
                                         ui.label(RichText::new(&web_url).monospace().color(p.readable_accent(p.primary)));
                                         if ui.small_button("Copy").clicked() {
                                             ctx.copy_text(web_url);
@@ -4811,7 +4838,7 @@ impl eframe::App for LabingApp {
                 ctx,
                 &p,
                 &mut self.saved_labs[idx],
-                &self.qemu,
+                &mut self.qemu,
                 &mut self.docker,
                 &mut self.add_node_modal,
                 &mut self.file_picker,

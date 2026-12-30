@@ -2014,7 +2014,12 @@ impl DeviceLoginInfo {
             .as_deref()
             .unwrap_or("")
             .to_lowercase();
-        let hay = format!("{img} {path} {}", node.os_version.to_lowercase());
+        let hay = format!(
+            "{img} {path} {} {} {}",
+            node.os_version.to_lowercase(),
+            node.name.to_lowercase(),
+            node.qemu_iso_path.as_deref().unwrap_or("").to_lowercase()
+        );
 
         if is_real_vm && node.is_docker_node() {
             let img_name = node
@@ -2228,6 +2233,15 @@ impl DeviceLoginInfo {
                 enable_or_sudo: Some("3× 2 GB Virtual RAID Disks attached (/dev/vdb–vdd)".to_string()),
                 notes: "Real QEMU NAS appliance with 3 virtual RAID disk bays attached. Access Web UI or SMB share on the forwarded host ports, or manage storage directly via SSH/serial console.".to_string(),
             }
+        } else if hay.contains("proxmox") || hay.contains("pve-") || hay.contains("-pve") || hay.contains("/pve") {
+            let web_port = node.management_port() + 2;
+            Self {
+                os_family: "Proxmox VE Hypervisor (Real QEMU VM)".to_string(),
+                username: "root".to_string(),
+                password: "(set during ISO install)".to_string(),
+                enable_or_sudo: Some(format!("Web UI: https://127.0.0.1:{web_port} (:8006) · SSH (:22) · VNC Console")),
+                notes: "Real QEMU Proxmox VE hypervisor. Create a blank 32 GB .qcow2 disk, attach the Proxmox VE ISO in Boot ISO, and install via VNC. Supports VLAN-aware vmbr0, LXC containers, and nested KVM VMs (when host nested KVM is enabled).".to_string(),
+            }
         } else if hay.contains("vyos") {
             Self {
                 os_family: "VyOS Network OS".to_string(),
@@ -2388,6 +2402,13 @@ mod login_tests {
         dk_sw.docker_image = Some("labing/alpine-switch:latest".into());
         let swc = DeviceLoginInfo::for_node(&dk_sw, true);
         assert_eq!(swc.password, "switch");
+
+        let mut pve = Node::new(8, "PVE1".into(), NodeKind::Server, 0.0, 0.0, 4);
+        pve.vm_image_label = Some("Proxmox VE Hypervisor".into());
+        let pvec = DeviceLoginInfo::for_node(&pve, true);
+        assert_eq!(pvec.username, "root");
+        assert!(pvec.os_family.contains("Proxmox VE"));
+        assert!(pvec.enable_or_sudo.as_deref().unwrap_or("").contains("8006"));
     }
 
     #[test]
