@@ -12,7 +12,8 @@ use crate::model::{
 };
 use crate::theme::{soft_badge, subtle_button, ThemePalette};
 use crate::ui_kit::{
-    action_button, notice_banner, segmented_tabs, status_dot_pill, BtnKind, SP_L, SP_M, SP_S, SP_XS,
+    action_button, icon_for_tool_name, icon_pill_badge, notice_banner, segmented_tabs,
+    status_dot_pill, BtnKind, SP_L, SP_M, SP_S, SP_XS,
 };
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 
@@ -473,7 +474,8 @@ fn render_ticket_brief_section(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
             for tool in &tkt.recommended_tools {
-                soft_badge(ui, p, tool, p.info);
+                let (ic, col) = icon_for_tool_name(tool, p);
+                icon_pill_badge(ui, p, ic, tool, col);
             }
         });
     }

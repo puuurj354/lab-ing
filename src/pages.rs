@@ -28,9 +28,9 @@ pub fn unique_lab_id(existing: &[Lab], base: &str) -> String {
 }
 use crate::theme::{badge, card_frame, danger_button, primary_button, soft_badge, subtle_button, ThemeMode, ThemePalette};
 use crate::ui_kit::{
-    action_button, copy_chip, empty_hint, kv_grid, kv_row, notice_banner, page_header,
-    page_scroll_container, page_section_card, segmented_tabs, stat_tile, status_dot_pill,
-    table_header_row, BtnKind, SP_L, SP_M, SP_S, SP_XS,
+    action_button, copy_chip, empty_hint, icon_action_button, kv_grid, kv_row, notice_banner,
+    page_header, page_scroll_container, page_section_card, segmented_tabs, stat_tile,
+    status_dot_pill, table_header_row, BtnKind, UiIcon, SP_L, SP_M, SP_S, SP_XS,
 };
 use egui::{Align2, Color32, CornerRadius, Margin, RichText, Stroke};
 
@@ -783,7 +783,7 @@ fn render_qemu_bulk_page(
                 |_| {},
                 |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        if primary_button(ui, p, "Boot All Nodes").clicked() {
+                        if icon_action_button(ui, p, UiIcon::Play, "Boot All Nodes", None, BtnKind::Primary, false).clicked() {
                             let snap = lab.clone();
                             let mut ok_vm = 0;
                             let mut ok_dk = 0;
@@ -820,7 +820,7 @@ fn render_qemu_bulk_page(
                             *workspace_dirty = true;
                             *toast = Some(format!("Started {ok_vm} QEMU VM(s) & {ok_dk} Docker container(s)"));
                         }
-                        if action_button(ui, p, "Hard Reset (QMP)", BtnKind::Neutral, false).clicked() {
+                        if icon_action_button(ui, p, UiIcon::Refresh, "Hard Reset (QMP)", Some(p.violet), BtnKind::Neutral, false).clicked() {
                             let mut cnt = 0;
                             for n in &lab.nodes {
                                 if qemu.reset_node(n.id).is_ok() {
@@ -829,7 +829,7 @@ fn render_qemu_bulk_page(
                             }
                             *toast = Some(format!("Sent QMP reset to {cnt} VM(s)"));
                         }
-                        if action_button(ui, p, "Stop All", BtnKind::Danger, false).clicked() {
+                        if icon_action_button(ui, p, UiIcon::Power, "Stop All", None, BtnKind::Danger, false).clicked() {
                             qemu.stop_all();
                             docker.stop_all();
                             lab.stop_all();
@@ -923,7 +923,7 @@ fn render_qemu_bulk_page(
                                             .monospace()
                                             .color(p.readable_accent(p.info)),
                                     );
-                                    if action_button(ui, p, "Terminal", BtnKind::Neutral, false).clicked() {
+                                    if icon_action_button(ui, p, UiIcon::Terminal, "Terminal", Some(p.accent), BtnKind::Neutral, false).clicked() {
                                         match qemu.open_native_terminal(&n.name, n.id, false) {
                                             Ok(m) => *toast = Some(m),
                                             Err(e) => *toast = Some(e),
@@ -950,7 +950,7 @@ fn render_qemu_bulk_page(
                                             .monospace()
                                             .color(p.readable_accent(p.info)),
                                     );
-                                    if action_button(ui, p, "Shell", BtnKind::Neutral, false).clicked() {
+                                    if icon_action_button(ui, p, UiIcon::Terminal, "Shell", Some(p.accent), BtnKind::Neutral, false).clicked() {
                                         match docker.open_native_terminal(
                                             &n.name,
                                             n.id,
@@ -2052,8 +2052,8 @@ pub fn render_images_page(
                                         ui.label(RichText::new(&img.label).strong().color(p.fg));
                                         soft_badge(ui, p, img.kind.label(), p.primary);
                                         let tools_note = match img.kind {
-                                            NodeKind::WifiAp => "RF Heatmap · Walls · Walk Mode · Antenna",
-                                            NodeKind::Pc => "Desktop GUI · Nmap Scanner · Walk Mode",
+                                            NodeKind::WifiAp => "RF Heatmap · Walls · Antenna & TX Power",
+                                            NodeKind::Pc => "Desktop GUI · Nmap Scanner · Live RF",
                                             NodeKind::Router => "Terminal · WinBox · SSH · Nmap Scanner",
                                             NodeKind::Firewall => "Terminal · Web UI · Nmap Firewall Probe",
                                             NodeKind::Server => "Terminal · SSH · Nmap Scanner",

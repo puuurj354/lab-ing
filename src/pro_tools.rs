@@ -5,8 +5,12 @@
 
 use crate::canvas::{NODE_H, NODE_W};
 use crate::model::*;
-use crate::sim::{format_ipv4, parse_ipv4, simulate_ping, simulate_traceroute, Ipv4Cidr};
-use crate::theme::{badge, danger_button, primary_button, subtle_button, ThemePalette};
+use crate::sim::{
+    evaluate_firewall_acl, format_ipv4, parse_ipv4, simulate_ping, simulate_traceroute,
+    trace_packet_flow, Ipv4Cidr,
+};
+use crate::theme::{danger_button, primary_button, soft_badge, subtle_button, ThemePalette};
+use crate::ui_kit::{notice_banner, section_card, status_dot_pill};
 use egui::{Align2, Color32, CornerRadius, FontId, Margin, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2};
 use std::collections::{HashSet, VecDeque};
 
@@ -171,17 +175,6 @@ fn antenna_gain_toward(rf: &RfNodeConfig, bearing: f32) -> f32 {
     let fb = rf.antenna.front_to_back_db();
     let pen = (12.0 * (off / rf.beamwidth_deg.max(1.0)).powi(2)).min(fb);
     rf.gain_dbi - pen
-}
-
-#[cfg(test)]
-pub fn compute_rf_signal_at_point(
-    rf_cfg: &RfLabConfig,
-    tx_pos: Pos2,
-    tx_rf: &RfNodeConfig,
-    rx_pos: Pos2,
-    rx_rf: Option<&RfNodeConfig>,
-) -> RfLinkBudget {
-    compute_rf_signal_between_floors(rf_cfg, tx_pos, tx_rf, 0, rx_pos, rx_rf, 0)
 }
 
 /// Computes full 3D RF link budget between `(tx_pos, tx_floor)` and `(rx_pos, rx_floor)`,
@@ -852,7 +845,7 @@ pub fn run_lab_nmap_scan(
         return (out, summaries);
     }
 
-    const FAST_COMMON_PORTS: &[u16] = &[21, 22, 23, 53, 80, 443, 445, 554, 631, 4370, 5060, 8291, 9100];
+    const FAST_COMMON_PORTS: &[u16] = &[21, 22, 23, 53, 80, 443, 445, 554, 631, 4370, 5060, 8006, 8291, 9100];
 
     let mut hosts_up = 0usize;
     for (node, ip_str) in targets {
@@ -890,6 +883,7 @@ pub fn run_lab_nmap_scan(
             }
             out.push("PORT      STATE     SERVICE       VERSION".to_string());
             let mut any_port = false;
+            let dst_ip_u32 = parse_ipv4(&ip_str).unwrap_or(0);
             for (port, proto, svc, banner) in services {
                 if let Some(ref wanted) = explicit_ports {
                     if !wanted.contains(&port) {
@@ -907,7 +901,24 @@ pub fn run_lab_nmap_scan(
                         continue;
                     }
                 }
-                let state = if is_ack {
+                let pproto = if proto == "udp" { PacketProto::Udp } else { PacketProto::Tcp };
+                let acl_blocked = if lab.mode == LabMode::Simulation && ip_str != "unassigned" {
+                    if let Some(src_id) = source_node_id {
+                        if src_id != node.id {
+                            !trace_packet_flow(lab, src_id, &ip_str, pproto, Some(port)).delivered
+                        } else {
+                            !evaluate_firewall_acl(node, dst_ip_u32, dst_ip_u32, pproto, Some(port)).is_allowed()
+                        }
+                    } else {
+                        !evaluate_firewall_acl(node, 0, dst_ip_u32, pproto, Some(port)).is_allowed()
+                    }
+                } else {
+                    false
+                };
+
+                let state = if acl_blocked {
+                    "filtered"
+                } else if is_ack {
                     if node.kind == NodeKind::Firewall { "filtered" } else { "unfiltered" }
                 } else {
                     "open"
@@ -964,21 +975,35 @@ pub fn run_lab_nmap_scan(
 }
 
 // =============================================================================
-// 4. UNIFIED PRO TOOLS UI STATE & WINDOWS
+// 4. UNIFIED PRO TOOLS UI STATE & TABBED WINDOWS
 // =============================================================================
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RfPanelTab {
+    World,
+    Antenna,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PonPanelTab {
+    Status,
+    Settings,
+    Otdr,
+}
+
 pub struct ProToolsUiState {
-    // RF World
+    // Unified RF Radio World & Antenna window
     pub rf_window_open: bool,
+    pub rf_tab: RfPanelTab,
+    pub rf_selected_node_id: Option<u32>,
     pub rf_wall_tool_active: bool,
     pub rf_wall_material: RfWallMaterial,
     pub rf_wall_start_world: Option<Pos2>,
-    pub rf_antenna_node_id: Option<u32>,
 
-    // FTTH / PON
-    pub pon_status_node_id: Option<u32>,
-    pub pon_settings_node_id: Option<u32>,
-    pub pon_otdr_open: bool,
+    // Unified FTTH / GPON Optical Lab window
+    pub pon_window_open: bool,
+    pub pon_tab: PonPanelTab,
+    pub pon_selected_node_id: Option<u32>,
     pub pon_otdr_onu_id: Option<u32>,
     pub pon_otdr_wavelength: u16,
     pub pon_otdr_pulse_ns: u16,
@@ -992,13 +1017,14 @@ impl Default for ProToolsUiState {
     fn default() -> Self {
         Self {
             rf_window_open: false,
+            rf_tab: RfPanelTab::World,
+            rf_selected_node_id: None,
             rf_wall_tool_active: false,
             rf_wall_material: RfWallMaterial::Brick,
             rf_wall_start_world: None,
-            rf_antenna_node_id: None,
-            pon_status_node_id: None,
-            pon_settings_node_id: None,
-            pon_otdr_open: false,
+            pon_window_open: false,
+            pon_tab: PonPanelTab::Status,
+            pon_selected_node_id: None,
             pon_otdr_onu_id: None,
             pon_otdr_wavelength: 1650,
             pon_otdr_pulse_ns: 100,
@@ -1008,7 +1034,89 @@ impl Default for ProToolsUiState {
     }
 }
 
-/// Renders all open SILAB Pro floating windows (RF World, Antenna & Power, PON Status/OTDR/Settings, Fiber Props, Nmap).
+impl ProToolsUiState {
+    pub fn open_rf_world(&mut self) {
+        self.rf_window_open = true;
+        self.rf_tab = RfPanelTab::World;
+    }
+
+    pub fn open_rf_antenna(&mut self, node_id: u32) {
+        self.rf_window_open = true;
+        self.rf_tab = RfPanelTab::Antenna;
+        self.rf_selected_node_id = Some(node_id);
+    }
+
+    pub fn open_pon_status(&mut self, node_id: u32) {
+        self.pon_window_open = true;
+        self.pon_tab = PonPanelTab::Status;
+        self.pon_selected_node_id = Some(node_id);
+    }
+
+    pub fn open_pon_settings(&mut self, node_id: u32) {
+        self.pon_window_open = true;
+        self.pon_tab = PonPanelTab::Settings;
+        self.pon_selected_node_id = Some(node_id);
+    }
+
+    pub fn open_pon_otdr(&mut self, onu_id: Option<u32>) {
+        self.pon_window_open = true;
+        self.pon_tab = PonPanelTab::Otdr;
+        if onu_id.is_some() {
+            self.pon_otdr_onu_id = onu_id;
+        }
+    }
+
+    pub fn reset_for_lab_switch(&mut self) {
+        self.rf_window_open = false;
+        self.rf_selected_node_id = None;
+        self.rf_wall_tool_active = false;
+        self.rf_wall_start_world = None;
+        self.pon_window_open = false;
+        self.pon_selected_node_id = None;
+        self.pon_otdr_onu_id = None;
+        self.fiber_modal_link_id = None;
+        self.nmap.open = false;
+        self.nmap.source_node_id = None;
+        self.nmap.output_lines.clear();
+        self.nmap.host_summaries.clear();
+    }
+}
+
+fn pro_segmented_tabs<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    current: &mut T,
+    accent: Color32,
+    items: &[(T, &str)],
+) {
+    egui::Frame::new()
+        .fill(p.bg_elev_2)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for &(val, label) in items {
+                    let active = *current == val;
+                    let (fill, stroke, text_col) = if active {
+                        (accent, Stroke::new(1.0_f32, accent), Color32::WHITE)
+                    } else {
+                        (Color32::TRANSPARENT, Stroke::NONE, p.fg_muted)
+                    };
+                    let btn = egui::Button::new(RichText::new(label).size(12.0).strong().color(text_col))
+                        .fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(CornerRadius::same(6));
+                    if ui.add(btn).clicked() {
+                        *current = val;
+                    }
+                }
+            });
+        });
+}
+
+/// Renders all open Pro Lab floating windows (Unified RF World, Unified FTTH Optical Lab, Fiber Link Props, Nmap).
 pub fn render_pro_tool_windows(
     ctx: &egui::Context,
     p: &ThemePalette,
@@ -1017,16 +1125,13 @@ pub fn render_pro_tool_windows(
     workspace_dirty: &mut bool,
     toast: &mut Option<String>,
 ) {
-    render_rf_world_window(ctx, p, lab, pro, workspace_dirty, toast);
-    render_rf_antenna_window(ctx, p, lab, pro, workspace_dirty);
-    render_pon_status_window(ctx, p, lab, pro);
-    render_pon_settings_window(ctx, p, lab, pro, workspace_dirty, toast);
-    render_pon_otdr_window(ctx, p, lab, pro);
+    render_rf_window(ctx, p, lab, pro, workspace_dirty, toast);
+    render_pon_lab_window(ctx, p, lab, pro, workspace_dirty, toast);
     render_fiber_link_modal(ctx, p, lab, pro, workspace_dirty, toast);
     render_nmap_window(ctx, p, lab, &mut pro.nmap);
 }
 
-fn render_rf_world_window(
+fn render_rf_window(
     ctx: &egui::Context,
     p: &ThemePalette,
     lab: &mut Lab,
@@ -1044,320 +1149,398 @@ fn render_rf_world_window(
         .filter(|n| n.kind == NodeKind::WifiAp || n.rf.radio_enabled)
         .map(|n| (n.id, n.name.clone()))
         .collect();
+    let all_wireless_candidates: Vec<(u32, String)> = lab
+        .nodes
+        .iter()
+        .filter(|n| !n.kind.is_fiber_device() && n.kind != NodeKind::Internet)
+        .map(|n| (n.id, n.name.clone()))
+        .collect();
 
-    egui::Window::new("RF Radio World — Wi-Fi Coverage & Walls")
+    egui::Window::new("RF Radio World — Wi-Fi & Antenna")
         .id(egui::Id::new("pro_rf_world_win"))
         .open(&mut open)
         .collapsible(false)
-        .default_size([390.0, 380.0])
-        .resizable(false)
+        .default_size([460.0, 440.0])
+        .min_size([400.0, 340.0])
+        .resizable(true)
         .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                badge(ui, "WI-FI RF MODEL", p.primary, p.tint(p.primary, 28));
-                ui.label(RichText::new("Real-time Wi-Fi RF propagation & wall attenuation").size(11.5).color(p.fg_muted));
-            });
-            ui.separator();
-
-            if ui.checkbox(&mut lab.rf_cfg.enabled, "Enable RF Radio World model").changed() {
-                *workspace_dirty = true;
-            }
-            if ui.checkbox(&mut lab.rf_cfg.show_heatmap, "Show live Wi-Fi Coverage Heatmap on canvas").changed() {
-                if lab.rf_cfg.show_heatmap {
-                    lab.rf_cfg.enabled = true;
-                }
-                *workspace_dirty = true;
-            }
-
-            ui.add_space(6.0);
-            egui::Grid::new("rf_cfg_grid").spacing([12.0, 6.0]).show(ui, |ui| {
-                ui.label("Heatmap AP:");
-                let cur_ap = lab
-                    .rf_cfg
-                    .heatmap_node_id
-                    .and_then(|id| radio_nodes.iter().find(|(nid, _)| *nid == id).map(|(_, s)| s.clone()))
-                    .unwrap_or_else(|| "All Wireless APs".to_string());
-                egui::ComboBox::from_id_salt("rf_heat_ap")
-                    .selected_text(cur_ap)
-                    .width(200.0)
-                    .show_ui(ui, |ui| {
-                        if ui.selectable_value(&mut lab.rf_cfg.heatmap_node_id, None, "All Wireless APs").changed() {
-                            *workspace_dirty = true;
-                        }
-                        for (nid, nm) in &radio_nodes {
-                            if ui.selectable_value(&mut lab.rf_cfg.heatmap_node_id, Some(*nid), nm).changed() {
-                                *workspace_dirty = true;
-                            }
-                        }
-                    });
-                ui.end_row();
-
-                ui.label("Environment:");
-                let env_lbl = if lab.rf_cfg.path_loss_exp <= 2.2 {
-                    "Free Space (n=2.0)"
-                } else if lab.rf_cfg.path_loss_exp <= 2.8 {
-                    "Open Office (n=2.7)"
-                } else if lab.rf_cfg.path_loss_exp <= 3.2 {
-                    "Standard Office (n=3.0)"
-                } else {
-                    "Dense Walls (n=3.5)"
-                };
-                egui::ComboBox::from_id_salt("rf_env_sel")
-                    .selected_text(env_lbl)
-                    .width(200.0)
-                    .show_ui(ui, |ui| {
-                        for (val, lbl) in [
-                            (2.0_f32, "Free Space (n=2.0)"),
-                            (2.7_f32, "Open Office (n=2.7)"),
-                            (3.0_f32, "Standard Office (n=3.0)"),
-                            (3.5_f32, "Dense Walls (n=3.5)"),
-                        ] {
-                            if ui.selectable_value(&mut lab.rf_cfg.path_loss_exp, val, lbl).changed() {
-                                *workspace_dirty = true;
-                            }
-                        }
-                    });
-                ui.end_row();
-
-                ui.label("Canvas Scale:");
-                ui.horizontal(|ui| {
-                    if ui.add(egui::Slider::new(&mut lab.rf_cfg.scale_m_per_100px, 0.5..=10.0).suffix(" m / 100px")).changed() {
-                        *workspace_dirty = true;
-                    }
-                });
-                ui.end_row();
-            });
-
-            ui.add_space(8.0);
-            ui.separator();
-            ui.label(RichText::new("RF OBSTACLE WALLS").size(10.5).strong().color(p.fg_dim));
-            let active_band = lab
-                .rf_cfg
-                .heatmap_node_id
-                .and_then(|id| lab.node(id))
-                .map(|n| n.rf.band)
-                .unwrap_or(lab.rf_cfg.band);
-            ui.horizontal(|ui| {
-                ui.label("Material:");
-                egui::ComboBox::from_id_salt("rf_wall_mat")
-                    .selected_text(format!(
-                        "{} (-{:.0} dB @ {})",
-                        pro.rf_wall_material.label(),
-                        pro.rf_wall_material.loss_db(active_band),
-                        active_band.label()
-                    ))
-                    .width(210.0)
-                    .show_ui(ui, |ui| {
-                        for &m in RfWallMaterial::ALL {
-                            ui.selectable_value(
-                                &mut pro.rf_wall_material,
-                                m,
-                                format!("{} (-{:.0} dB @ {})", m.label(), m.loss_db(active_band), active_band.label()),
-                            );
-                        }
-                    });
-            });
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if subtle_button(
+            ui.horizontal_wrapped(|ui| {
+                soft_badge(ui, p, "WI-FI RF MODEL", p.primary);
+                status_dot_pill(
                     ui,
                     p,
-                    if pro.rf_wall_tool_active { "Drawing Wall… (Click 2 pts)" } else { "+ Draw RF Wall" },
-                    pro.rf_wall_tool_active,
-                )
-                .clicked()
-                {
-                    pro.rf_wall_tool_active = !pro.rf_wall_tool_active;
-                    pro.rf_wall_start_world = None;
-                    if pro.rf_wall_tool_active {
-                        lab.rf_cfg.enabled = true;
-                        *toast = Some("Click start & end points on the canvas to place an RF wall (Esc cancels)".to_string());
-                    }
-                }
-                if !lab.rf_cfg.walls.is_empty() && danger_button(ui, p, &format!("Clear Walls ({})", lab.rf_cfg.walls.len())).clicked() {
-                    lab.rf_cfg.walls.clear();
-                    *workspace_dirty = true;
-                }
+                    if lab.rf_cfg.enabled { "Active" } else { "Standby" },
+                    if lab.rf_cfg.enabled { p.accent } else { p.fg_dim },
+                    lab.rf_cfg.enabled,
+                );
+                ui.label(
+                    RichText::new("Live 3D path-loss & wall shaping (affects Real VM bandwidth)")
+                        .size(11.0)
+                        .color(p.fg_muted),
+                );
             });
-
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new("Tip: Right-click any Wi-Fi AP or PC -> 'Walk Mode' to drag it across walls and watch live dBm + MCS speed update!")
-                    .size(11.0)
-                    .color(p.fg_dim),
+            ui.add_space(6.0);
+            pro_segmented_tabs(
+                ui,
+                p,
+                &mut pro.rf_tab,
+                p.primary,
+                &[
+                    (RfPanelTab::World, "Coverage & Walls"),
+                    (RfPanelTab::Antenna, "Antenna & TX Power"),
+                ],
             );
+            ui.add_space(8.0);
+
+            egui::ScrollArea::vertical()
+                .id_salt("pro_rf_scroll")
+                .show(ui, |ui| match pro.rf_tab {
+                    RfPanelTab::World => {
+                        section_card(ui, p, "PROPAGATION & HEATMAP", None, |ui| {
+                            if ui.checkbox(&mut lab.rf_cfg.enabled, "Enable RF Radio World (live dBm & MCS on drag)").changed() {
+                                *workspace_dirty = true;
+                            }
+                            if ui.checkbox(&mut lab.rf_cfg.show_heatmap, "Show live Wi-Fi Coverage Heatmap on canvas").changed() {
+                                if lab.rf_cfg.show_heatmap {
+                                    lab.rf_cfg.enabled = true;
+                                }
+                                *workspace_dirty = true;
+                            }
+                            ui.add_space(4.0);
+                            egui::Grid::new("rf_cfg_grid").spacing([12.0, 6.0]).show(ui, |ui| {
+                                ui.label("Heatmap AP:");
+                                let cur_ap = lab
+                                    .rf_cfg
+                                    .heatmap_node_id
+                                    .and_then(|id| radio_nodes.iter().find(|(nid, _)| *nid == id).map(|(_, s)| s.clone()))
+                                    .unwrap_or_else(|| "All Wireless APs".to_string());
+                                egui::ComboBox::from_id_salt("rf_heat_ap")
+                                    .selected_text(cur_ap)
+                                    .width(210.0)
+                                    .show_ui(ui, |ui| {
+                                        if ui.selectable_value(&mut lab.rf_cfg.heatmap_node_id, None, "All Wireless APs").changed() {
+                                            *workspace_dirty = true;
+                                        }
+                                        for (nid, nm) in &radio_nodes {
+                                            if ui.selectable_value(&mut lab.rf_cfg.heatmap_node_id, Some(*nid), nm).changed() {
+                                                *workspace_dirty = true;
+                                            }
+                                        }
+                                    });
+                                ui.end_row();
+
+                                ui.label("Environment:");
+                                let env_lbl = if lab.rf_cfg.path_loss_exp <= 2.2 {
+                                    "Free Space (n=2.0)"
+                                } else if lab.rf_cfg.path_loss_exp <= 2.8 {
+                                    "Open Office (n=2.7)"
+                                } else if lab.rf_cfg.path_loss_exp <= 3.2 {
+                                    "Standard Office (n=3.0)"
+                                } else {
+                                    "Dense Walls (n=3.5)"
+                                };
+                                egui::ComboBox::from_id_salt("rf_env_sel")
+                                    .selected_text(env_lbl)
+                                    .width(210.0)
+                                    .show_ui(ui, |ui| {
+                                        for (val, lbl) in [
+                                            (2.0_f32, "Free Space (n=2.0)"),
+                                            (2.7_f32, "Open Office (n=2.7)"),
+                                            (3.0_f32, "Standard Office (n=3.0)"),
+                                            (3.5_f32, "Dense Walls (n=3.5)"),
+                                        ] {
+                                            if ui.selectable_value(&mut lab.rf_cfg.path_loss_exp, val, lbl).changed() {
+                                                *workspace_dirty = true;
+                                            }
+                                        }
+                                    });
+                                ui.end_row();
+
+                                ui.label("Canvas Scale:");
+                                if ui
+                                    .add(egui::Slider::new(&mut lab.rf_cfg.scale_m_per_100px, 0.5..=10.0).suffix(" m / 100px"))
+                                    .changed()
+                                {
+                                    *workspace_dirty = true;
+                                }
+                                ui.end_row();
+                            });
+                        });
+
+                        ui.add_space(8.0);
+                        section_card(ui, p, "RF OBSTACLE WALLS", None, |ui| {
+                            let active_band = lab
+                                .rf_cfg
+                                .heatmap_node_id
+                                .and_then(|id| lab.node(id))
+                                .map(|n| n.rf.band)
+                                .unwrap_or(lab.rf_cfg.band);
+                            ui.horizontal(|ui| {
+                                ui.label("Material:");
+                                egui::ComboBox::from_id_salt("rf_wall_mat")
+                                    .selected_text(format!(
+                                        "{} (-{:.0} dB @ {})",
+                                        pro.rf_wall_material.label(),
+                                        pro.rf_wall_material.loss_db(active_band),
+                                        active_band.label()
+                                    ))
+                                    .width(220.0)
+                                    .show_ui(ui, |ui| {
+                                        for &m in RfWallMaterial::ALL {
+                                            ui.selectable_value(
+                                                &mut pro.rf_wall_material,
+                                                m,
+                                                format!("{} (-{:.0} dB @ {})", m.label(), m.loss_db(active_band), active_band.label()),
+                                            );
+                                        }
+                                    });
+                            });
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                if subtle_button(
+                                    ui,
+                                    p,
+                                    if pro.rf_wall_tool_active { "Drawing Wall… (Click 2 pts)" } else { "+ Draw RF Wall" },
+                                    pro.rf_wall_tool_active,
+                                )
+                                .clicked()
+                                {
+                                    pro.rf_wall_tool_active = !pro.rf_wall_tool_active;
+                                    pro.rf_wall_start_world = None;
+                                    if pro.rf_wall_tool_active {
+                                        lab.rf_cfg.enabled = true;
+                                        *toast = Some("Click start & end points on the canvas to place an RF wall (Esc cancels)".to_string());
+                                    }
+                                }
+                                if !lab.rf_cfg.walls.is_empty()
+                                    && danger_button(ui, p, &format!("Clear Walls ({})", lab.rf_cfg.walls.len())).clicked()
+                                {
+                                    lab.rf_cfg.walls.clear();
+                                    *workspace_dirty = true;
+                                }
+                            });
+                        });
+                    }
+                    RfPanelTab::Antenna => {
+                        if pro.rf_selected_node_id.is_none()
+                            || pro.rf_selected_node_id.and_then(|id| lab.node(id)).is_none()
+                        {
+                            pro.rf_selected_node_id = radio_nodes
+                                .first()
+                                .or_else(|| all_wireless_candidates.first())
+                                .map(|(id, _)| *id);
+                        }
+                        let Some(nid) = pro.rf_selected_node_id else {
+                            notice_banner(ui, p, "Add a Wi-Fi AP or device to the topology to configure antenna & TX power.", p.info);
+                            return;
+                        };
+                        let sel_name = lab
+                            .node(nid)
+                            .map(|n| n.name.clone())
+                            .unwrap_or_else(|| "Select device".to_string());
+
+                        ui.horizontal(|ui| {
+                            ui.label("Device:");
+                            egui::ComboBox::from_id_salt("rf_ant_node_sel")
+                                .selected_text(sel_name)
+                                .width(220.0)
+                                .show_ui(ui, |ui| {
+                                    for (id, nm) in &all_wireless_candidates {
+                                        ui.selectable_value(&mut pro.rf_selected_node_id, Some(*id), nm);
+                                    }
+                                });
+                        });
+                        ui.add_space(6.0);
+
+                        section_card(ui, p, "RADIO & ANTENNA PARAMETERS", None, |ui| {
+                            if let Some(n) = lab.node_mut(nid) {
+                                egui::Grid::new("rf_ant_grid").spacing([12.0, 7.0]).show(ui, |ui| {
+                                    ui.label("Wireless Radio:");
+                                    if ui.checkbox(&mut n.rf.radio_enabled, "Enable Wi-Fi radio on this device").changed() {
+                                        *workspace_dirty = true;
+                                    }
+                                    ui.end_row();
+
+                                    ui.label("Frequency Band:");
+                                    egui::ComboBox::from_id_salt(("rf_band", nid))
+                                        .selected_text(n.rf.band.label())
+                                        .show_ui(ui, |ui| {
+                                            for b in [RfBand::Band24, RfBand::Band5, RfBand::Band6] {
+                                                if ui.selectable_value(&mut n.rf.band, b, b.label()).changed() {
+                                                    *workspace_dirty = true;
+                                                }
+                                            }
+                                        });
+                                    ui.end_row();
+
+                                    ui.label("Antenna Pattern:");
+                                    egui::ComboBox::from_id_salt(("rf_ant_type", nid))
+                                        .selected_text(n.rf.antenna.label())
+                                        .show_ui(ui, |ui| {
+                                            for &at in RfAntennaType::ALL {
+                                                if ui.selectable_value(&mut n.rf.antenna, at, at.label()).clicked() {
+                                                    n.rf.gain_dbi = at.default_gain_dbi();
+                                                    n.rf.beamwidth_deg = at.default_beamwidth();
+                                                    *workspace_dirty = true;
+                                                }
+                                            }
+                                        });
+                                    ui.end_row();
+
+                                    ui.label("TX Power (dBm):");
+                                    if ui.add(egui::Slider::new(&mut n.rf.tx_power_dbm, 5.0..=30.0).suffix(" dBm")).changed() {
+                                        *workspace_dirty = true;
+                                    }
+                                    ui.end_row();
+
+                                    ui.label("Antenna Gain:");
+                                    if ui.add(egui::Slider::new(&mut n.rf.gain_dbi, 0.0..=28.0).suffix(" dBi")).changed() {
+                                        *workspace_dirty = true;
+                                    }
+                                    ui.end_row();
+
+                                    if n.rf.antenna != RfAntennaType::Omni {
+                                        ui.label("Aim Azimuth:");
+                                        if ui.add(egui::Slider::new(&mut n.rf.azimuth_deg, 0.0..=359.0).suffix("°")).changed() {
+                                            *workspace_dirty = true;
+                                        }
+                                        ui.end_row();
+                                    }
+                                });
+                            }
+                        });
+
+                        ui.add_space(8.0);
+                        section_card(ui, p, "LIVE LINK BUDGET TO PEER RADIOS", None, |ui| {
+                            if let Some(me) = lab.node(nid) {
+                                let my_pos = Pos2::new(me.x + NODE_W * 0.5, me.y + NODE_H * 0.5);
+                                let peers: Vec<&Node> = lab
+                                    .nodes
+                                    .iter()
+                                    .filter(|o| o.id != nid && (o.rf.radio_enabled || o.kind == NodeKind::WifiAp))
+                                    .collect();
+                                if peers.is_empty() {
+                                    ui.label(RichText::new("No other wireless devices in this lab yet.").size(11.5).color(p.fg_dim));
+                                } else {
+                                    egui::Grid::new("rf_budget_grid").striped(true).spacing([10.0, 4.0]).show(ui, |ui| {
+                                        for h in ["Peer", "Dist", "Walls", "Rx Signal", "Est. Rate"] {
+                                            ui.label(RichText::new(h).size(10.5).strong().color(p.fg_dim));
+                                        }
+                                        ui.end_row();
+                                        for other in peers {
+                                            let op = Pos2::new(other.x + NODE_W * 0.5, other.y + NODE_H * 0.5);
+                                            let b = compute_rf_signal_between_floors(
+                                                &lab.rf_cfg,
+                                                my_pos,
+                                                &me.rf,
+                                                me.floor,
+                                                op,
+                                                Some(&other.rf),
+                                                other.floor,
+                                            );
+                                            ui.label(&other.name);
+                                            ui.label(format!("{:.1} m", b.distance_m));
+                                            ui.label(format!("{} (-{:.0} dB)", b.walls_crossed, b.wall_loss_db));
+                                            let col = if b.in_range { rf_tone_solid(b.dbm, p) } else { p.fg_dim };
+                                            ui.label(RichText::new(format!("{:.0} dBm", b.dbm)).monospace().strong().color(col))
+                                                .on_hover_text(format!(
+                                                    "Path Loss: {:.1} dB · Tx/Rx Gain: {:.1}/{:.1} dBi · SNR: {:.1} dB",
+                                                    b.path_loss_db, b.tx_gain_db, b.rx_gain_db, b.snr_db
+                                                ));
+                                            ui.label(b.mcs_label.unwrap_or_else(|| "Out of range".to_string()));
+                                            ui.end_row();
+                                        }
+                                    });
+                                }
+                            }
+                        });
+                    }
+                });
         });
     pro.rf_window_open = open;
 }
 
-fn render_rf_antenna_window(
+fn render_pon_lab_window(
     ctx: &egui::Context,
     p: &ThemePalette,
     lab: &mut Lab,
     pro: &mut ProToolsUiState,
     workspace_dirty: &mut bool,
+    toast: &mut Option<String>,
 ) {
-    let Some(nid) = pro.rf_antenna_node_id else {
+    if !pro.pon_window_open {
         return;
-    };
-    let Some(node_snap) = lab.node(nid).cloned() else {
-        pro.rf_antenna_node_id = None;
-        return;
-    };
+    }
+    let mut open = pro.pon_window_open;
+    let pon_accent = Color32::from_rgb(0xEA, 0xB3, 0x08);
+    let fiber_nodes: Vec<(u32, String)> = lab
+        .nodes
+        .iter()
+        .filter(|n| n.kind.is_fiber_device())
+        .map(|n| (n.id, format!("{} ({})", n.name, n.kind.label())))
+        .collect();
 
-    let mut open = true;
-    egui::Window::new(format!("Antenna & RF Power — {}", node_snap.name))
-        .id(egui::Id::new(("pro_rf_ant", nid)))
+    if pro.pon_selected_node_id.is_none()
+        || pro.pon_selected_node_id.and_then(|id| lab.node(id)).is_none()
+    {
+        pro.pon_selected_node_id = fiber_nodes.first().map(|(id, _)| *id);
+    }
+
+    egui::Window::new("FTTH / GPON Optical Lab")
+        .id(egui::Id::new("pro_pon_lab_win"))
         .open(&mut open)
         .collapsible(false)
-        .default_size([420.0, 380.0])
-        .resizable(false)
+        .default_size([640.0, 480.0])
+        .min_size([520.0, 360.0])
+        .resizable(true)
         .show(ctx, |ui| {
-            if let Some(n) = lab.node_mut(nid) {
-                egui::Grid::new("rf_ant_grid").spacing([12.0, 7.0]).show(ui, |ui| {
-                    ui.label("Wireless Radio:");
-                    if ui.checkbox(&mut n.rf.radio_enabled, "Enable Wi-Fi radio on this device").changed() {
-                        *workspace_dirty = true;
-                    }
-                    ui.end_row();
-
-                    ui.label("Walk Test Mode:");
-                    if ui.checkbox(&mut n.rf.walk_mode, "Live signal preview while dragging").changed() {
-                        *workspace_dirty = true;
-                    }
-                    ui.end_row();
-
-                    ui.label("Frequency Band:");
-                    egui::ComboBox::from_id_salt(("rf_band", nid))
-                        .selected_text(n.rf.band.label())
-                        .show_ui(ui, |ui| {
-                            for b in [RfBand::Band24, RfBand::Band5, RfBand::Band6] {
-                                if ui.selectable_value(&mut n.rf.band, b, b.label()).changed() {
-                                    *workspace_dirty = true;
-                                }
-                            }
-                        });
-                    ui.end_row();
-
-                    ui.label("Antenna Pattern:");
-                    egui::ComboBox::from_id_salt(("rf_ant_type", nid))
-                        .selected_text(n.rf.antenna.label())
-                        .show_ui(ui, |ui| {
-                            for &at in RfAntennaType::ALL {
-                                if ui.selectable_value(&mut n.rf.antenna, at, at.label()).clicked() {
-                                    n.rf.gain_dbi = at.default_gain_dbi();
-                                    n.rf.beamwidth_deg = at.default_beamwidth();
-                                    *workspace_dirty = true;
-                                }
-                            }
-                        });
-                    ui.end_row();
-
-                    ui.label("TX Power (dBm):");
-                    if ui.add(egui::Slider::new(&mut n.rf.tx_power_dbm, 5.0..=30.0).suffix(" dBm")).changed() {
-                        *workspace_dirty = true;
-                    }
-                    ui.end_row();
-
-                    ui.label("Antenna Gain:");
-                    if ui.add(egui::Slider::new(&mut n.rf.gain_dbi, 0.0..=28.0).suffix(" dBi")).changed() {
-                        *workspace_dirty = true;
-                    }
-                    ui.end_row();
-
-                    if n.rf.antenna != RfAntennaType::Omni {
-                        ui.label("Aim Azimuth:");
-                        if ui.add(egui::Slider::new(&mut n.rf.azimuth_deg, 0.0..=359.0).suffix("°")).changed() {
-                            *workspace_dirty = true;
-                        }
-                        ui.end_row();
-                    }
-                });
-            }
-
-            // Live Link Budget Table to every other wireless node
-            ui.add_space(10.0);
-            ui.separator();
-            ui.label(RichText::new("LIVE LINK BUDGET TO PEER RADIOS").size(10.5).strong().color(p.fg_dim));
-            if let Some(me) = lab.node(nid) {
-                let my_pos = Pos2::new(me.x + NODE_W * 0.5, me.y + NODE_H * 0.5);
-                egui::Grid::new("rf_budget_grid").striped(true).spacing([10.0, 4.0]).show(ui, |ui| {
-                    ui.label(RichText::new("Peer").strong());
-                    ui.label(RichText::new("Dist").strong());
-                    ui.label(RichText::new("Walls").strong());
-                    ui.label(RichText::new("Rx Signal").strong());
-                    ui.label(RichText::new("Est. Rate").strong());
-                    ui.end_row();
-                    for other in &lab.nodes {
-                        if other.id == nid || (!other.rf.radio_enabled && other.kind != NodeKind::WifiAp) {
-                            continue;
-                        }
-                        let op = Pos2::new(other.x + NODE_W * 0.5, other.y + NODE_H * 0.5);
-                        let b = compute_rf_signal_between_floors(
-                            &lab.rf_cfg,
-                            my_pos,
-                            &me.rf,
-                            me.floor,
-                            op,
-                            Some(&other.rf),
-                            other.floor,
+            ui.horizontal_wrapped(|ui| {
+                soft_badge(ui, p, "FTTH / GPON", pon_accent);
+                if let Some(nid) = pro.pon_selected_node_id {
+                    if let Some(n) = lab.node(nid) {
+                        ui.label(
+                            RichText::new(format!("{} · SN {}", n.name, n.pon.serial_number))
+                                .monospace()
+                                .size(11.5)
+                                .color(p.fg_muted),
                         );
-                        ui.label(&other.name);
-                        ui.label(format!("{:.1} m", b.distance_m));
-                        ui.label(format!("{} (-{:.0} dB)", b.walls_crossed, b.wall_loss_db));
-                        let col = if b.in_range { rf_tone_solid(b.dbm, p) } else { p.fg_dim };
-                        ui.label(RichText::new(format!("{:.0} dBm", b.dbm)).monospace().strong().color(col))
-                            .on_hover_text(format!(
-                                "Path Loss: {:.1} dB · Tx/Rx Gain: {:.1}/{:.1} dBi · SNR: {:.1} dB",
-                                b.path_loss_db, b.tx_gain_db, b.rx_gain_db, b.snr_db
-                            ));
-                        ui.label(b.mcs_label.unwrap_or_else(|| "Out of range".to_string()));
-                        ui.end_row();
                     }
+                }
+            });
+            ui.add_space(6.0);
+            pro_segmented_tabs(
+                ui,
+                p,
+                &mut pro.pon_tab,
+                pon_accent,
+                &[
+                    (PonPanelTab::Status, "Optical Status & Budget"),
+                    (PonPanelTab::Settings, "Device Config"),
+                    (PonPanelTab::Otdr, "OTDR & VFL Trace"),
+                ],
+            );
+            ui.add_space(8.0);
+
+            egui::ScrollArea::vertical()
+                .id_salt("pro_pon_scroll")
+                .show(ui, |ui| match pro.pon_tab {
+                    PonPanelTab::Status => render_pon_status_tab(ui, p, lab, pro),
+                    PonPanelTab::Settings => render_pon_settings_tab(ui, p, lab, pro, &fiber_nodes, workspace_dirty, toast),
+                    PonPanelTab::Otdr => render_pon_otdr_tab(ui, p, lab, pro),
                 });
-            }
         });
-    if !open {
-        pro.rf_antenna_node_id = None;
-    }
+    pro.pon_window_open = open;
 }
 
-fn render_pon_status_window(
-    ctx: &egui::Context,
+fn render_pon_status_tab(
+    ui: &mut egui::Ui,
     p: &ThemePalette,
     lab: &Lab,
     pro: &mut ProToolsUiState,
 ) {
-    let Some(nid) = pro.pon_status_node_id else {
-        return;
-    };
-    let Some(node) = lab.node(nid) else {
-        pro.pon_status_node_id = None;
-        return;
-    };
-
-    let mut open = true;
     let paths = compute_pon_paths_for_lab(lab, 1490);
-    egui::Window::new(format!("PON Optical Status — {}", node.name))
-        .id(egui::Id::new(("pro_pon_status", nid)))
-        .open(&mut open)
-        .collapsible(false)
-        .default_size([560.0, 320.0])
-        .resizable(true)
-        .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                badge(ui, "FTTH / GPON", Color32::from_rgb(0xEA, 0xB3, 0x08), p.tint(Color32::from_rgb(0xEA, 0xB3, 0x08), 28));
-                ui.label(RichText::new(format!("{} · SN {}", node.kind.label(), node.pon.serial_number)).monospace().size(11.5));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if primary_button(ui, p, "Open OTDR Trace").clicked() {
-                        pro.pon_otdr_open = true;
-                        if node.kind == NodeKind::Onu {
-                            pro.pon_otdr_onu_id = Some(node.id);
-                        }
-                    }
-                });
-            });
-            ui.separator();
-
+    if let Some(nid) = pro.pon_selected_node_id {
+        if let Some(node) = lab.node(nid) {
             if node.kind == NodeKind::Splitter {
                 ui.label(
                     RichText::new(format!(
@@ -1365,368 +1548,353 @@ fn render_pon_status_window(
                         node.pon.splitter_ratio,
                         node.pon.splitter_loss_db()
                     ))
-                    .size(13.0)
+                    .size(12.5)
                     .strong(),
                 );
                 ui.add_space(6.0);
             }
+        }
+    }
 
-            let relevant: Vec<&PonOpticalPath> = paths
-                .iter()
-                .filter(|pt| node.kind == NodeKind::Splitter || pt.olt_id == nid || pt.onu_id == nid)
-                .collect();
+    if paths.is_empty() {
+        notice_banner(
+            ui,
+            p,
+            "No OLT -> ONU optical path connected yet. Cable FTTH OLT -> Splitter -> FTTH ONU using Connect.",
+            p.warn,
+        );
+        return;
+    }
 
-            if relevant.is_empty() {
-                crate::ui_kit::notice_banner(
-                    ui,
-                    p,
-                    "No OLT -> ONU optical path connected yet. Cable OLT -> Splitter -> ONU using Connect.",
-                    p.warn,
+    section_card(ui, p, "ACTIVE GPON OPTICAL PATHS", None, |ui| {
+        let mut jump_otdr: Option<u32> = None;
+        egui::Grid::new("pon_status_tbl").striped(true).spacing([12.0, 6.0]).show(ui, |ui| {
+            for h in ["OLT -> ONU", "State", "ONU Rx (1490nm)", "OLT Rx (1310nm)", "Path Loss", "Dist", "OTDR"] {
+                ui.label(RichText::new(h).size(10.5).strong().color(p.fg_dim));
+            }
+            ui.end_row();
+            for pt in &paths {
+                ui.label(format!("{} -> {}", pt.olt_name, pt.onu_name));
+                let st_col = if pt.state_label.starts_with("Online") {
+                    p.accent
+                } else if pt.state_label.starts_with("Marginal") {
+                    p.warn
+                } else {
+                    p.danger
+                };
+                status_dot_pill(ui, p, &pt.state_label, st_col, pt.state_label.starts_with("Online"));
+                ui.label(
+                    RichText::new(pt.onu_rx_dbm.map(|v| format!("{v:.1} dBm")).unwrap_or_else(|| "LOS".into()))
+                        .monospace()
+                        .color(st_col),
                 );
-            } else {
-                egui::Grid::new("pon_status_tbl").striped(true).spacing([12.0, 6.0]).show(ui, |ui| {
-                    ui.label(RichText::new("OLT -> ONU").strong());
-                    ui.label(RichText::new("State").strong());
-                    ui.label(RichText::new("ONU Rx (1490nm)").strong());
-                    ui.label(RichText::new("OLT Rx (1310nm)").strong());
-                    ui.label(RichText::new("Path Loss").strong());
-                    ui.label(RichText::new("Distance").strong());
-                    ui.end_row();
-                    for pt in relevant {
-                        ui.label(format!("{} -> {}", pt.olt_name, pt.onu_name));
-                        let st_col = if pt.state_label.starts_with("Online") {
-                            p.accent
-                        } else if pt.state_label.starts_with("Marginal") {
-                            p.warn
-                        } else {
-                            p.danger
-                        };
-                        ui.label(RichText::new(&pt.state_label).strong().color(st_col));
-                        ui.label(
-                            RichText::new(pt.onu_rx_dbm.map(|v| format!("{v:.1} dBm")).unwrap_or_else(|| "LOS".into()))
-                                .monospace()
-                                .color(st_col),
-                        );
-                        ui.label(
-                            RichText::new(pt.olt_rx_dbm.map(|v| format!("{v:.1} dBm")).unwrap_or_else(|| "LOS".into()))
-                                .monospace(),
-                        );
-                        ui.label(RichText::new(format!("-{:.1} dB", pt.downstream_loss_db)).monospace());
-                        ui.label(format!("{:.0} m", pt.total_km * 1000.0));
-                        ui.end_row();
-                    }
-                });
+                ui.label(
+                    RichText::new(pt.olt_rx_dbm.map(|v| format!("{v:.1} dBm")).unwrap_or_else(|| "LOS".into()))
+                        .monospace(),
+                );
+                ui.label(RichText::new(format!("-{:.1} dB", pt.downstream_loss_db)).monospace());
+                ui.label(format!("{:.0} m", pt.total_km * 1000.0));
+                if subtle_button(ui, p, "Trace", false).clicked() {
+                    jump_otdr = Some(pt.onu_id);
+                }
+                ui.end_row();
             }
         });
-    if !open {
-        pro.pon_status_node_id = None;
-    }
+        if let Some(onu_id) = jump_otdr {
+            pro.pon_otdr_onu_id = Some(onu_id);
+            pro.pon_tab = PonPanelTab::Otdr;
+        }
+    });
 }
 
-fn render_pon_settings_window(
-    ctx: &egui::Context,
-    _p: &ThemePalette,
+fn render_pon_settings_tab(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
     lab: &mut Lab,
     pro: &mut ProToolsUiState,
+    fiber_nodes: &[(u32, String)],
     workspace_dirty: &mut bool,
     toast: &mut Option<String>,
 ) {
-    let Some(nid) = pro.pon_settings_node_id else {
+    let Some(nid) = pro.pon_selected_node_id else {
+        notice_banner(ui, p, "Add an FTTH OLT, Splitter, or ONU to configure optical parameters.", p.info);
         return;
     };
-    let Some(node_snap) = lab.node(nid).cloned() else {
-        pro.pon_settings_node_id = None;
-        return;
-    };
+    let sel_label = fiber_nodes
+        .iter()
+        .find(|(id, _)| *id == nid)
+        .map(|(_, l)| l.clone())
+        .unwrap_or_else(|| "Select fiber device".to_string());
 
-    let mut open = true;
-    egui::Window::new(format!("PON Settings — {}", node_snap.name))
-        .id(egui::Id::new(("pro_pon_settings", nid)))
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .show(ctx, |ui| {
-            ui.set_min_width(340.0);
-            if let Some(n) = lab.node_mut(nid) {
-                egui::Grid::new("pon_set_grid").spacing([12.0, 8.0]).show(ui, |ui| {
-                    if n.kind == NodeKind::Splitter {
-                        ui.label("Splitter Ratio:");
-                        egui::ComboBox::from_id_salt("pon_spl_ratio")
-                            .selected_text(format!("{} (-{:.1} dB)", n.pon.splitter_ratio, n.pon.splitter_loss_db()))
-                            .show_ui(ui, |ui| {
-                                for r in ["1:2", "1:4", "1:8", "1:16", "1:32", "1:64"] {
-                                    if ui.selectable_value(&mut n.pon.splitter_ratio, r.to_string(), r).changed() {
-                                        *workspace_dirty = true;
-                                    }
+    ui.horizontal(|ui| {
+        ui.label("Optical Device:");
+        egui::ComboBox::from_id_salt("pon_cfg_node_sel")
+            .selected_text(sel_label)
+            .width(240.0)
+            .show_ui(ui, |ui| {
+                for (id, lbl) in fiber_nodes {
+                    ui.selectable_value(&mut pro.pon_selected_node_id, Some(*id), lbl);
+                }
+            });
+    });
+    ui.add_space(6.0);
+
+    section_card(ui, p, "OPTICAL TRANSCEIVER & AUTH", None, |ui| {
+        if let Some(n) = lab.node_mut(nid) {
+            egui::Grid::new("pon_set_grid").spacing([12.0, 8.0]).show(ui, |ui| {
+                if n.kind == NodeKind::Splitter {
+                    ui.label("Splitter Ratio:");
+                    egui::ComboBox::from_id_salt("pon_spl_ratio")
+                        .selected_text(format!("{} (-{:.1} dB)", n.pon.splitter_ratio, n.pon.splitter_loss_db()))
+                        .show_ui(ui, |ui| {
+                            for r in ["1:2", "1:4", "1:8", "1:16", "1:32", "1:64"] {
+                                if ui.selectable_value(&mut n.pon.splitter_ratio, r.to_string(), r).changed() {
+                                    *workspace_dirty = true;
                                 }
-                            });
-                        ui.end_row();
-                    } else {
-                        ui.label("Optical TX Power:");
-                        if ui.add(egui::Slider::new(&mut n.pon.tx_power_dbm, -2.0..=9.0).suffix(" dBm")).changed() {
-                            *workspace_dirty = true;
-                        }
-                        ui.end_row();
-
-                        ui.label("Serial Number (SN):");
-                        if ui.add(egui::TextEdit::singleline(&mut n.pon.serial_number).desired_width(190.0)).changed() {
-                            *workspace_dirty = true;
-                        }
-                        ui.end_row();
-
-                        ui.label("LOID / Auth:");
-                        if ui.add(egui::TextEdit::singleline(&mut n.pon.loid).desired_width(190.0)).changed() {
-                            *workspace_dirty = true;
-                        }
-                        ui.end_row();
-
-                        if n.kind == NodeKind::Onu {
-                            ui.label("Power Adapter:");
-                            if ui.checkbox(&mut n.pon.power_adapter_on, "Plugged in (uncheck to simulate Dying Gasp)").changed() {
-                                *workspace_dirty = true;
-                                *toast = Some(if n.pon.power_adapter_on {
-                                    format!("{} power adapter plugged in", n.name)
-                                } else {
-                                    format!("{} sent Dying Gasp (power lost)", n.name)
-                                });
                             }
-                            ui.end_row();
-                        }
+                        });
+                    ui.end_row();
+                } else {
+                    ui.label("Optical TX Power:");
+                    if ui.add(egui::Slider::new(&mut n.pon.tx_power_dbm, -2.0..=9.0).suffix(" dBm")).changed() {
+                        *workspace_dirty = true;
                     }
-                });
-            }
-        });
-    if !open {
-        pro.pon_settings_node_id = None;
-    }
+                    ui.end_row();
+
+                    ui.label("Serial Number (SN):");
+                    if ui.add(egui::TextEdit::singleline(&mut n.pon.serial_number).desired_width(190.0)).changed() {
+                        *workspace_dirty = true;
+                    }
+                    ui.end_row();
+
+                    ui.label("LOID / Auth:");
+                    if ui.add(egui::TextEdit::singleline(&mut n.pon.loid).desired_width(190.0)).changed() {
+                        *workspace_dirty = true;
+                    }
+                    ui.end_row();
+
+                    if n.kind == NodeKind::Onu {
+                        ui.label("Power Adapter:");
+                        if ui.checkbox(&mut n.pon.power_adapter_on, "Plugged in (uncheck to simulate Dying Gasp)").changed() {
+                            *workspace_dirty = true;
+                            *toast = Some(if n.pon.power_adapter_on {
+                                format!("{} power adapter plugged in", n.name)
+                            } else {
+                                format!("{} sent Dying Gasp (power lost)", n.name)
+                            });
+                        }
+                        ui.end_row();
+                    }
+                }
+            });
+        }
+    });
 }
 
-fn render_pon_otdr_window(
-    ctx: &egui::Context,
+fn render_pon_otdr_tab(
+    ui: &mut egui::Ui,
     p: &ThemePalette,
     lab: &Lab,
     pro: &mut ProToolsUiState,
 ) {
-    if !pro.pon_otdr_open {
-        return;
-    }
-    let mut open = pro.pon_otdr_open;
     let paths = compute_pon_paths_for_lab(lab, pro.pon_otdr_wavelength);
-
-    egui::Window::new("FTTH OTDR & VFL Optical Analyzer")
-        .id(egui::Id::new("pro_pon_otdr_win"))
-        .open(&mut open)
-        .collapsible(false)
-        .default_size([620.0, 460.0])
-        .resizable(true)
-        .show(ctx, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Target ONU:");
-                if pro.pon_otdr_onu_id.is_none() {
-                    pro.pon_otdr_onu_id = paths.first().map(|pt| pt.onu_id);
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Target ONU:");
+        if pro.pon_otdr_onu_id.is_none() {
+            pro.pon_otdr_onu_id = paths.first().map(|pt| pt.onu_id);
+        }
+        let cur_onu = pro
+            .pon_otdr_onu_id
+            .and_then(|id| paths.iter().find(|pt| pt.onu_id == id).map(|pt| format!("{} -> {}", pt.olt_name, pt.onu_name)))
+            .unwrap_or_else(|| "No PON path".to_string());
+        egui::ComboBox::from_id_salt("otdr_onu_sel")
+            .selected_text(cur_onu)
+            .width(180.0)
+            .show_ui(ui, |ui| {
+                for pt in &paths {
+                    ui.selectable_value(&mut pro.pon_otdr_onu_id, Some(pt.onu_id), format!("{} -> {}", pt.olt_name, pt.onu_name));
                 }
-                let cur_onu = pro
-                    .pon_otdr_onu_id
-                    .and_then(|id| paths.iter().find(|pt| pt.onu_id == id).map(|pt| format!("{} -> {}", pt.olt_name, pt.onu_name)))
-                    .unwrap_or_else(|| "No PON path".to_string());
-                egui::ComboBox::from_id_salt("otdr_onu_sel")
-                    .selected_text(cur_onu)
-                    .width(180.0)
-                    .show_ui(ui, |ui| {
-                        for pt in &paths {
-                            ui.selectable_value(&mut pro.pon_otdr_onu_id, Some(pt.onu_id), format!("{} -> {}", pt.olt_name, pt.onu_name));
-                        }
-                    });
-
-                ui.label("Wavelength:");
-                egui::ComboBox::from_id_salt("otdr_wl_sel")
-                    .selected_text(format!("{} nm", pro.pon_otdr_wavelength))
-                    .width(95.0)
-                    .show_ui(ui, |ui| {
-                        for wl in [1310u16, 1490, 1550, 1625, 1650] {
-                            ui.selectable_value(&mut pro.pon_otdr_wavelength, wl, format!("{wl} nm"));
-                        }
-                    });
-
-                ui.label("Pulse:");
-                egui::ComboBox::from_id_salt("otdr_pw_sel")
-                    .selected_text(format!("{} ns", pro.pon_otdr_pulse_ns))
-                    .width(85.0)
-                    .show_ui(ui, |ui| {
-                        for pw in [10u16, 30, 100, 300, 1000] {
-                            ui.selectable_value(&mut pro.pon_otdr_pulse_ns, pw, format!("{pw} ns"));
-                        }
-                    });
             });
-            ui.separator();
 
-            let Some(path) = pro
-                .pon_otdr_onu_id
-                .and_then(|id| paths.iter().find(|pt| pt.onu_id == id))
-                .or_else(|| paths.first())
-            else {
-                crate::ui_kit::notice_banner(
-                    ui,
-                    p,
-                    "Connect an FTTH OLT -> Splitter -> FTTH ONU with fiber cables to run an OTDR trace.",
-                    p.warn,
-                );
-                return;
-            };
+        ui.label("Wavelength:");
+        egui::ComboBox::from_id_salt("otdr_wl_sel")
+            .selected_text(format!("{} nm", pro.pon_otdr_wavelength))
+            .width(95.0)
+            .show_ui(ui, |ui| {
+                for wl in [1310u16, 1490, 1550, 1625, 1650] {
+                    ui.selectable_value(&mut pro.pon_otdr_wavelength, wl, format!("{wl} nm"));
+                }
+            });
 
-            // Graphical OTDR Backscatter Trace Plot (dB vs Distance km)
-            let plot_size = Vec2::new(ui.available_width().max(400.0), 210.0);
-            let (rect, _) = ui.allocate_exact_size(plot_size, Sense::hover());
-            let painter = ui.painter_at(rect);
-            painter.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(0x09, 0x11, 0x1E));
-            painter.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0_f32, p.border_strong), egui::StrokeKind::Inside);
+        ui.label("Pulse:");
+        egui::ComboBox::from_id_salt("otdr_pw_sel")
+            .selected_text(format!("{} ns", pro.pon_otdr_pulse_ns))
+            .width(85.0)
+            .show_ui(ui, |ui| {
+                for pw in [10u16, 30, 100, 300, 1000] {
+                    ui.selectable_value(&mut pro.pon_otdr_pulse_ns, pw, format!("{pw} ns"));
+                }
+            });
+    });
+    ui.add_space(6.0);
 
-            let max_km = (path.total_km * 1.15).max(1.0);
-            let max_db = 42.0_f32;
-            let pad_l = 44.0_f32;
-            let pad_b = 24.0_f32;
-            let pad_t = 16.0_f32;
-            let pad_r = 16.0_f32;
-            let inner = Rect::from_min_max(
-                Pos2::new(rect.min.x + pad_l, rect.min.y + pad_t),
-                Pos2::new(rect.max.x - pad_r, rect.max.y - pad_b),
-            );
+    let Some(path) = pro
+        .pon_otdr_onu_id
+        .and_then(|id| paths.iter().find(|pt| pt.onu_id == id))
+        .or_else(|| paths.first())
+    else {
+        notice_banner(
+            ui,
+            p,
+            "Connect an FTTH OLT -> Splitter -> FTTH ONU with fiber cables to run an OTDR trace.",
+            p.warn,
+        );
+        return;
+    };
 
-            // Grid lines
-            for i in 0..=4 {
-                let frac = i as f32 / 4.0;
-                let y = inner.min.y + inner.height() * frac;
-                painter.line_segment(
-                    [Pos2::new(inner.min.x, y), Pos2::new(inner.max.x, y)],
-                    Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(148, 163, 184, 35)),
-                );
-                let db_val = -frac * max_db;
-                painter.text(
-                    Pos2::new(inner.min.x - 4.0, y),
-                    Align2::RIGHT_CENTER,
-                    format!("{db_val:.0}dB"),
-                    FontId::monospace(9.0),
-                    p.fg_dim,
-                );
-            }
-            for i in 0..=4 {
-                let frac = i as f32 / 4.0;
-                let x = inner.min.x + inner.width() * frac;
-                painter.line_segment(
-                    [Pos2::new(x, inner.min.y), Pos2::new(x, inner.max.y)],
-                    Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(148, 163, 184, 35)),
-                );
-                painter.text(
-                    Pos2::new(x, inner.max.y + 12.0),
-                    Align2::CENTER_CENTER,
-                    format!("{:.2}km", frac * max_km),
-                    FontId::monospace(9.0),
-                    p.fg_dim,
-                );
-            }
+    // Graphical OTDR Backscatter Trace Plot (dB vs Distance km)
+    let plot_size = Vec2::new(ui.available_width().max(400.0), 205.0);
+    let (rect, _) = ui.allocate_exact_size(plot_size, Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(0x09, 0x11, 0x1E));
+    painter.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0_f32, p.border_strong), egui::StrokeKind::Inside);
 
-            // Build trace samples across 140 points using wavelength slope & pulse width physics
-            let mut pts = Vec::with_capacity(145);
-            let slope = fiber_slope_db_per_km(pro.pon_otdr_wavelength);
-            // Pulse width governs event dead zone (~0.1m/ns) and dynamic range (longer pulse = deeper reach, wider spike)
-            let dead_zone_m = (pro.pon_otdr_pulse_ns as f32 * 0.12).clamp(1.2, 120.0);
-            let spike_half_km = (dead_zone_m / 1000.0).max(max_km * 0.008);
-            let dyn_range_db = match pro.pon_otdr_pulse_ns {
-                0..=15 => 28.0_f32,
-                16..=50 => 32.0_f32,
-                51..=150 => 36.0_f32,
-                151..=400 => 39.0_f32,
-                _ => 42.0_f32,
-            };
-            let end_km = path.cut_at_km.unwrap_or(path.total_km);
-            for s in 0..=140 {
-                let d = (s as f32 / 140.0) * max_km;
-                let noise = ((s as f32 * 13.7).sin() * 1.1) + ((s as f32 * 29.3).cos() * 0.4);
-                let mut level_db = if d > end_km + spike_half_km {
-                    -dyn_range_db + noise
-                } else {
-                    let mut loss = d * slope;
-                    for ev in &path.events {
-                        if d >= ev.distance_km && ev.distance_km <= end_km && !ev.label.contains("FIBER BREAK") {
-                            loss += ev.loss_db;
-                        }
-                    }
-                    let mut v = -(loss.min(dyn_range_db));
-                    // Add reflection spikes whose width scales with pulse width dead zone
-                    for ev in &path.events {
-                        if ev.reflection_db > 0.0 && (d - ev.distance_km).abs() <= spike_half_km {
-                            v = (v + ev.reflection_db).min(0.0);
-                        }
-                    }
-                    v
-                };
-                level_db = level_db.clamp(-max_db, 0.0);
-                let x = inner.min.x + (d / max_km) * inner.width();
-                let y = inner.min.y + (-level_db / max_db) * inner.height();
-                pts.push(Pos2::new(x, y));
-            }
-            painter.add(Shape::line(pts, Stroke::new(1.8_f32, Color32::from_rgb(0x38, 0xBD, 0xF8))));
+    let max_km = (path.total_km * 1.15).max(1.0);
+    let max_db = 42.0_f32;
+    let pad_l = 44.0_f32;
+    let pad_b = 24.0_f32;
+    let pad_t = 16.0_f32;
+    let pad_r = 16.0_f32;
+    let inner = Rect::from_min_max(
+        Pos2::new(rect.min.x + pad_l, rect.min.y + pad_t),
+        Pos2::new(rect.max.x - pad_r, rect.max.y - pad_b),
+    );
 
-            // Mark fault / splitter markers
+    for i in 0..=4 {
+        let frac = i as f32 / 4.0;
+        let y = inner.min.y + inner.height() * frac;
+        painter.line_segment(
+            [Pos2::new(inner.min.x, y), Pos2::new(inner.max.x, y)],
+            Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(148, 163, 184, 35)),
+        );
+        painter.text(
+            Pos2::new(inner.min.x - 4.0, y),
+            Align2::RIGHT_CENTER,
+            format!("{:.0}dB", -frac * max_db),
+            FontId::monospace(9.0),
+            p.fg_dim,
+        );
+    }
+    for i in 0..=4 {
+        let frac = i as f32 / 4.0;
+        let x = inner.min.x + inner.width() * frac;
+        painter.line_segment(
+            [Pos2::new(x, inner.min.y), Pos2::new(x, inner.max.y)],
+            Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(148, 163, 184, 35)),
+        );
+        painter.text(
+            Pos2::new(x, inner.max.y + 12.0),
+            Align2::CENTER_CENTER,
+            format!("{:.2}km", frac * max_km),
+            FontId::monospace(9.0),
+            p.fg_dim,
+        );
+    }
+
+    let mut pts = Vec::with_capacity(145);
+    let slope = fiber_slope_db_per_km(pro.pon_otdr_wavelength);
+    let dead_zone_m = (pro.pon_otdr_pulse_ns as f32 * 0.12).clamp(1.2, 120.0);
+    let spike_half_km = (dead_zone_m / 1000.0).max(max_km * 0.008);
+    let dyn_range_db = match pro.pon_otdr_pulse_ns {
+        0..=15 => 28.0_f32,
+        16..=50 => 32.0_f32,
+        51..=150 => 36.0_f32,
+        151..=400 => 39.0_f32,
+        _ => 42.0_f32,
+    };
+    let end_km = path.cut_at_km.unwrap_or(path.total_km);
+    for s in 0..=140 {
+        let d = (s as f32 / 140.0) * max_km;
+        let noise = ((s as f32 * 13.7).sin() * 1.1) + ((s as f32 * 29.3).cos() * 0.4);
+        let mut level_db = if d > end_km + spike_half_km {
+            -dyn_range_db + noise
+        } else {
+            let mut loss = d * slope;
             for ev in &path.events {
-                if ev.distance_km > max_km {
-                    continue;
+                if d >= ev.distance_km && ev.distance_km <= end_km && !ev.label.contains("FIBER BREAK") {
+                    loss += ev.loss_db;
                 }
-                let x = inner.min.x + (ev.distance_km / max_km) * inner.width();
-                let col = if ev.is_fault { p.danger } else { p.warn };
-                painter.line_segment(
-                    [Pos2::new(x, inner.min.y), Pos2::new(x, inner.max.y)],
-                    Stroke::new(1.0_f32, p.tint(col, 110)),
-                );
             }
-
-            ui.add_space(8.0);
-            // Optical Power + Pulse Telemetry + VFL Red Laser Readout
-            ui.horizontal_wrapped(|ui| {
-                badge(
-                    ui,
-                    &format!("Status: {}", path.state_label),
-                    if path.cut_at_km.is_some() { p.danger } else { p.accent },
-                    p.tint(if path.cut_at_km.is_some() { p.danger } else { p.accent }, 26),
-                );
-                badge(
-                    ui,
-                    &format!(
-                        "{}nm Loss: -{:.1} dB · Dead Zone: {:.0}m · Range: {:.0} dB",
-                        path.otdr_wavelength_nm, path.otdr_loss_db, dead_zone_m, dyn_range_db
-                    ),
-                    p.info,
-                    p.tint(p.info, 22),
-                );
-                let vfl = if let Some(ckm) = path.cut_at_km {
-                    format!("VFL Red Laser Glow: FIBER BREAK at {:.0} m", ckm * 1000.0)
-                } else {
-                    format!("VFL Red Laser: Visible cleanly at {} ({:.0} m)", path.onu_name, path.total_km * 1000.0)
-                };
-                ui.label(RichText::new(vfl).strong().color(if path.cut_at_km.is_some() { p.danger } else { p.info }));
-            });
-
-            ui.add_space(6.0);
-            egui::Grid::new("otdr_events_tbl").striped(true).spacing([12.0, 4.0]).show(ui, |ui| {
-                ui.label(RichText::new("Distance").strong());
-                ui.label(RichText::new("Event").strong());
-                ui.label(RichText::new("Loss").strong());
-                ui.label(RichText::new("Reflection").strong());
-                ui.end_row();
-                for ev in &path.events {
-                    ui.label(RichText::new(format!("{:.0} m", ev.distance_km * 1000.0)).monospace());
-                    ui.label(RichText::new(&ev.label).color(if ev.is_fault { p.danger } else { p.fg }));
-                    ui.label(RichText::new(format!("-{:.2} dB", ev.loss_db)).monospace());
-                    ui.label(if ev.reflection_db > 0.0 {
-                        format!("+{:.1} dB", ev.reflection_db)
-                    } else {
-                        "—".to_string()
-                    });
-                    ui.end_row();
+            let mut v = -(loss.min(dyn_range_db));
+            for ev in &path.events {
+                if ev.reflection_db > 0.0 && (d - ev.distance_km).abs() <= spike_half_km {
+                    v = (v + ev.reflection_db).min(0.0);
                 }
+            }
+            v
+        };
+        level_db = level_db.clamp(-max_db, 0.0);
+        let x = inner.min.x + (d / max_km) * inner.width();
+        let y = inner.min.y + (-level_db / max_db) * inner.height();
+        pts.push(Pos2::new(x, y));
+    }
+    painter.add(Shape::line(pts, Stroke::new(1.8_f32, Color32::from_rgb(0x38, 0xBD, 0xF8))));
+
+    for ev in &path.events {
+        if ev.distance_km > max_km {
+            continue;
+        }
+        let x = inner.min.x + (ev.distance_km / max_km) * inner.width();
+        let col = if ev.is_fault { p.danger } else { p.warn };
+        painter.line_segment(
+            [Pos2::new(x, inner.min.y), Pos2::new(x, inner.max.y)],
+            Stroke::new(1.0_f32, p.tint(col, 110)),
+        );
+    }
+
+    ui.add_space(8.0);
+    ui.horizontal_wrapped(|ui| {
+        soft_badge(
+            ui,
+            p,
+            &format!("Status: {}", path.state_label),
+            if path.cut_at_km.is_some() { p.danger } else { p.accent },
+        );
+        soft_badge(
+            ui,
+            p,
+            &format!(
+                "{}nm Loss: -{:.1} dB · Dead Zone: {:.0}m · Range: {:.0} dB",
+                path.otdr_wavelength_nm, path.otdr_loss_db, dead_zone_m, dyn_range_db
+            ),
+            p.info,
+        );
+        let vfl = if let Some(ckm) = path.cut_at_km {
+            format!("VFL Red Laser Glow: FIBER BREAK at {:.0} m", ckm * 1000.0)
+        } else {
+            format!("VFL Red Laser: Visible cleanly at {} ({:.0} m)", path.onu_name, path.total_km * 1000.0)
+        };
+        ui.label(RichText::new(vfl).strong().color(if path.cut_at_km.is_some() { p.danger } else { p.info }));
+    });
+
+    ui.add_space(6.0);
+    egui::Grid::new("otdr_events_tbl").striped(true).spacing([12.0, 4.0]).show(ui, |ui| {
+        for h in ["Distance", "Event", "Loss", "Reflection"] {
+            ui.label(RichText::new(h).size(10.5).strong().color(p.fg_dim));
+        }
+        ui.end_row();
+        for ev in &path.events {
+            ui.label(RichText::new(format!("{:.0} m", ev.distance_km * 1000.0)).monospace());
+            ui.label(RichText::new(&ev.label).color(if ev.is_fault { p.danger } else { p.fg }));
+            ui.label(RichText::new(format!("-{:.2} dB", ev.loss_db)).monospace());
+            ui.label(if ev.reflection_db > 0.0 {
+                format!("+{:.1} dB", ev.reflection_db)
+            } else {
+                "—".to_string()
             });
-        });
-    pro.pon_otdr_open = open;
+            ui.end_row();
+        }
+    });
 }
 
 fn render_fiber_link_modal(
@@ -1819,7 +1987,7 @@ fn render_fiber_link_modal(
         });
 
     if open_otdr {
-        pro.pon_otdr_open = true;
+        pro.open_pon_otdr(None);
         open = false;
     }
     if !open {
@@ -1869,8 +2037,16 @@ fn render_nmap_window(
         .resizable(true)
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                badge(ui, "NMAP SCANNER", p.primary, p.tint(p.primary, 28));
-                ui.label(RichText::new("Scans run safely inside the lab topology only.").size(11.5).color(p.fg_muted));
+                soft_badge(ui, p, "NMAP SCANNER", p.primary);
+                ui.label(
+                    RichText::new(if lab.mode == LabMode::Simulation {
+                        "ACL-aware lab topology port audit (honors Firewall rules)."
+                    } else {
+                        "Real VM / Docker topology audit — run real 'nmap' in a Kali/Ubuntu terminal for live packet scans."
+                    })
+                    .size(11.5)
+                    .color(p.fg_muted),
+                );
             });
             ui.separator();
 
@@ -2035,7 +2211,7 @@ mod tests {
     fn rf_wall_attenuates_wifi_signal_realistically() {
         let mut cfg = RfLabConfig { enabled: true, ..Default::default() };
         let tx_rf = RfNodeConfig { radio_enabled: true, band: RfBand::Band5, tx_power_dbm: 20.0, ..Default::default() };
-        let open_sig = compute_rf_signal_at_point(&cfg, Pos2::new(0.0, 0.0), &tx_rf, Pos2::new(200.0, 0.0), None);
+        let open_sig = compute_rf_signal_between_floors(&cfg, Pos2::new(0.0, 0.0), &tx_rf, 0, Pos2::new(200.0, 0.0), None, 0);
 
         cfg.walls.push(RfWall {
             id: 1,
@@ -2046,7 +2222,7 @@ mod tests {
             material: RfWallMaterial::Concrete,
             floor: 0,
         });
-        let walled_sig = compute_rf_signal_at_point(&cfg, Pos2::new(0.0, 0.0), &tx_rf, Pos2::new(200.0, 0.0), None);
+        let walled_sig = compute_rf_signal_between_floors(&cfg, Pos2::new(0.0, 0.0), &tx_rf, 0, Pos2::new(200.0, 0.0), None, 0);
         assert_eq!(walled_sig.walls_crossed, 1);
         assert!(walled_sig.dbm < open_sig.dbm - 12.0);
     }
@@ -2133,5 +2309,20 @@ mod tests {
 
         let (err_lines, _) = run_lab_nmap_scan(&lab, Some(r1), "nmap -p 80,443");
         assert!(err_lines.iter().any(|l| l.starts_with("Error:")));
+
+        // Blocking TCP/9100 on PRN1 via Firewall ACL must report 9100/tcp as `filtered` while 80/tcp stays `open`
+        lab.node_mut(prn).unwrap().firewall_rules.push(FirewallRule {
+            id: 1,
+            enabled: true,
+            action: FirewallAction::Deny,
+            protocol: FirewallProto::Tcp,
+            src_cidr: None,
+            dst_cidr: None,
+            dst_port: Some(9100),
+            comment: "Block JetDirect".into(),
+        });
+        let (acl_lines, _) = run_lab_nmap_scan(&lab, Some(r1), "nmap -p 80,9100 192.168.10.50");
+        assert!(acl_lines.iter().any(|l| l.contains("9100/tcp") && l.contains("filtered")));
+        assert!(acl_lines.iter().any(|l| l.contains("80/tcp") && l.contains("open")));
     }
 }

@@ -14,8 +14,8 @@ use crate::qemu_engine::{
 };
 use crate::theme::{soft_badge, ThemePalette};
 use crate::ui_kit::{
-    action_button, caption, copy_chip, kv_grid, kv_row, section_heading, status_dot_pill, BtnKind,
-    SP_M, SP_S, SP_XS,
+    action_button, caption, copy_chip, icon_action_button, kv_grid, kv_row, section_heading,
+    status_dot_pill, BtnKind, UiIcon, SP_M, SP_S, SP_XS,
 };
 use egui::{Color32, CornerRadius, Margin, RichText, Sense, Stroke, Vec2};
 use std::collections::{HashMap, HashSet};
@@ -235,21 +235,21 @@ fn render_node_inspector(
     if engine.has_power() {
         ui.columns(2, |cols| {
             if running {
-                if action_button(&mut cols[0], p, "Power Off", BtnKind::Danger, true).clicked() {
+                if icon_action_button(&mut cols[0], p, UiIcon::Power, "Power Off", Some(p.danger), BtnKind::Danger, true).clicked() {
                     actions.push(CanvasAction::NodePowerToggle(nid));
                 }
                 let can_restart = matches!(engine, NodeEngine::Docker | NodeEngine::RealQemu | NodeEngine::Simulation);
                 cols[1].add_enabled_ui(can_restart, |ui| {
-                    if action_button(ui, p, "Restart", BtnKind::Neutral, true).clicked() {
+                    if icon_action_button(ui, p, UiIcon::Refresh, "Restart", Some(p.violet), BtnKind::Neutral, true).clicked() {
                         actions.push(CanvasAction::NodeReboot(nid));
                     }
                 });
             } else {
-                if action_button(&mut cols[0], p, "Power On", BtnKind::Primary, true).clicked() {
+                if icon_action_button(&mut cols[0], p, UiIcon::Play, "Power On", None, BtnKind::Primary, true).clicked() {
                     actions.push(CanvasAction::NodePowerToggle(nid));
                 }
                 cols[1].add_enabled_ui(false, |ui| {
-                    action_button(ui, p, "Restart", BtnKind::Neutral, true);
+                    icon_action_button(ui, p, UiIcon::Refresh, "Restart", None, BtnKind::Neutral, true);
                 });
             }
         });
@@ -347,7 +347,7 @@ fn render_node_inspector(
     render_node_tools(ui, p, c, node, engine, actions);
 
     ui.add_space(SP_M);
-    if action_button(ui, p, "Delete Device", BtnKind::Danger, true).clicked() {
+    if icon_action_button(ui, p, UiIcon::Trash, "Delete Device", None, BtnKind::Danger, true).clicked() {
         actions.push(CanvasAction::DeleteNode(nid));
     }
     ui.add_space(SP_M);
@@ -365,17 +365,17 @@ fn render_open_actions(
     match engine {
         NodeEngine::BuiltInOffice => {
             let kind = if running { BtnKind::Primary } else { BtnKind::Neutral };
-            if action_button(ui, p, "Open Device Panel", kind, true).clicked() {
+            if icon_action_button(ui, p, UiIcon::Monitor, "Open Device Panel", Some(p.accent), kind, true).clicked() {
                 actions.push(CanvasAction::OpenOfficePanel(nid));
             }
         }
         NodeEngine::Docker => {
-            let (lbl, act) = if running {
-                ("Open Shell", CanvasAction::OpenNativeTerminal { node_id: nid, ssh: false })
+            let (lbl, act, ic) = if running {
+                ("Open Shell", CanvasAction::OpenNativeTerminal { node_id: nid, ssh: false }, UiIcon::Terminal)
             } else {
-                ("Start & Open Shell", CanvasAction::BootAndOpenTerminal(nid))
+                ("Start & Open Shell", CanvasAction::BootAndOpenTerminal(nid), UiIcon::Play)
             };
-            if action_button(ui, p, lbl, BtnKind::Neutral, true).clicked() {
+            if icon_action_button(ui, p, ic, lbl, Some(p.accent), BtnKind::Neutral, true).clicked() {
                 actions.push(act);
             }
         }
@@ -386,51 +386,73 @@ fn render_open_actions(
                 } else {
                     ("Start & Open Desktop", CanvasAction::BootAndOpenDesktop(nid))
                 };
-                if action_button(ui, p, lbl, BtnKind::Neutral, true).clicked() {
+                if icon_action_button(ui, p, UiIcon::Monitor, lbl, Some(p.violet), BtnKind::Neutral, true).clicked() {
                     actions.push(act);
                 }
                 ui.add_space(SP_XS);
             }
-            let (lbl, act) = if running {
-                ("Open Terminal", CanvasAction::OpenNativeTerminal { node_id: nid, ssh: false })
+            let (lbl, act, ic) = if running {
+                ("Open Terminal", CanvasAction::OpenNativeTerminal { node_id: nid, ssh: false }, UiIcon::Terminal)
             } else {
-                ("Start & Open Terminal", CanvasAction::BootAndOpenTerminal(nid))
+                ("Start & Open Terminal", CanvasAction::BootAndOpenTerminal(nid), UiIcon::Play)
             };
-            if action_button(ui, p, lbl, BtnKind::Neutral, true).clicked() {
+            if icon_action_button(ui, p, ic, lbl, Some(p.accent), BtnKind::Neutral, true).clicked() {
                 actions.push(act);
             }
             if running {
                 ui.add_space(SP_XS);
-                if action_button(ui, p, "Open SSH", BtnKind::Ghost, true).clicked() {
+                if icon_action_button(ui, p, UiIcon::Ssh, "Open SSH", Some(p.info), BtnKind::Ghost, true).clicked() {
                     actions.push(CanvasAction::OpenNativeTerminal { node_id: nid, ssh: true });
                 }
             }
         }
         NodeEngine::OpticalPon => {
-            if action_button(ui, p, "PON Optical Status", BtnKind::Neutral, true).clicked() {
+            if icon_action_button(
+                ui,
+                p,
+                UiIcon::Fiber,
+                "PON Optical Status",
+                Some(Color32::from_rgb(0xEA, 0xB3, 0x08)),
+                BtnKind::Neutral,
+                true,
+            )
+            .clicked()
+            {
                 actions.push(CanvasAction::OpenPonStatus(nid));
             }
         }
         NodeEngine::Simulation => {
             if node.kind == NodeKind::Proxmox {
                 let kind = if running { BtnKind::Primary } else { BtnKind::Neutral };
-                if action_button(ui, p, "Open Proxmox UI (:8006)", kind, true).clicked() {
+                if icon_action_button(
+                    ui,
+                    p,
+                    UiIcon::Monitor,
+                    "Open Proxmox UI (:8006)",
+                    Some(Color32::from_rgb(0xE5, 0x70, 0x00)),
+                    kind,
+                    true,
+                )
+                .clicked()
+                {
                     actions.push(CanvasAction::OpenProxmoxPanel(nid));
                 }
                 ui.add_space(SP_XS);
             }
             if node.kind == NodeKind::Pc {
-                if action_button(ui, p, "Open Desktop", BtnKind::Neutral, true).clicked() {
+                if icon_action_button(ui, p, UiIcon::Monitor, "Open Desktop", Some(p.violet), BtnKind::Neutral, true).clicked() {
                     actions.push(CanvasAction::OpenDesktop(nid));
                 }
                 ui.add_space(SP_XS);
             }
-            if node.kind.has_console() && action_button(ui, p, "Open Console", BtnKind::Neutral, true).clicked() {
+            if node.kind.has_console()
+                && icon_action_button(ui, p, UiIcon::Terminal, "Open Console", Some(p.accent), BtnKind::Neutral, true).clicked()
+            {
                 actions.push(CanvasAction::OpenConsole(nid));
             }
             if node.kind.is_office_device() {
                 ui.add_space(SP_XS);
-                if action_button(ui, p, "Open Device Panel", BtnKind::Neutral, true).clicked() {
+                if icon_action_button(ui, p, UiIcon::Monitor, "Open Device Panel", Some(p.accent), BtnKind::Neutral, true).clicked() {
                     actions.push(CanvasAction::OpenOfficePanel(nid));
                 }
             }
@@ -753,9 +775,17 @@ fn render_switch_mac_table(
         caption(ui, p, &format!("+{} more learned MAC(s)", entries.len() - 24));
     }
     ui.add_space(SP_XS);
-    if action_button(ui, p, "Flush MAC Table", BtnKind::Ghost, true).clicked() {
+    if icon_action_button(ui, p, UiIcon::Wipe, "Flush MAC Table", Some(p.warn), BtnKind::Ghost, true).clicked() {
         actions.push(CanvasAction::ClearSwitchMacTable(switch_id));
     }
+}
+
+struct NodeToolItem {
+    icon: UiIcon,
+    color: Color32,
+    label: &'static str,
+    tooltip: &'static str,
+    action: CanvasAction,
 }
 
 fn render_node_tools(
@@ -768,90 +798,194 @@ fn render_node_tools(
 ) {
     let nid = node.id;
     let is_real = c.lab.mode == LabMode::RealQemu;
-    let mut tools: Vec<(String, CanvasAction)> = Vec::new();
+    let mut tools: Vec<NodeToolItem> = Vec::new();
 
-    tools.push(("Access Info".to_string(), CanvasAction::ShowLoginInfo(nid)));
+    tools.push(NodeToolItem {
+        icon: UiIcon::Key,
+        color: p.warn,
+        label: "Access Info",
+        tooltip: "Show login credentials & forwarded host ports",
+        action: CanvasAction::ShowLoginInfo(nid),
+    });
     if is_real
         && !matches!(node.kind, NodeKind::Hub | NodeKind::Internet)
         && !node.kind.is_fiber_device()
     {
-        tools.push(("Hardware / Engine".to_string(), CanvasAction::OpenEditEngine(nid)));
+        tools.push(NodeToolItem {
+            icon: UiIcon::Cpu,
+            color: p.violet,
+            label: "HW / Engine",
+            tooltip: "Edit engine mode (Built-in / Docker / QEMU), image, CPU, RAM, NIC & Boot ISO",
+            action: CanvasAction::OpenEditEngine(nid),
+        });
         if engine == NodeEngine::RealQemu && c.qemu.has_node_overlay_disk(&c.lab.id, nid) {
-            tools.push((
-                "Save Disk as Base Image".to_string(),
-                CanvasAction::ExportNodeDiskAsBase(nid),
-            ));
+            tools.push(NodeToolItem {
+                icon: UiIcon::Save,
+                color: p.accent,
+                label: "Save Base Disk",
+                tooltip: "Flatten this VM's overlay disk into a reusable base .qcow2 image",
+                action: CanvasAction::ExportNodeDiskAsBase(nid),
+            });
         }
     }
     if is_real && node.kind == NodeKind::Switch && node.vm_image_path.is_none() {
-        tools.push(("Configure VLAN / Ports".to_string(), CanvasAction::OpenQuickConfig(nid)));
+        tools.push(NodeToolItem {
+            icon: UiIcon::Layers,
+            color: p.info,
+            label: "VLAN / Ports",
+            tooltip: "Configure 802.1Q VLAN access & trunk ports",
+            action: CanvasAction::OpenQuickConfig(nid),
+        });
     }
     if !is_real {
-        tools.push(("Configure IP / OSPF".to_string(), CanvasAction::OpenQuickConfig(nid)));
-        tools.push(("Routes & Addresses".to_string(), CanvasAction::InspectNode(nid)));
+        tools.push(NodeToolItem {
+            icon: UiIcon::Sliders,
+            color: p.primary,
+            label: "IP / OSPF",
+            tooltip: "Configure interface IPv4, gateway, and OSPF settings",
+            action: CanvasAction::OpenQuickConfig(nid),
+        });
+        tools.push(NodeToolItem {
+            icon: UiIcon::Route,
+            color: p.info,
+            label: "Routes & IPs",
+            tooltip: "Inspect routing table and interface addresses",
+            action: CanvasAction::InspectNode(nid),
+        });
         if !node.kind.is_l2_transparent() && node.kind != NodeKind::Internet {
-            tools.push((
-                "Packet Flow Debugger".to_string(),
-                CanvasAction::OpenPacketFlowDebugger {
+            tools.push(NodeToolItem {
+                icon: UiIcon::Route,
+                color: p.primary,
+                label: "Packet Flow",
+                tooltip: "Open hop-by-hop Packet Flow Debugger",
+                action: CanvasAction::OpenPacketFlowDebugger {
                     src_node_id: Some(nid),
                     firewall_tab: false,
                 },
-            ));
+            });
         }
         if node.kind.is_l3_router() || matches!(node.kind, NodeKind::Server | NodeKind::Proxmox) {
-            tools.push((
-                "Firewall ACLs".to_string(),
-                CanvasAction::OpenPacketFlowDebugger {
+            tools.push(NodeToolItem {
+                icon: UiIcon::Shield,
+                color: p.danger,
+                label: "Firewall ACL",
+                tooltip: "Configure ordered ALLOW/DENY Firewall ACL rules",
+                action: CanvasAction::OpenPacketFlowDebugger {
                     src_node_id: Some(nid),
                     firewall_tab: true,
                 },
-            ));
-            tools.push((
-                "DHCP & DNS".to_string(),
-                CanvasAction::OpenNetServices {
+            });
+            tools.push(NodeToolItem {
+                icon: UiIcon::Server,
+                color: p.info,
+                label: "DHCP & DNS",
+                tooltip: "Manage DHCP pools, leases & internal DNS records",
+                action: CanvasAction::OpenNetServices {
                     node_id: Some(nid),
                     tab: 0,
                 },
-            ));
+            });
         }
         if node.kind.is_l3_router() {
-            tools.push((
-                "BGP Multi-AS".to_string(),
-                CanvasAction::OpenNetServices {
+            tools.push(NodeToolItem {
+                icon: UiIcon::Globe,
+                color: p.violet,
+                label: "BGP Multi-AS",
+                tooltip: "Configure AS number, eBGP/iBGP peers & advertised prefixes",
+                action: CanvasAction::OpenNetServices {
                     node_id: Some(nid),
                     tab: 2,
                 },
-            ));
+            });
         }
     }
-    tools.push(("Rename".to_string(), CanvasAction::OpenRenameNode(nid)));
+    tools.push(NodeToolItem {
+        icon: UiIcon::Edit,
+        color: p.fg_muted,
+        label: "Rename",
+        tooltip: "Rename this device",
+        action: CanvasAction::OpenRenameNode(nid),
+    });
     if !node.kind.is_l2_transparent() && node.kind != NodeKind::Internet {
-        tools.push(("Traffic Test (iperf3)".to_string(), CanvasAction::OpenTrafficGen(Some(nid))));
-        tools.push(("File Download Test".to_string(), CanvasAction::OpenDownloadSim(Some(nid))));
-        tools.push(("Nmap Scan".to_string(), CanvasAction::OpenNmap(Some(nid))));
+        tools.push(NodeToolItem {
+            icon: UiIcon::Gauge,
+            color: p.accent,
+            label: "Traffic iperf3",
+            tooltip: "Run TCP/UDP throughput benchmark from this device",
+            action: CanvasAction::OpenTrafficGen(Some(nid)),
+        });
+        tools.push(NodeToolItem {
+            icon: UiIcon::Download,
+            color: p.info,
+            label: "Download Test",
+            tooltip: "Simulate file download over live link/RF conditions",
+            action: CanvasAction::OpenDownloadSim(Some(nid)),
+        });
+        tools.push(NodeToolItem {
+            icon: UiIcon::Radar,
+            color: p.warn,
+            label: "Nmap Scan",
+            tooltip: "Open ACL-aware Nmap Security Scanner",
+            action: CanvasAction::OpenNmap(Some(nid)),
+        });
     }
     if node.kind == NodeKind::WifiAp {
         let cap_on = c.active_captures.contains(&CaptureTarget::WifiAp(nid));
-        tools.push((
-            if cap_on { "Stop WiFi Capture" } else { "WiFi Wireshark" }.to_string(),
-            CanvasAction::ToggleWiresharkWifi { node_id: nid, radiotap: true },
-        ));
-        tools.push(("RF Heatmap".to_string(), CanvasAction::OpenRfWorld));
+        tools.push(NodeToolItem {
+            icon: UiIcon::Wifi,
+            color: if cap_on { p.danger } else { p.info },
+            label: if cap_on { "Stop Capture" } else { "WiFi Capture" },
+            tooltip: "Capture 802.11 Radiotap frames in Wireshark",
+            action: CanvasAction::ToggleWiresharkWifi { node_id: nid, radiotap: true },
+        });
+        tools.push(NodeToolItem {
+            icon: UiIcon::Wifi,
+            color: p.violet,
+            label: "RF Heatmap",
+            tooltip: "Open unified RF Radio World (Coverage, Walls & Antenna)",
+            action: CanvasAction::OpenRfWorld,
+        });
+    }
+    if node.kind.is_fiber_device() {
+        tools.push(NodeToolItem {
+            icon: UiIcon::Fiber,
+            color: Color32::from_rgb(0xEA, 0xB3, 0x08),
+            label: "OTDR Trace",
+            tooltip: "Open FTTH / GPON Optical Lab & OTDR trace",
+            action: CanvasAction::OpenPonOtdr(if node.kind == NodeKind::Onu { Some(nid) } else { None }),
+        });
     }
     if matches!(engine, NodeEngine::RealQemu | NodeEngine::Docker | NodeEngine::Simulation) && !node.kind.is_fiber_device() {
-        let lbl = match engine {
-            NodeEngine::Simulation => "Reset Config",
-            NodeEngine::Docker => "Reset Storage",
-            _ => "Reset Disk",
+        let (lbl, tip) = match engine {
+            NodeEngine::Simulation => ("Reset Config", "Reset this node's simulation configuration"),
+            NodeEngine::Docker => ("Reset Storage", "Remove & recreate this container's writable layer"),
+            _ => ("Reset Disk", "Wipe this VM's copy-on-write disk overlay"),
         };
-        tools.push((lbl.to_string(), CanvasAction::NodeWipe(nid)));
+        tools.push(NodeToolItem {
+            icon: UiIcon::Wipe,
+            color: p.danger,
+            label: lbl,
+            tooltip: tip,
+            action: CanvasAction::NodeWipe(nid),
+        });
     }
 
     for pair in tools.chunks(2) {
         ui.columns(2, |cols| {
-            for (i, (lbl, act)) in pair.iter().enumerate() {
-                if action_button(&mut cols[i], p, lbl, BtnKind::Ghost, true).clicked() {
-                    actions.push(act.clone());
+            for (i, item) in pair.iter().enumerate() {
+                if icon_action_button(
+                    &mut cols[i],
+                    p,
+                    item.icon,
+                    item.label,
+                    Some(item.color),
+                    BtnKind::Ghost,
+                    true,
+                )
+                .on_hover_text(item.tooltip)
+                .clicked()
+                {
+                    actions.push(item.action.clone());
                 }
             }
         });
@@ -910,15 +1044,15 @@ fn render_link_inspector(
 
     // ---- Primary actions ----
     ui.columns(2, |cols| {
-        let (lbl, kind) = if link.up {
-            ("Unplug Cable", BtnKind::Neutral)
+        let (lbl, kind, ic) = if link.up {
+            ("Unplug Cable", BtnKind::Neutral, UiIcon::Cable)
         } else {
-            ("Plug In Cable", BtnKind::Primary)
+            ("Plug In Cable", BtnKind::Primary, UiIcon::Cable)
         };
-        if action_button(&mut cols[0], p, lbl, kind, true).clicked() {
+        if icon_action_button(&mut cols[0], p, ic, lbl, Some(p.accent), kind, true).clicked() {
             actions.push(CanvasAction::ToggleLinkUp(lid));
         }
-        if action_button(&mut cols[1], p, "Link Quality", BtnKind::Neutral, true).clicked() {
+        if icon_action_button(&mut cols[1], p, UiIcon::Sliders, "Link Quality", Some(p.primary), BtnKind::Neutral, true).clicked() {
             actions.push(CanvasAction::OpenLinkImpairment(lid));
         }
     });
@@ -974,27 +1108,43 @@ fn render_link_inspector(
     } else {
         ("Open in Wireshark", BtnKind::Primary)
     };
-    if action_button(ui, p, ws_lbl, ws_kind, true).clicked() {
+    if icon_action_button(ui, p, UiIcon::Capture, ws_lbl, None, ws_kind, true).clicked() {
         actions.push(CanvasAction::ToggleWiresharkCable(lid));
     }
     ui.add_space(SP_XS);
     ui.columns(2, |cols| {
-        if action_button(&mut cols[0], p, "Packet Capture", BtnKind::Ghost, true).clicked() {
+        if icon_action_button(&mut cols[0], p, UiIcon::Capture, "Packet Cap", Some(p.info), BtnKind::Ghost, true)
+            .on_hover_text("Open built-in Packet Capture viewer")
+            .clicked()
+        {
             actions.push(CanvasAction::OpenPacketCapture(lid));
         }
-        if action_button(&mut cols[1], p, "Chaos Test", BtnKind::Ghost, true).clicked() {
+        if icon_action_button(&mut cols[1], p, UiIcon::Zap, "Chaos Test", Some(p.warn), BtnKind::Ghost, true)
+            .on_hover_text("Inject cut / failover / packet loss chaos on this link")
+            .clicked()
+        {
             actions.push(CanvasAction::OpenChaosTester(Some(lid)));
         }
     });
     if link.fiber {
         ui.add_space(SP_XS);
-        if action_button(ui, p, "Fiber Properties", BtnKind::Ghost, true).clicked() {
+        if icon_action_button(
+            ui,
+            p,
+            UiIcon::Fiber,
+            "Fiber Properties",
+            Some(Color32::from_rgb(0xEA, 0xB3, 0x08)),
+            BtnKind::Ghost,
+            true,
+        )
+        .clicked()
+        {
             actions.push(CanvasAction::OpenFiberModal(lid));
         }
     }
 
     ui.add_space(SP_M);
-    if action_button(ui, p, "Delete Cable", BtnKind::Danger, true).clicked() {
+    if icon_action_button(ui, p, UiIcon::Trash, "Delete Cable", None, BtnKind::Danger, true).clicked() {
         actions.push(CanvasAction::DeleteLink(lid));
     }
     ui.add_space(SP_M);
@@ -1028,12 +1178,12 @@ fn render_lab_summary(
     });
     ui.add_space(SP_M);
 
-    let (lbl, kind) = if lab.running {
-        ("Stop Lab", BtnKind::Danger)
+    let (lbl, kind, ic) = if lab.running {
+        ("Stop Lab", BtnKind::Danger, UiIcon::Power)
     } else {
-        ("Start Lab", BtnKind::Primary)
+        ("Start Lab", BtnKind::Primary, UiIcon::Play)
     };
-    if action_button(ui, p, lbl, kind, true).clicked() {
+    if icon_action_button(ui, p, ic, lbl, None, kind, true).clicked() {
         actions.push(CanvasAction::ToggleLabPower);
     }
 
@@ -1078,42 +1228,45 @@ fn render_lab_summary(
     });
 
     section_heading(ui, p, "QUICK ACTIONS");
-    if action_button(ui, p, "+ Add Device", BtnKind::Neutral, true).clicked() {
+    if icon_action_button(ui, p, UiIcon::Plus, "Add Device", Some(p.primary), BtnKind::Neutral, true).clicked() {
         actions.push(CanvasAction::OpenAddNodeModal);
     }
     ui.add_space(SP_XS);
     ui.columns(2, |cols| {
-        if action_button(&mut cols[0], p, "VLSM / IPAM", BtnKind::Ghost, true).clicked() {
+        if icon_action_button(&mut cols[0], p, UiIcon::Grid, "VLSM / IPAM", Some(p.info), BtnKind::Ghost, true).clicked() {
             actions.push(CanvasAction::OpenSubnetPlanner);
         }
-        if action_button(&mut cols[1], p, "Chaos Test", BtnKind::Ghost, true).clicked() {
+        if icon_action_button(&mut cols[1], p, UiIcon::Zap, "Chaos Test", Some(p.warn), BtnKind::Ghost, true).clicked() {
             actions.push(CanvasAction::OpenChaosTester(None));
         }
     });
     ui.add_space(SP_XS);
     ui.columns(2, |cols| {
-        if action_button(&mut cols[0], p, "Traffic (iperf3)", BtnKind::Ghost, true).clicked() {
+        if icon_action_button(&mut cols[0], p, UiIcon::Gauge, "Traffic iperf3", Some(p.accent), BtnKind::Ghost, true).clicked() {
             actions.push(CanvasAction::OpenTrafficGen(None));
         }
-        if action_button(&mut cols[1], p, "Snapshot", BtnKind::Ghost, true).clicked() {
+        if icon_action_button(&mut cols[1], p, UiIcon::Save, "Snapshot", Some(p.primary), BtnKind::Ghost, true).clicked() {
             actions.push(CanvasAction::TakeSnapshot);
         }
     });
     ui.add_space(SP_XS);
     ui.columns(2, |cols| {
-        if action_button(&mut cols[0], p, "+ Add Floor", BtnKind::Ghost, true).clicked() {
+        if icon_action_button(&mut cols[0], p, UiIcon::Layers, "Add Floor", Some(p.violet), BtnKind::Ghost, true).clicked() {
             actions.push(CanvasAction::AddFloor);
         }
-        if action_button(&mut cols[1], p, "3D Building View", BtnKind::Ghost, true).clicked() {
+        if icon_action_button(&mut cols[1], p, UiIcon::Cube, "3D View", Some(p.violet), BtnKind::Ghost, true)
+            .on_hover_text("Switch to 3D Building Perspective")
+            .clicked()
+        {
             actions.push(CanvasAction::SetViewMode(crate::view_3d::CanvasViewMode::Mode3D));
         }
     });
     ui.add_space(SP_XS);
     ui.columns(2, |cols| {
-        if action_button(&mut cols[0], p, "+ Add Zone", BtnKind::Ghost, true).clicked() {
+        if icon_action_button(&mut cols[0], p, UiIcon::Plus, "Add Zone", Some(p.fg_muted), BtnKind::Ghost, true).clicked() {
             actions.push(CanvasAction::OpenAddZoneModal);
         }
-        if action_button(&mut cols[1], p, "Save as Ticket", BtnKind::Ghost, true)
+        if icon_action_button(&mut cols[1], p, UiIcon::FileText, "Save Ticket", Some(p.info), BtnKind::Ghost, true)
             .on_hover_text("Package this lab into a custom External YAML Ticket or Blueprint")
             .clicked()
         {
@@ -1167,7 +1320,7 @@ fn render_multi_select_inspector(
 
     section_heading(ui, p, "GROUP ALIGNMENT");
     ui.columns(2, |cols| {
-        if action_button(&mut cols[0], p, "Align Row", BtnKind::Neutral, true)
+        if icon_action_button(&mut cols[0], p, UiIcon::AlignRow, "Align Row", Some(p.primary), BtnKind::Neutral, true)
             .on_hover_text("Align all selected devices into one horizontal row")
             .clicked()
         {
@@ -1176,7 +1329,7 @@ fn render_multi_select_inspector(
                 horizontal: true,
             });
         }
-        if action_button(&mut cols[1], p, "Align Column", BtnKind::Neutral, true)
+        if icon_action_button(&mut cols[1], p, UiIcon::AlignCol, "Align Column", Some(p.primary), BtnKind::Neutral, true)
             .on_hover_text("Align all selected devices into one vertical column")
             .clicked()
         {
@@ -1206,13 +1359,13 @@ fn render_multi_select_inspector(
 
     section_heading(ui, p, "GROUP POWER & ACTIONS");
     ui.columns(2, |cols| {
-        if action_button(&mut cols[0], p, "Power On All", BtnKind::Primary, true).clicked() {
+        if icon_action_button(&mut cols[0], p, UiIcon::Play, "Power On All", None, BtnKind::Primary, true).clicked() {
             actions.push(CanvasAction::PowerNodes {
                 node_ids: ids.clone(),
                 power_on: true,
             });
         }
-        if action_button(&mut cols[1], p, "Power Off All", BtnKind::Neutral, true).clicked() {
+        if icon_action_button(&mut cols[1], p, UiIcon::Power, "Power Off All", Some(p.danger), BtnKind::Neutral, true).clicked() {
             actions.push(CanvasAction::PowerNodes {
                 node_ids: ids.clone(),
                 power_on: false,
@@ -1220,10 +1373,12 @@ fn render_multi_select_inspector(
         }
     });
     ui.add_space(SP_S);
-    if action_button(
+    if icon_action_button(
         ui,
         p,
+        UiIcon::Trash,
         &format!("Delete {} Selected Devices", ids.len()),
+        None,
         BtnKind::Danger,
         true,
     )

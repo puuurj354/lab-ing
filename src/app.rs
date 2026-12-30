@@ -467,14 +467,7 @@ impl LabingApp {
         self.traffic_gen.reset_for_lab_switch();
         self.packet_flow_win.reset_for_lab_switch();
         self.net_services_win.reset_for_lab_switch();
-        self.pro.rf_antenna_node_id = None;
-        self.pro.rf_wall_tool_active = false;
-        self.pro.rf_wall_start_world = None;
-        self.pro.pon_status_node_id = None;
-        self.pro.pon_settings_node_id = None;
-        self.pro.pon_otdr_onu_id = None;
-        self.pro.fiber_modal_link_id = None;
-        self.pro.nmap.source_node_id = None;
+        self.pro.reset_for_lab_switch();
         if let Some(idx) = self.active_lab_idx {
             self.chaos_failover.heal_all(&mut self.saved_labs[idx]);
         }
@@ -725,41 +718,19 @@ impl LabingApp {
                     }
                 }
                 CanvasAction::OpenRfWorld => {
-                    self.pro.rf_window_open = true;
+                    self.pro.open_rf_world();
                 }
                 CanvasAction::OpenRfAntenna(nid) => {
-                    self.pro.rf_antenna_node_id = Some(nid);
-                }
-                CanvasAction::ToggleWalkMode(nid) => {
-                    if let Some(n) = self.active_lab_mut().and_then(|l| l.node_mut(nid)) {
-                        n.rf.walk_mode = !n.rf.walk_mode;
-                        if n.rf.walk_mode {
-                            n.rf.radio_enabled = true;
-                        }
-                        let on = n.rf.walk_mode;
-                        let nm = n.name.clone();
-                        self.workspace_dirty = true;
-                        self.set_toast(
-                            if on {
-                                format!("Walk Mode ON for {nm}: drag it to test Wi-Fi signal & MCS speed")
-                            } else {
-                                format!("Walk Mode OFF for {nm}")
-                            },
-                            now,
-                        );
-                    }
+                    self.pro.open_rf_antenna(nid);
                 }
                 CanvasAction::OpenPonStatus(nid) => {
-                    self.pro.pon_status_node_id = Some(nid);
+                    self.pro.open_pon_status(nid);
                 }
                 CanvasAction::OpenPonSettings(nid) => {
-                    self.pro.pon_settings_node_id = Some(nid);
+                    self.pro.open_pon_settings(nid);
                 }
                 CanvasAction::OpenPonOtdr(onu_opt) => {
-                    self.pro.pon_otdr_open = true;
-                    if onu_opt.is_some() {
-                        self.pro.pon_otdr_onu_id = onu_opt;
-                    }
+                    self.pro.open_pon_otdr(onu_opt);
                 }
                 CanvasAction::OpenFiberModal(lid) => {
                     self.pro.fiber_modal_link_id = Some(lid);

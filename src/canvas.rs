@@ -8,7 +8,7 @@ use crate::pro_tools::{
 use crate::qemu_engine::QemuRuntimeManager;
 use crate::sim::{compute_routing_summary, is_link_operational, Ipv4Cidr};
 use crate::theme::{danger_button, primary_button, subtle_button, ThemePalette};
-use crate::ui_kit::segmented_tabs;
+use crate::ui_kit::{icon_menu_item, segmented_tabs, UiIcon};
 use crate::view_3d::{Camera3DState, CanvasViewMode};
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2};
 use std::collections::hash_map::DefaultHasher;
@@ -50,7 +50,6 @@ pub enum CanvasAction {
     DeleteZone(u32),
     OpenRfWorld,
     OpenRfAntenna(u32),
-    ToggleWalkMode(u32),
     OpenPonStatus(u32),
     OpenPonSettings(u32),
     OpenPonOtdr(Option<u32>),
@@ -614,11 +613,18 @@ pub fn render_topology_toolbar(
                                     let b = lab.node(l.b_node).map(|n| n.name.as_str()).unwrap_or("?");
                                     let cap_on = active_captures.contains(&CaptureTarget::Cable(l.id));
                                     let item_lbl = if cap_on {
-                                        format!("[STOP] {}:{} <-> {}:{}", a, l.a_port, b, l.b_port)
+                                        format!("Stop: {}:{} <-> {}:{}", a, l.a_port, b, l.b_port)
                                     } else {
                                         format!("{}:{} <-> {}:{}", a, l.a_port, b, l.b_port)
                                     };
-                                    if ui.selectable_label(cap_on, item_lbl).clicked() {
+                                    if icon_menu_item(
+                                        ui,
+                                        p,
+                                        if cap_on { UiIcon::Capture } else { UiIcon::Cable },
+                                        if cap_on { p.danger } else { p.info },
+                                        &item_lbl,
+                                        cap_on,
+                                    ) {
                                         actions.push(CanvasAction::ToggleWiresharkCable(l.id));
                                         ui.close_menu();
                                     }
@@ -649,11 +655,18 @@ pub fn render_topology_toolbar(
                                     let ssid = ap.wifi_ssid.as_deref().unwrap_or("LabWiFi");
                                     let cap_on = active_captures.contains(&CaptureTarget::WifiAp(ap.id));
                                     let item_lbl = if cap_on {
-                                        format!("[STOP] {} ({ssid}, Ch {})", ap.name, ap.wifi_channel)
+                                        format!("Stop: {} ({ssid}, Ch {})", ap.name, ap.wifi_channel)
                                     } else {
                                         format!("{} ({ssid}, Ch {}) - 802.11", ap.name, ap.wifi_channel)
                                     };
-                                    if ui.selectable_label(cap_on, item_lbl).clicked() {
+                                    if icon_menu_item(
+                                        ui,
+                                        p,
+                                        UiIcon::Wifi,
+                                        if cap_on { p.danger } else { p.violet },
+                                        &item_lbl,
+                                        cap_on,
+                                    ) {
                                         actions.push(CanvasAction::ToggleWiresharkWifi {
                                             node_id: ap.id,
                                             radiotap: true,
@@ -677,57 +690,64 @@ pub fn render_topology_toolbar(
                     ui.menu_button(
                         egui::RichText::new("Tools").size(12.5).strong().color(p.fg_muted),
                         |ui| {
-                            ui.set_min_width(235.0);
+                            ui.set_min_width(275.0);
                             ui.label(egui::RichText::new("NETWORK ENGINEERING").size(9.5).strong().color(p.fg_dim));
                             ui.separator();
-                            if ui.button("VLSM / Subnet Planner & IPAM").clicked() {
+                            if icon_menu_item(ui, p, UiIcon::Grid, p.info, "VLSM / Subnet Planner & IPAM", false) {
                                 actions.push(CanvasAction::OpenSubnetPlanner);
                                 ui.close_menu();
                             }
-                            if ui.button("Packet Flow Debugger & Firewall ACL").clicked() {
+                            if icon_menu_item(ui, p, UiIcon::Shield, p.danger, "Packet Flow Debugger & Firewall ACL", false) {
                                 actions.push(CanvasAction::OpenPacketFlowDebugger {
                                     src_node_id: None,
                                     firewall_tab: false,
                                 });
                                 ui.close_menu();
                             }
-                            if ui.button("DHCP Leases, Internal DNS & BGP").clicked() {
+                            if icon_menu_item(ui, p, UiIcon::Server, p.info, "DHCP Leases, Internal DNS & BGP", false) {
                                 actions.push(CanvasAction::OpenNetServices {
                                     node_id: None,
                                     tab: 0,
                                 });
                                 ui.close_menu();
                             }
-                            if ui.button("Network Chaos & Failover Tester").clicked() {
+                            if icon_menu_item(ui, p, UiIcon::Zap, p.warn, "Network Chaos & Failover Tester", false) {
                                 actions.push(CanvasAction::OpenChaosTester(None));
                                 ui.close_menu();
                             }
-                            if ui.button("Traffic Generator / iperf3 Benchmark").clicked() {
+                            if icon_menu_item(ui, p, UiIcon::Gauge, p.accent, "Traffic Generator / iperf3 Benchmark", false) {
                                 actions.push(CanvasAction::OpenTrafficGen(None));
                                 ui.close_menu();
                             }
-                            if ui.button("File Download Experiment (RF / Speed)").clicked() {
+                            if icon_menu_item(ui, p, UiIcon::Download, p.info, "File Download Experiment (RF / Speed)", false) {
                                 actions.push(CanvasAction::OpenDownloadSim(None));
                                 ui.close_menu();
                             }
-                            if ui.button("Nmap Security Scanner").clicked() {
+                            if icon_menu_item(ui, p, UiIcon::Radar, p.warn, "Nmap Security Scanner", false) {
                                 actions.push(CanvasAction::OpenNmap(None));
                                 ui.close_menu();
                             }
                             ui.add_space(4.0);
                             ui.label(egui::RichText::new("PHYSICAL & WIRELESS").size(9.5).strong().color(p.fg_dim));
                             ui.separator();
-                            if ui.button("RF Radio World (Wi-Fi Heatmap & Walls)").clicked() {
+                            if icon_menu_item(ui, p, UiIcon::Wifi, p.violet, "RF Radio World (Wi-Fi & Antenna)", false) {
                                 actions.push(CanvasAction::OpenRfWorld);
                                 ui.close_menu();
                             }
-                            if ui.button("FTTH OTDR & Optical Analyzer").clicked() {
+                            if icon_menu_item(
+                                ui,
+                                p,
+                                UiIcon::Fiber,
+                                Color32::from_rgb(0xEA, 0xB3, 0x08),
+                                "FTTH / GPON Optical Lab & OTDR",
+                                false,
+                            ) {
                                 actions.push(CanvasAction::OpenPonOtdr(None));
                                 ui.close_menu();
                             }
                             ui.add_space(4.0);
                             ui.separator();
-                            if ui.button("Save Checkpoint Snapshot").clicked() {
+                            if icon_menu_item(ui, p, UiIcon::Save, p.primary, "Save Checkpoint Snapshot", false) {
                                 actions.push(CanvasAction::TakeSnapshot);
                                 ui.close_menu();
                             }
@@ -1818,85 +1838,85 @@ pub fn render_topology_canvas(
                                         let is_vm = QemuRuntimeManager::is_vm_node(node);
                                         let is_desktop_pc = QemuRuntimeManager::is_desktop_node(node);
                                         if is_office {
-                                            if ctx_menu_item(ui, p, CtxIcon::Monitor, "Open Device Panel", false) {
+                                            if ctx_menu_item(ui, p, UiIcon::Monitor, "Open Device Panel", false) {
                                                 actions.push(CanvasAction::OpenOfficePanel(node_id));
                                                 close_menu = true;
                                             }
-                                            if ctx_menu_item(ui, p, CtxIcon::Key, "Login & Access Info…", false) {
+                                            if ctx_menu_item(ui, p, UiIcon::Key, "Login & Access Info…", false) {
                                                 actions.push(CanvasAction::ShowLoginInfo(node_id));
                                                 close_menu = true;
                                             }
                                         } else if is_fiber {
                                             if node.kind.has_console()
-                                                && ctx_menu_item(ui, p, CtxIcon::Terminal, "Open OLT / ONU Console", false)
+                                                && ctx_menu_item(ui, p, UiIcon::Terminal, "Open OLT / ONU Console", false)
                                             {
                                                 actions.push(CanvasAction::OpenConsole(node_id));
                                                 close_menu = true;
                                             }
                                         } else if is_docker {
                                             if node.state == NodeState::Running {
-                                                if ctx_menu_item(ui, p, CtxIcon::Terminal, "Open Docker Shell", false) {
+                                                if ctx_menu_item(ui, p, UiIcon::Terminal, "Open Docker Shell", false) {
                                                     actions.push(CanvasAction::OpenNativeTerminal { node_id, ssh: false });
                                                     close_menu = true;
                                                 }
-                                            } else if ctx_menu_item(ui, p, CtxIcon::Play, "Start & Open Shell", false) {
+                                            } else if ctx_menu_item(ui, p, UiIcon::Play, "Start & Open Shell", false) {
                                                 actions.push(CanvasAction::BootAndOpenTerminal(node_id));
                                                 close_menu = true;
                                             }
-                                            if ctx_menu_item(ui, p, CtxIcon::Key, "Login & Access Info…", false) {
+                                            if ctx_menu_item(ui, p, UiIcon::Key, "Login & Access Info…", false) {
                                                 actions.push(CanvasAction::ShowLoginInfo(node_id));
                                                 close_menu = true;
                                             }
                                         } else if is_vm {
                                             if node.state == NodeState::Running {
                                                 if is_desktop_pc
-                                                    && ctx_menu_item(ui, p, CtxIcon::Monitor, "Open Desktop", false)
+                                                    && ctx_menu_item(ui, p, UiIcon::Monitor, "Open Desktop", false)
                                                 {
                                                     actions.push(CanvasAction::OpenDesktop(node_id));
                                                     close_menu = true;
                                                 }
-                                                if ctx_menu_item(ui, p, CtxIcon::Terminal, "Open Terminal", false) {
+                                                if ctx_menu_item(ui, p, UiIcon::Terminal, "Open Terminal", false) {
                                                     actions.push(CanvasAction::OpenNativeTerminal { node_id, ssh: false });
                                                     close_menu = true;
                                                 }
-                                                if ctx_menu_item(ui, p, CtxIcon::Ssh, "Open SSH", false) {
+                                                if ctx_menu_item(ui, p, UiIcon::Ssh, "Open SSH", false) {
                                                     actions.push(CanvasAction::OpenNativeTerminal { node_id, ssh: true });
                                                     close_menu = true;
                                                 }
                                             } else {
                                                 if is_desktop_pc
-                                                    && ctx_menu_item(ui, p, CtxIcon::Monitor, "Start & Open Desktop", false)
+                                                    && ctx_menu_item(ui, p, UiIcon::Monitor, "Start & Open Desktop", false)
                                                 {
                                                     actions.push(CanvasAction::BootAndOpenDesktop(node_id));
                                                     close_menu = true;
                                                 }
-                                                if ctx_menu_item(ui, p, CtxIcon::Play, "Start & Open Terminal", false) {
+                                                if ctx_menu_item(ui, p, UiIcon::Play, "Start & Open Terminal", false) {
                                                     actions.push(CanvasAction::BootAndOpenTerminal(node_id));
                                                     close_menu = true;
                                                 }
                                             }
-                                            if ctx_menu_item(ui, p, CtxIcon::Key, "Login & Access Info…", false) {
+                                            if ctx_menu_item(ui, p, UiIcon::Key, "Login & Access Info…", false) {
                                                 actions.push(CanvasAction::ShowLoginInfo(node_id));
                                                 close_menu = true;
                                             }
-                                        } else if ctx_menu_item(ui, p, CtxIcon::Info, "Device Info…", false) {
+                                        } else if ctx_menu_item(ui, p, UiIcon::Info, "Device Info…", false) {
                                             actions.push(CanvasAction::ShowLoginInfo(node_id));
                                             close_menu = true;
                                         }
-                                        if ctx_menu_item(ui, p, CtxIcon::Edit, "Rename…", false) {
+                                        if ctx_menu_item(ui, p, UiIcon::Edit, "Rename…", false) {
                                             actions.push(CanvasAction::OpenRenameNode(node_id));
                                             close_menu = true;
                                         }
                                         if !matches!(node.kind, NodeKind::Hub | NodeKind::Internet)
                                             && !node.kind.is_fiber_device()
-                                            && ctx_menu_item(ui, p, CtxIcon::Sliders, "Change Engine / Image…", false)
+                                            && ctx_menu_item(ui, p, UiIcon::Cpu, "Change Engine / Image…", false)
                                         {
                                             actions.push(CanvasAction::OpenEditEngine(node_id));
                                             close_menu = true;
                                         }
                                         if node.kind == NodeKind::Switch
                                             && node.vm_image_path.is_none()
-                                            && ctx_menu_item(ui, p, CtxIcon::Sliders, "Configure VLAN / Ports…", false)
+                                            && ctx_menu_item(ui, p, UiIcon::Layers, "Configure VLAN / Ports…", false)
                                         {
                                             actions.push(CanvasAction::OpenQuickConfig(node_id));
                                             close_menu = true;
@@ -1909,9 +1929,9 @@ pub fn render_topology_canvas(
                                                 "Power On"
                                             };
                                             let pwr_icon = if node.state == NodeState::Running {
-                                                CtxIcon::Power
+                                                UiIcon::Power
                                             } else {
-                                                CtxIcon::Play
+                                                UiIcon::Play
                                             };
                                             if ctx_menu_item(ui, p, pwr_icon, pwr_lbl, false) {
                                                 actions.push(CanvasAction::NodePowerToggle(node_id));
@@ -1920,90 +1940,90 @@ pub fn render_topology_canvas(
                                         } else if is_docker {
                                             ui.separator();
                                             if node.state == NodeState::Running {
-                                                if ctx_menu_item(ui, p, CtxIcon::Refresh, "Restart Container", false) {
+                                                if ctx_menu_item(ui, p, UiIcon::Refresh, "Restart Container", false) {
                                                     actions.push(CanvasAction::NodeReboot(node_id));
                                                     close_menu = true;
                                                 }
-                                                if ctx_menu_item(ui, p, CtxIcon::Power, "Stop Container", true) {
+                                                if ctx_menu_item(ui, p, UiIcon::Power, "Stop Container", true) {
                                                     actions.push(CanvasAction::NodePowerToggle(node_id));
                                                     close_menu = true;
                                                 }
-                                            } else if ctx_menu_item(ui, p, CtxIcon::Play, "Start Container", false) {
+                                            } else if ctx_menu_item(ui, p, UiIcon::Play, "Start Container", false) {
                                                 actions.push(CanvasAction::NodePowerToggle(node_id));
                                                 close_menu = true;
                                             }
-                                            if ctx_menu_item(ui, p, CtxIcon::Wipe, "Reset Storage", false) {
+                                            if ctx_menu_item(ui, p, UiIcon::Wipe, "Reset Storage", false) {
                                                 actions.push(CanvasAction::NodeWipe(node_id));
                                                 close_menu = true;
                                             }
                                         } else if is_vm {
                                             ui.separator();
                                             if node.state == NodeState::Running {
-                                                if ctx_menu_item(ui, p, CtxIcon::Power, "Shut Down", false) {
+                                                if ctx_menu_item(ui, p, UiIcon::Power, "Shut Down", false) {
                                                     actions.push(CanvasAction::NodeGracefulShutdown(node_id));
                                                     close_menu = true;
                                                 }
-                                                if ctx_menu_item(ui, p, CtxIcon::Refresh, "Restart", false) {
+                                                if ctx_menu_item(ui, p, UiIcon::Refresh, "Restart", false) {
                                                     actions.push(CanvasAction::NodeReboot(node_id));
                                                     close_menu = true;
                                                 }
-                                                if ctx_menu_item(ui, p, CtxIcon::Power, "Force Power Off", true) {
+                                                if ctx_menu_item(ui, p, UiIcon::Power, "Force Power Off", true) {
                                                     actions.push(CanvasAction::NodePowerToggle(node_id));
                                                     close_menu = true;
                                                 }
-                                            } else if ctx_menu_item(ui, p, CtxIcon::Play, "Start VM", false) {
+                                            } else if ctx_menu_item(ui, p, UiIcon::Play, "Start VM", false) {
                                                 actions.push(CanvasAction::NodePowerToggle(node_id));
                                                 close_menu = true;
                                             }
-                                            if ctx_menu_item(ui, p, CtxIcon::Wipe, "Reset Disk", false) {
+                                            if ctx_menu_item(ui, p, UiIcon::Wipe, "Reset Disk", false) {
                                                 actions.push(CanvasAction::NodeWipe(node_id));
                                                 close_menu = true;
                                             }
                                         }
                                     } else {
                                         if node.kind == NodeKind::Proxmox
-                                            && ctx_menu_item(ui, p, CtxIcon::Monitor, "Open Proxmox UI (:8006)", false)
+                                            && ctx_menu_item(ui, p, UiIcon::Monitor, "Open Proxmox UI (:8006)", false)
                                         {
                                             actions.push(CanvasAction::OpenProxmoxPanel(node_id));
                                             close_menu = true;
                                         }
                                         if node.kind.is_office_device()
-                                            && ctx_menu_item(ui, p, CtxIcon::Monitor, "Open Device Panel", false)
+                                            && ctx_menu_item(ui, p, UiIcon::Monitor, "Open Device Panel", false)
                                         {
                                             actions.push(CanvasAction::OpenOfficePanel(node_id));
                                             close_menu = true;
                                         }
                                         if node.kind == NodeKind::Pc
-                                            && ctx_menu_item(ui, p, CtxIcon::Monitor, "Open Desktop", false)
+                                            && ctx_menu_item(ui, p, UiIcon::Monitor, "Open Desktop", false)
                                         {
                                             actions.push(CanvasAction::OpenDesktop(node_id));
                                             close_menu = true;
                                         }
                                         if node.kind.has_console()
-                                            && ctx_menu_item(ui, p, CtxIcon::Terminal, "Open Console", false)
+                                            && ctx_menu_item(ui, p, UiIcon::Terminal, "Open Console", false)
                                         {
                                             actions.push(CanvasAction::OpenConsole(node_id));
                                             close_menu = true;
                                         }
-                                        if ctx_menu_item(ui, p, CtxIcon::Key, "Login & Access Info…", false) {
+                                        if ctx_menu_item(ui, p, UiIcon::Key, "Login & Access Info…", false) {
                                             actions.push(CanvasAction::ShowLoginInfo(node_id));
                                             close_menu = true;
                                         }
-                                        if ctx_menu_item(ui, p, CtxIcon::Info, "Routes & Addresses", false) {
+                                        if ctx_menu_item(ui, p, UiIcon::Route, "Routes & Addresses", false) {
                                             actions.push(CanvasAction::InspectNode(node_id));
                                             close_menu = true;
                                         }
-                                        if ctx_menu_item(ui, p, CtxIcon::Sliders, "Configure IP / OSPF…", false) {
+                                        if ctx_menu_item(ui, p, UiIcon::Sliders, "Configure IP / OSPF…", false) {
                                             actions.push(CanvasAction::OpenQuickConfig(node_id));
                                             close_menu = true;
                                         }
-                                        if ctx_menu_item(ui, p, CtxIcon::Edit, "Rename…", false) {
+                                        if ctx_menu_item(ui, p, UiIcon::Edit, "Rename…", false) {
                                             actions.push(CanvasAction::OpenRenameNode(node_id));
                                             close_menu = true;
                                         }
                                         if !matches!(node.kind, NodeKind::Hub | NodeKind::Internet)
                                             && !node.kind.is_fiber_device()
-                                            && ctx_menu_item(ui, p, CtxIcon::Sliders, "Change Engine / Image…", false)
+                                            && ctx_menu_item(ui, p, UiIcon::Cpu, "Change Engine / Image…", false)
                                         {
                                             actions.push(CanvasAction::OpenEditEngine(node_id));
                                             close_menu = true;
@@ -2015,19 +2035,19 @@ pub fn render_topology_canvas(
                                             "Power On"
                                         };
                                         let pwr_icon = if node.state == NodeState::Running {
-                                            CtxIcon::Power
+                                            UiIcon::Power
                                         } else {
-                                            CtxIcon::Play
+                                            UiIcon::Play
                                         };
                                         if ctx_menu_item(ui, p, pwr_icon, pwr_lbl, false) {
                                             actions.push(CanvasAction::NodePowerToggle(node_id));
                                             close_menu = true;
                                         }
-                                        if ctx_menu_item(ui, p, CtxIcon::Refresh, "Restart", false) {
+                                        if ctx_menu_item(ui, p, UiIcon::Refresh, "Restart", false) {
                                             actions.push(CanvasAction::NodeReboot(node_id));
                                             close_menu = true;
                                         }
-                                        if ctx_menu_item(ui, p, CtxIcon::Wipe, "Reset Config", false) {
+                                        if ctx_menu_item(ui, p, UiIcon::Wipe, "Reset Config", false) {
                                             actions.push(CanvasAction::NodeWipe(node_id));
                                             close_menu = true;
                                         }
@@ -2035,15 +2055,15 @@ pub fn render_topology_canvas(
                                     ui.separator();
                                     // SILAB Pro contextual actions (Wi-Fi RF, FTTH PON, Pentest Nmap)
                                     if node.kind.is_fiber_device() {
-                                        if ctx_menu_item(ui, p, CtxIcon::Info, "PON Optical Status…", false) {
+                                        if ctx_menu_item(ui, p, UiIcon::Fiber, "PON Optical Status…", false) {
                                             actions.push(CanvasAction::OpenPonStatus(node_id));
                                             close_menu = true;
                                         }
-                                        if ctx_menu_item(ui, p, CtxIcon::Capture, "OTDR Optical Trace…", false) {
+                                        if ctx_menu_item(ui, p, UiIcon::Fiber, "OTDR Optical Trace…", false) {
                                             actions.push(CanvasAction::OpenPonOtdr(if node.kind == NodeKind::Onu { Some(node_id) } else { None }));
                                             close_menu = true;
                                         }
-                                        if ctx_menu_item(ui, p, CtxIcon::Sliders, "PON Settings…", false) {
+                                        if ctx_menu_item(ui, p, UiIcon::Sliders, "PON Settings…", false) {
                                             actions.push(CanvasAction::OpenPonSettings(node_id));
                                             close_menu = true;
                                         }
@@ -2057,7 +2077,7 @@ pub fn render_topology_canvas(
                                             } else {
                                                 "Capture WiFi in Wireshark (802.11)"
                                             };
-                                            if ctx_menu_item(ui, p, CtxIcon::Capture, ws_lbl, cap_on) {
+                                            if ctx_menu_item(ui, p, UiIcon::Wifi, ws_lbl, cap_on) {
                                                 actions.push(CanvasAction::ToggleWiresharkWifi {
                                                     node_id,
                                                     radiotap: true,
@@ -2068,7 +2088,7 @@ pub fn render_topology_canvas(
                                                 && ctx_menu_item(
                                                     ui,
                                                     p,
-                                                    CtxIcon::Capture,
+                                                    UiIcon::Capture,
                                                     "Capture WiFi AP (Ethernet Mode)",
                                                     false,
                                                 )
@@ -2079,28 +2099,23 @@ pub fn render_topology_canvas(
                                                 });
                                                 close_menu = true;
                                             }
-                                            if ctx_menu_item(ui, p, CtxIcon::Info, "RF Heatmap & Walls…", false) {
+                                            if ctx_menu_item(ui, p, UiIcon::Wifi, "RF Heatmap & Walls…", false) {
                                                 actions.push(CanvasAction::OpenRfWorld);
                                                 close_menu = true;
                                             }
                                         }
-                                        if ctx_menu_item(ui, p, CtxIcon::Sliders, "Antenna & RF Power…", false) {
+                                        if ctx_menu_item(ui, p, UiIcon::Sliders, "Antenna & RF Power…", false) {
                                             actions.push(CanvasAction::OpenRfAntenna(node_id));
-                                            close_menu = true;
-                                        }
-                                        let walk_lbl = if node.rf.walk_mode { "Walk Mode: ON" } else { "Walk Mode: OFF" };
-                                        if ctx_menu_item(ui, p, CtxIcon::Cable, walk_lbl, false) {
-                                            actions.push(CanvasAction::ToggleWalkMode(node_id));
                                             close_menu = true;
                                         }
                                     }
                                     if !node.kind.is_l2_transparent() && node.kind != NodeKind::Internet
-                                        && ctx_menu_item(ui, p, CtxIcon::Capture, "Nmap Security Scanner…", false) {
+                                        && ctx_menu_item(ui, p, UiIcon::Radar, "Nmap Security Scanner…", false) {
                                             actions.push(CanvasAction::OpenNmap(Some(node_id)));
                                             close_menu = true;
                                         }
                                     ui.separator();
-                                    if ctx_menu_item(ui, p, CtxIcon::Trash, "Delete Device", true) {
+                                    if ctx_menu_item(ui, p, UiIcon::Trash, "Delete Device", true) {
                                         actions.push(CanvasAction::DeleteNode(node_id));
                                         close_menu = true;
                                     }
@@ -2135,24 +2150,24 @@ pub fn render_topology_canvas(
                                     );
                                     ui.separator();
                                     let toggle_txt = if link.up { "Unplug Cable" } else { "Plug In Cable" };
-                                    if ctx_menu_item(ui, p, CtxIcon::Cable, toggle_txt, false) {
+                                    if ctx_menu_item(ui, p, UiIcon::Cable, toggle_txt, false) {
                                         actions.push(CanvasAction::ToggleLinkUp(link_id));
                                         close_menu = true;
                                     }
-                                    if ctx_menu_item(ui, p, CtxIcon::Sliders, "Link Quality (Delay / Loss)…", false) {
+                                    if ctx_menu_item(ui, p, UiIcon::Sliders, "Link Quality (Delay / Loss)…", false) {
                                         actions.push(CanvasAction::OpenLinkImpairment(link_id));
                                         close_menu = true;
                                     }
-                                    if ctx_menu_item(ui, p, CtxIcon::Power, "Chaos / Failover Test…", false) {
+                                    if ctx_menu_item(ui, p, UiIcon::Zap, "Chaos / Failover Test…", false) {
                                         actions.push(CanvasAction::OpenChaosTester(Some(link_id)));
                                         close_menu = true;
                                     }
                                     if link.fiber {
-                                        if ctx_menu_item(ui, p, CtxIcon::Sliders, "Fiber Properties (km / bends)…", false) {
+                                        if ctx_menu_item(ui, p, UiIcon::Fiber, "Fiber Properties (km / bends)…", false) {
                                             actions.push(CanvasAction::OpenFiberModal(link_id));
                                             close_menu = true;
                                         }
-                                        if ctx_menu_item(ui, p, CtxIcon::Capture, "OTDR Optical Trace…", false) {
+                                        if ctx_menu_item(ui, p, UiIcon::Fiber, "OTDR Optical Trace…", false) {
                                             actions.push(CanvasAction::OpenPonOtdr(None));
                                             close_menu = true;
                                         }
@@ -2163,16 +2178,16 @@ pub fn render_topology_canvas(
                                     } else {
                                         "Start Wireshark Capture"
                                     };
-                                    if ctx_menu_item(ui, p, CtxIcon::Capture, ws_txt, ws_on) {
+                                    if ctx_menu_item(ui, p, UiIcon::Capture, ws_txt, ws_on) {
                                         actions.push(CanvasAction::ToggleWiresharkCable(link_id));
                                         close_menu = true;
                                     }
-                                    if ctx_menu_item(ui, p, CtxIcon::Capture, "Packet Capture (Built-in)", false) {
+                                    if ctx_menu_item(ui, p, UiIcon::Capture, "Packet Capture (Built-in)", false) {
                                         actions.push(CanvasAction::OpenPacketCapture(link_id));
                                         close_menu = true;
                                     }
                                     ui.separator();
-                                    if ctx_menu_item(ui, p, CtxIcon::Trash, "Delete Cable", true) {
+                                    if ctx_menu_item(ui, p, UiIcon::Trash, "Delete Cable", true) {
                                         actions.push(CanvasAction::DeleteLink(link_id));
                                         close_menu = true;
                                     }
@@ -2202,11 +2217,11 @@ pub fn render_topology_canvas(
                                             .color(p.fg),
                                     );
                                     ui.separator();
-                                    if ctx_menu_item(ui, p, CtxIcon::Edit, "Edit Zone…", false) {
+                                    if ctx_menu_item(ui, p, UiIcon::Edit, "Edit Zone…", false) {
                                         actions.push(CanvasAction::OpenEditZoneModal(zone_id));
                                         close_menu = true;
                                     }
-                                    if ctx_menu_item(ui, p, CtxIcon::Trash, "Delete Zone", true) {
+                                    if ctx_menu_item(ui, p, UiIcon::Trash, "Delete Zone", true) {
                                         actions.push(CanvasAction::DeleteZone(zone_id));
                                         close_menu = true;
                                     }
@@ -3044,20 +3059,16 @@ fn draw_rf_walk_links(
     lab: &Lab,
     p: &ThemePalette,
 ) {
+    if !lab.rf_cfg.enabled {
+        return;
+    }
     let radios: Vec<&Node> = lab
         .nodes
         .iter()
-        .filter(|n| {
-            n.state == NodeState::Running
-                && (n.kind == NodeKind::WifiAp || n.rf.radio_enabled || n.rf.walk_mode)
-        })
+        .filter(|n| n.state == NodeState::Running && (n.kind == NodeKind::WifiAp || n.rf.radio_enabled))
         .collect();
 
     if radios.len() < 2 {
-        return;
-    }
-    let any_walk = radios.iter().any(|n| n.rf.walk_mode);
-    if !any_walk && !lab.rf_cfg.enabled {
         return;
     }
 
@@ -3066,9 +3077,6 @@ fn draw_rf_walk_links(
             let a = radios[i];
             let b = radios[j];
             if a.kind == NodeKind::Pc && b.kind == NodeKind::Pc {
-                continue;
-            }
-            if !a.rf.walk_mode && !b.rf.walk_mode && !lab.rf_cfg.enabled {
                 continue;
             }
             if let Some(af) = view.active_floor {
@@ -3179,153 +3187,15 @@ fn dist_to_segment(pt: Pos2, a: Pos2, b: Pos2) -> f32 {
     pt.distance(proj)
 }
 
-#[derive(Debug, Clone, Copy)]
-enum CtxIcon {
-    Monitor,
-    Terminal,
-    Ssh,
-    Key,
-    Info,
-    Sliders,
-    Edit,
-    Play,
-    Power,
-    Refresh,
-    Wipe,
-    Trash,
-    Cable,
-    Capture,
-}
-
-fn ctx_menu_item(ui: &mut egui::Ui, p: &ThemePalette, icon: CtxIcon, label: &str, is_danger: bool) -> bool {
-    let desired = Vec2::new(ui.available_width().max(210.0), 27.0);
-    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
-    if resp.hovered() {
-        let hfill = if is_danger { p.tint(p.danger, 28) } else { p.bg_hover };
-        ui.painter().rect_filled(rect, CornerRadius::same(6), hfill);
-    }
-
-    let icon_col = if is_danger {
-        p.danger
-    } else {
-        match icon {
-            CtxIcon::Monitor => p.violet,
-            CtxIcon::Terminal | CtxIcon::Play => p.accent,
-            CtxIcon::Ssh | CtxIcon::Info => p.info,
-            CtxIcon::Key => p.warn,
-            CtxIcon::Sliders | CtxIcon::Capture => p.primary,
-            CtxIcon::Refresh => p.violet,
-            _ => p.fg_dim,
-        }
+fn ctx_menu_item(ui: &mut egui::Ui, p: &ThemePalette, icon: UiIcon, label: &str, is_danger: bool) -> bool {
+    let icon_col = match icon {
+        UiIcon::Monitor | UiIcon::Cpu | UiIcon::Refresh | UiIcon::Wifi => p.violet,
+        UiIcon::Terminal | UiIcon::Play | UiIcon::Gauge => p.accent,
+        UiIcon::Ssh | UiIcon::Info | UiIcon::Route | UiIcon::Download | UiIcon::Server => p.info,
+        UiIcon::Key | UiIcon::Zap | UiIcon::Radar => p.warn,
+        UiIcon::Fiber => Color32::from_rgb(0xEA, 0xB3, 0x08),
+        UiIcon::Sliders | UiIcon::Capture | UiIcon::Layers | UiIcon::Save => p.primary,
+        _ => p.fg_dim,
     };
-    let text_col = if is_danger { p.danger } else { p.fg };
-
-    let c = Pos2::new(rect.min.x + 14.0, rect.center().y);
-    draw_ctx_icon(ui.painter(), icon, c, icon_col);
-
-    ui.painter().text(
-        Pos2::new(rect.min.x + 28.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(12.5),
-        text_col,
-    );
-
-    resp.clicked()
-}
-
-fn draw_ctx_icon(painter: &egui::Painter, icon: CtxIcon, c: Pos2, col: Color32) {
-    let s = Stroke::new(1.5_f32, col);
-    match icon {
-        CtxIcon::Monitor => {
-            let scr = Rect::from_center_size(c + Vec2::new(0.0, -1.5), Vec2::new(13.0, 9.0));
-            painter.rect_stroke(scr, CornerRadius::same(2), s, egui::StrokeKind::Middle);
-            painter.line_segment([c + Vec2::new(0.0, 3.0), c + Vec2::new(0.0, 5.4)], s);
-            painter.line_segment([c + Vec2::new(-3.8, 5.4), c + Vec2::new(3.8, 5.4)], s);
-        }
-        CtxIcon::Terminal => {
-            let r = Rect::from_center_size(c, Vec2::new(13.0, 10.5));
-            painter.rect_stroke(r, CornerRadius::same(2), s, egui::StrokeKind::Middle);
-            painter.line_segment([c + Vec2::new(-3.5, -2.0), c + Vec2::new(-1.0, 0.0)], s);
-            painter.line_segment([c + Vec2::new(-3.5, 2.0), c + Vec2::new(-1.0, 0.0)], s);
-            painter.line_segment([c + Vec2::new(0.5, 2.0), c + Vec2::new(3.8, 2.0)], s);
-        }
-        CtxIcon::Ssh => {
-            let body = Rect::from_center_size(c + Vec2::new(0.0, 2.0), Vec2::new(9.5, 7.0));
-            painter.rect_stroke(body, CornerRadius::same(2), s, egui::StrokeKind::Middle);
-            painter.line_segment([c + Vec2::new(-2.5, -1.5), c + Vec2::new(-2.5, -4.2)], s);
-            painter.line_segment([c + Vec2::new(2.5, -1.5), c + Vec2::new(2.5, -4.2)], s);
-            painter.line_segment([c + Vec2::new(-2.5, -4.2), c + Vec2::new(2.5, -4.2)], s);
-        }
-        CtxIcon::Key => {
-            painter.circle_stroke(c + Vec2::new(-3.0, 0.0), 3.0, s);
-            painter.line_segment([c + Vec2::new(0.0, 0.0), c + Vec2::new(6.0, 0.0)], s);
-            painter.line_segment([c + Vec2::new(3.8, 0.0), c + Vec2::new(3.8, 2.8)], s);
-            painter.line_segment([c + Vec2::new(5.8, 0.0), c + Vec2::new(5.8, 2.4)], s);
-        }
-        CtxIcon::Info => {
-            painter.circle_stroke(c, 5.8, s);
-            painter.circle_filled(c + Vec2::new(0.0, -2.5), 1.0, col);
-            painter.line_segment([c + Vec2::new(0.0, -0.3), c + Vec2::new(0.0, 3.2)], s);
-        }
-        CtxIcon::Sliders => {
-            painter.line_segment([c + Vec2::new(-5.5, -2.5), c + Vec2::new(5.5, -2.5)], s);
-            painter.line_segment([c + Vec2::new(-5.5, 2.5), c + Vec2::new(5.5, 2.5)], s);
-            painter.circle_filled(c + Vec2::new(-1.8, -2.5), 2.0, col);
-            painter.circle_filled(c + Vec2::new(2.0, 2.5), 2.0, col);
-        }
-        CtxIcon::Edit => {
-            painter.line_segment([c + Vec2::new(-4.5, 4.5), c + Vec2::new(3.8, -3.8)], s);
-            painter.line_segment([c + Vec2::new(-4.5, 4.5), c + Vec2::new(-1.5, 4.5)], s);
-            painter.line_segment([c + Vec2::new(2.0, -4.5), c + Vec2::new(4.8, -1.7)], s);
-        }
-        CtxIcon::Play => {
-            let pts = vec![
-                c + Vec2::new(-3.5, -4.8),
-                c + Vec2::new(5.0, 0.0),
-                c + Vec2::new(-3.5, 4.8),
-            ];
-            painter.add(Shape::convex_polygon(pts, col, Stroke::NONE));
-        }
-        CtxIcon::Power => {
-            painter.circle_stroke(c + Vec2::new(0.0, 0.8), 4.8, s);
-            painter.line_segment([c + Vec2::new(0.0, -5.5), c + Vec2::new(0.0, 0.5)], Stroke::new(1.8_f32, col));
-        }
-        CtxIcon::Refresh => {
-            painter.circle_stroke(c, 4.8, s);
-            painter.line_segment([c + Vec2::new(2.5, -4.8), c + Vec2::new(5.5, -4.8)], s);
-            painter.line_segment([c + Vec2::new(5.5, -4.8), c + Vec2::new(5.5, -1.8)], s);
-        }
-        CtxIcon::Wipe => {
-            let r = Rect::from_center_size(c + Vec2::new(0.0, 1.0), Vec2::new(10.0, 8.0));
-            painter.rect_stroke(r, CornerRadius::same(2), s, egui::StrokeKind::Middle);
-            painter.line_segment([c + Vec2::new(-3.0, -3.0), c + Vec2::new(3.0, 3.0)], s);
-            painter.line_segment([c + Vec2::new(3.0, -3.0), c + Vec2::new(-3.0, 3.0)], s);
-        }
-        CtxIcon::Trash => {
-            painter.line_segment([c + Vec2::new(-5.5, -3.5), c + Vec2::new(5.5, -3.5)], s);
-            painter.line_segment([c + Vec2::new(-2.0, -5.5), c + Vec2::new(2.0, -5.5)], s);
-            let bin = Rect::from_min_max(c + Vec2::new(-4.0, -3.5), c + Vec2::new(4.0, 5.2));
-            painter.rect_stroke(bin, CornerRadius::same(1), s, egui::StrokeKind::Middle);
-            painter.line_segment([c + Vec2::new(-1.4, -1.2), c + Vec2::new(-1.4, 3.2)], s);
-            painter.line_segment([c + Vec2::new(1.4, -1.2), c + Vec2::new(1.4, 3.2)], s);
-        }
-        CtxIcon::Cable => {
-            painter.line_segment([c + Vec2::new(-5.5, 0.0), c + Vec2::new(-1.2, 0.0)], s);
-            painter.line_segment([c + Vec2::new(1.2, 0.0), c + Vec2::new(5.5, 0.0)], s);
-            painter.circle_filled(c + Vec2::new(-1.5, 0.0), 2.0, col);
-            painter.circle_filled(c + Vec2::new(1.5, 0.0), 2.0, col);
-        }
-        CtxIcon::Capture => {
-            let pts = vec![
-                c + Vec2::new(-6.0, 0.0),
-                c + Vec2::new(-3.0, 0.0),
-                c + Vec2::new(-1.2, -4.5),
-                c + Vec2::new(1.2, 4.5),
-                c + Vec2::new(3.0, 0.0),
-                c + Vec2::new(6.0, 0.0),
-            ];
-            painter.add(Shape::line(pts, s));
-        }
-    }
+    icon_menu_item(ui, p, icon, icon_col, label, is_danger)
 }

@@ -12,9 +12,9 @@ use crate::model::{
 };
 use crate::theme::{danger_button, soft_badge, subtle_button, ThemePalette};
 use crate::ui_kit::{
-    action_button, empty_hint, notice_banner, page_header, page_scroll_container,
-    page_section_card, segmented_tabs, stat_tile, status_dot_pill, table_header_row, BtnKind, SP_L,
-    SP_M, SP_S, SP_XS,
+    action_button, empty_hint, icon_for_tool_name, icon_pill_badge, notice_banner, page_header,
+    page_scroll_container, page_section_card, segmented_tabs, stat_tile, status_dot_pill,
+    table_header_row, BtnKind, SP_L, SP_M, SP_S, SP_XS,
 };
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke};
 
@@ -821,11 +821,14 @@ fn render_catalog_card(
             ui.add_space(SP_XS);
 
             if !item.recommended_tools.is_empty() {
-                ui.label(
-                    RichText::new(format!("Tools: {}", item.recommended_tools.join("  ·  ")))
-                        .size(11.0)
-                        .color(p.fg_dim),
-                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::Vec2::new(5.0, 4.0);
+                    ui.label(RichText::new("Tools:").size(11.0).color(p.fg_dim));
+                    for tool in &item.recommended_tools {
+                        let (ic, col) = icon_for_tool_name(tool, p);
+                        icon_pill_badge(ui, p, ic, tool, col);
+                    }
+                });
             }
 
             ui.add_space(SP_M);
