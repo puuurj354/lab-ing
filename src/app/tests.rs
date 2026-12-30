@@ -37,6 +37,35 @@ mod mode_switch_tests {
             Some(3)
         );
     }
+
+    #[test]
+    fn startup_lab_restore_prefers_active_then_preferred_mode_then_non_empty() {
+        let mut empty_old = Lab::empty("old-empty".into(), "Empty".into(), String::new());
+        empty_old.mode = LabMode::Simulation;
+        let mut sim_real = Lab::empty("sim-active".into(), "Sim Lab".into(), String::new());
+        sim_real.mode = LabMode::Simulation;
+        sim_real.add_node("R1".into(), NodeKind::Router, 100.0, 100.0, 4, 256, 1);
+        let mut vm_lab = Lab::empty("vm-active".into(), "VM Lab".into(), String::new());
+        vm_lab.mode = LabMode::RealQemu;
+        vm_lab.add_node("R2".into(), NodeKind::Router, 200.0, 100.0, 4, 256, 1);
+
+        let labs = vec![empty_old, sim_real, vm_lab];
+
+        // Exact saved active_lab_id wins
+        assert_eq!(
+            resolve_startup_lab_index(&labs, Some("vm-active"), LabMode::Simulation, Some("sim-active")),
+            Some(2)
+        );
+        // Missing/None active_lab_id falls back to preferred mode's remembered lab (NOT index 0 empty!)
+        assert_eq!(
+            resolve_startup_lab_index(&labs, None, LabMode::Simulation, Some("sim-active")),
+            Some(1)
+        );
+        assert_eq!(
+            resolve_startup_lab_index(&labs, Some("deleted"), LabMode::RealQemu, None),
+            Some(2)
+        );
+    }
 }
 
 

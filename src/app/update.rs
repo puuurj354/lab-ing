@@ -452,8 +452,10 @@ impl eframe::App for LabingApp {
                             render_topology_3d_canvas(
                                 ui,
                                 &p,
-                                &self.saved_labs[idx],
+                                &mut self.saved_labs[idx],
                                 &mut self.canvas_view,
+                                &mut self.pro,
+                                &canvas_activities,
                                 &active_captures,
                                 &chaos_badges,
                                 now,
@@ -589,7 +591,7 @@ impl eframe::App for LabingApp {
                                         CanvasViewMode::Mode2D
                                     };
                                     self.canvas_view.active_floor = None;
-                                    self.canvas_view.needs_fit = true;
+                                    self.canvas_view.request_fit();
                                     self.inspector_open = true;
                                     self.page = Page::Topology;
                                     self.workspace_dirty = true;
@@ -768,7 +770,7 @@ impl eframe::App for LabingApp {
         }
         if go_topology {
             self.page = Page::Topology;
-            self.canvas_view.needs_fit = true;
+            self.canvas_view.request_fit();
         }
         if take_snap_now {
             self.take_snapshot(now);

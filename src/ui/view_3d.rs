@@ -4,13 +4,18 @@
 //! walls, 3D hardware chassis blocks, Wi-Fi RF rings, same-floor cables, and vertical inter-floor
 //! riser shafts using pure `egui::Painter` vector geometry at 60 FPS with zero GPU dependencies.
 
-use crate::ui::canvas::{zone_accent_color, CanvasAction, CanvasViewState, NODE_H, NODE_W};
 use crate::domain::model::*;
-use crate::infra::pcap_capture::CaptureTarget;
-use crate::ui::pro_tools::rf_wall_color;
-use crate::infra::qemu_engine::QemuRuntimeManager;
 use crate::domain::sim::is_link_operational;
-use crate::ui::theme::{subtle_button, ThemePalette};
+use crate::infra::office_engine::{ActivityTone, OfficeCanvasActivity};
+use crate::infra::pcap_capture::CaptureTarget;
+use crate::infra::qemu_engine::QemuRuntimeManager;
+use crate::ui::canvas::{
+    active_canvas_tool_banner, handle_canvas_primary_click, handle_canvas_secondary_click,
+    handle_canvas_shortcuts, render_canvas_port_picker_and_context_menus, zone_accent_color,
+    CanvasAction, CanvasTool, CanvasViewState, NODE_H, NODE_W,
+};
+use crate::ui::pro_tools::{rf_wall_color, ProToolsUiState};
+use crate::ui::theme::{primary_button, subtle_button, ThemePalette};
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2};
 use std::collections::{HashMap, HashSet};
 
@@ -76,6 +81,35 @@ impl Camera3DState {
         self.pitch_deg = 78.0;
         self.pan = Vec2::ZERO;
     }
+
+    /// Auto-fits the 3D isometric camera zoom and centers the building footprint in `canvas_size`.
+    /// Returns `false` if the canvas rect has not yet settled (`< 120px`).
+    pub fn fit_to_footprint(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        floor_count: u8,
+        canvas_size: Vec2,
+    ) -> bool {
+        if !canvas_size.x.is_finite()
+            || !canvas_size.y.is_finite()
+            || canvas_size.x < 120.0
+            || canvas_size.y < 120.0
+        {
+            return false;
+        }
+        self.pan = Vec2::ZERO;
+        let w = (x1 - x0).max(320.0);
+        let h = (y1 - y0).max(240.0);
+        let diag = (w * w + h * h).sqrt();
+        let stack_h = (floor_count.saturating_sub(1) as f32) * self.effective_floor_gap() + 140.0;
+        let zx = (canvas_size.x * 0.78) / diag.max(320.0);
+        let zy = (canvas_size.y * 0.76) / (diag * 0.58 + stack_h).max(280.0);
+        self.zoom = zx.min(zy).clamp(0.32, 1.15);
+        true
+    }
 }
 
 /// Pure 3D orthographic-isometric projection helper (unit-testable).
@@ -120,6 +154,27 @@ impl Projector3D {
         let sy = self.screen_center.y + self.pan.y + (ry * self.sin_pitch - dz * self.cos_pitch) * self.zoom;
         let depth = ry * self.cos_pitch + dz * self.sin_pitch;
         (Pos2::new(sx, sy), depth)
+    }
+
+    /// Exact analytical inverse of `project` onto the horizontal floor plane at elevation `z`.
+    pub fn unproject_to_floor(&self, screen: Pos2, z: f32) -> Pos2 {
+        let dz = z - self.origin_world[2];
+        let rx = (screen.x - self.screen_center.x - self.pan.x) / self.zoom;
+        let sy_world = (screen.y - self.screen_center.y - self.pan.y) / self.zoom;
+        let ry = (sy_world + dz * self.cos_pitch) / self.sin_pitch.max(0.12);
+        let dx = rx * self.cos_yaw + ry * self.sin_yaw;
+        let dy = -rx * self.sin_yaw + ry * self.cos_yaw;
+        Pos2::new(self.origin_world[0] + dx, self.origin_world[1] + dy)
+    }
+
+    /// Maps a 2D screen drag delta into a world `(dx, dy)` translation on any horizontal floor plane.
+    pub fn screen_delta_to_floor_delta(&self, delta: Vec2) -> Vec2 {
+        let drx = delta.x / self.zoom;
+        let dry = delta.y / (self.zoom * self.sin_pitch.max(0.12));
+        Vec2::new(
+            drx * self.cos_yaw + dry * self.sin_yaw,
+            -drx * self.sin_yaw + dry * self.cos_yaw,
+        )
     }
 }
 
@@ -209,13 +264,37 @@ fn dist_to_seg(pt: Pos2, a: Pos2, b: Pos2) -> f32 {
     (pt - (a + ab * t)).length()
 }
 
-/// Renders the interactive 3D Multi-Floor Building Topology View.
+/// Point-in-convex-quad hit test for 3D projected room zones.
+fn point_in_quad(pt: Pos2, quad: &[Pos2; 4]) -> bool {
+    let mut pos_sign = false;
+    let mut neg_sign = false;
+    for i in 0..4 {
+        let a = quad[i];
+        let b = quad[(i + 1) % 4];
+        let cross = (b.x - a.x) * (pt.y - a.y) - (b.y - a.y) * (pt.x - a.x);
+        if cross > 0.0 {
+            pos_sign = true;
+        } else if cross < 0.0 {
+            neg_sign = true;
+        }
+        if pos_sign && neg_sign {
+            return false;
+        }
+    }
+    true
+}
+
+/// Renders the interactive 3D Multi-Floor Building Topology View with full 2D interaction parity:
+/// device floor-plane dragging, multi-select & BoxSelect, Connect/Ping/Trace/RF-Wall tools,
+/// full right-click context menus, port picker, keyboard shortcuts, and live activity badges.
 #[allow(clippy::too_many_arguments)]
 pub fn render_topology_3d_canvas(
     ui: &mut egui::Ui,
     p: &ThemePalette,
-    lab: &Lab,
+    lab: &mut Lab,
     view: &mut CanvasViewState,
+    pro: &mut ProToolsUiState,
+    activities: &HashMap<u32, OfficeCanvasActivity>,
     active_captures: &HashSet<CaptureTarget>,
     chaos_badges: &HashMap<u32, String>,
     time_s: f64,
@@ -224,61 +303,37 @@ pub fn render_topology_3d_canvas(
     let available = ui.available_size();
     let (rect, response) = ui.allocate_exact_size(available, Sense::click_and_drag());
 
-    // Keyboard shortcuts shared with 2D mode
-    if !ui.ctx().wants_keyboard_input() {
-        let (k_fit, k_insp, k_del, k_esc) = ui.input(|i| {
-            let no_mods = !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command;
-            (
-                no_mods && i.key_pressed(egui::Key::F),
-                no_mods && i.key_pressed(egui::Key::I),
-                i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace),
-                i.key_pressed(egui::Key::Escape),
-            )
-        });
-        if k_fit {
-            view.cam_3d.set_iso();
-            view.cam_3d.zoom = 0.72;
-        }
-        if k_insp {
-            actions.push(CanvasAction::ToggleInspector);
-        }
-        if k_del {
-            if let Some(nid) = view.selected_node {
-                actions.push(CanvasAction::DeleteNode(nid));
-            } else if let Some(lid) = view.selected_link {
-                actions.push(CanvasAction::DeleteLink(lid));
+    let (x0, y0, x1, y1) = compute_building_footprint(lab);
+    let floor_count = lab.floor_count();
+
+    // Resilient startup & 'F' auto-fit for 3D building view
+    if view.needs_fit || view.fit_settle_frames > 0 {
+        if view.cam_3d.fit_to_footprint(x0, y0, x1, y1, floor_count, rect.size()) {
+            view.needs_fit = false;
+            if view.fit_settle_frames > 0 {
+                view.fit_settle_frames -= 1;
+                if view.fit_settle_frames > 0 {
+                    ui.ctx().request_repaint();
+                }
             }
-        }
-        if k_esc {
-            view.selected_node = None;
-            view.selected_link = None;
+        } else {
+            ui.ctx().request_repaint();
         }
     }
 
-    // Orbit (left-drag), Pan (right/middle drag), and Zoom (scroll wheel)
-    if response.dragged_by(egui::PointerButton::Primary) {
-        let d = response.drag_delta();
-        view.cam_3d.yaw_deg = (view.cam_3d.yaw_deg + d.x * 0.42).rem_euclid(360.0);
-        if view.cam_3d.yaw_deg > 180.0 {
-            view.cam_3d.yaw_deg -= 360.0;
-        }
-        view.cam_3d.pitch_deg = (view.cam_3d.pitch_deg + d.y * 0.35).clamp(14.0, 80.0);
-    } else if response.dragged_by(egui::PointerButton::Secondary)
-        || response.dragged_by(egui::PointerButton::Middle)
-    {
-        view.cam_3d.pan += response.drag_delta();
-    }
+    // Shared 2D/3D keyboard shortcuts (Ctrl+Z, Ctrl+Y, Ctrl+A, C, F, 0, I, Del, Esc)
+    handle_canvas_shortcuts(ui, lab, view, pro, actions);
 
+    // Zoom with scroll wheel
     if response.hovered() {
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
         if scroll.abs() > 0.5 {
+            view.cancel_auto_fit();
             let factor = if scroll > 0.0 { 1.08 } else { 0.92 };
             view.cam_3d.zoom = (view.cam_3d.zoom * factor).clamp(0.28, 2.2);
         }
     }
 
-    let (x0, y0, x1, y1) = compute_building_footprint(lab);
-    let floor_count = lab.floor_count();
     let floor_gap = view.cam_3d.effective_floor_gap();
     let center_z = ((floor_count.saturating_sub(1) as f32) * floor_gap) * 0.5;
     let proj = Projector3D::new(
@@ -304,9 +359,11 @@ pub fn render_topology_3d_canvas(
         gy += step;
     }
 
-    // Track projected screen hitboxes for click / double-click selection
+    // Track projected screen hitboxes & centers for clicking, dragging, box-select, and context menus
     let mut node_hitboxes: Vec<(u32, Rect, f32)> = Vec::new();
+    let mut node_screen_centers: HashMap<u32, Pos2> = HashMap::new();
     let mut link_segments: Vec<(u32, Pos2, Pos2)> = Vec::new();
+    let mut zone_quads: Vec<(u32, [Pos2; 4], f32)> = Vec::new();
 
     // 1. Render Floors Bottom-to-Top (Painter's Algorithm)
     for f_idx in 0..floor_count {
@@ -318,7 +375,11 @@ pub fn render_topology_3d_canvas(
 
         // Zones on this floor
         for zone in lab.zones.iter().filter(|zn| zn.floor == f_idx) {
-            draw_3d_zone(&painter, &proj, p, zone, z + 1.5, alpha_scale);
+            let quad = draw_3d_zone(&painter, &proj, p, zone, z + 1.5, alpha_scale);
+            if is_focused {
+                let (_, zd) = proj.project(zone.x + zone.w * 0.5, zone.y + zone.h * 0.5, z + 1.5);
+                zone_quads.push((zone.id, quad, zd));
+            }
         }
 
         // RF Obstacle walls extruded vertically on this floor
@@ -374,7 +435,18 @@ pub fn render_topology_3d_canvas(
         floor_nodes.sort_by(|a, b| a.1.total_cmp(&b.1));
 
         for (node, depth) in floor_nodes {
-            let hit = draw_3d_node(&painter, &proj, p, node, z, view, time_s, alpha_scale);
+            let (hit, center_pt) = draw_3d_node(
+                &painter,
+                &proj,
+                p,
+                node,
+                z,
+                view,
+                activities.get(&node.id),
+                time_s,
+                alpha_scale,
+            );
+            node_screen_centers.insert(node.id, center_pt);
             if is_focused {
                 node_hitboxes.push((node.id, hit, depth));
             }
@@ -442,58 +514,266 @@ pub fn render_topology_3d_canvas(
         link_segments.push((link.id, p_shaft_b, pb));
     }
 
-    // 3. Handle 3D Click & Double-Click Selection
+    // 2.5. Live rubber-band cable preview in Connect mode & live 3D extruded wall preview in RF Wall mode
     let pointer_pos = ui.input(|i| i.pointer.hover_pos());
-    let prev_sel = (view.selected_node, view.selected_link);
-    if response.double_clicked() {
-        if let Some(pos) = pointer_pos {
-            if let Some(nid) = hit_test_3d_node(&node_hitboxes, pos) {
-                if let Some(n) = lab.node(nid) {
-                    let is_real = lab.mode == LabMode::RealQemu;
-                    if n.is_builtin_office() {
-                        actions.push(CanvasAction::OpenOfficePanel(nid));
-                    } else if n.kind.is_fiber_device() {
-                        actions.push(CanvasAction::OpenPonStatus(nid));
-                    } else if is_real && (QemuRuntimeManager::is_vm_node(n) || n.is_docker_node()) {
-                        if QemuRuntimeManager::is_desktop_node(n) {
-                            if n.state == NodeState::Running {
-                                actions.push(CanvasAction::OpenDesktop(nid));
-                            } else {
-                                actions.push(CanvasAction::BootAndOpenDesktop(nid));
-                            }
-                        } else if n.state == NodeState::Running {
-                            actions.push(CanvasAction::OpenNativeTerminal { node_id: nid, ssh: false });
-                        } else {
-                            actions.push(CanvasAction::BootAndOpenTerminal(nid));
-                        }
-                    } else if !is_real && n.kind == NodeKind::Proxmox {
-                        actions.push(CanvasAction::OpenProxmoxPanel(nid));
-                    } else if !is_real && n.kind.has_console() {
-                        actions.push(CanvasAction::OpenConsole(nid));
-                    }
-                }
-            }
+    if let CanvasTool::Connect { first: Some((a_id, _)), .. } = &view.tool {
+        if let (Some(&start_pt), Some(cur_pt)) = (node_screen_centers.get(a_id), pointer_pos) {
+            painter.line_segment([start_pt, cur_pt], Stroke::new(2.2_f32, p.readable_accent(p.primary)));
+            painter.circle_filled(cur_pt, 4.0, p.readable_accent(p.primary));
         }
-    } else if response.clicked() {
-        if let Some(pos) = pointer_pos {
-            if let Some(nid) = hit_test_3d_node(&node_hitboxes, pos) {
-                view.selected_node = Some(nid);
-                view.selected_link = None;
-            } else if let Some(lid) = link_segments
+    }
+    if pro.rf_wall_tool_active {
+        if let (Some(w_start), Some(cur_pt)) = (pro.rf_wall_start_world, pointer_pos) {
+            let target_floor = view.active_floor.unwrap_or(0);
+            let z = (target_floor as f32) * floor_gap;
+            let w_end = proj.unproject_to_floor(cur_pt, z);
+            let preview_wall = RfWall {
+                id: 0,
+                x1: w_start.x,
+                y1: w_start.y,
+                x2: w_end.x,
+                y2: w_end.y,
+                material: pro.rf_wall_material,
+                floor: target_floor,
+            };
+            draw_3d_rf_wall(&painter, &proj, &preview_wall, z, 0.75);
+        }
+    }
+
+    // 3. Hit-Testing + Full 2D-Parity Interactions (Drag Node / Orbit / Pan / BoxSelect / Click / Right-Click)
+    let hovered_node_id = pointer_pos.and_then(|pos| hit_test_3d_node(&node_hitboxes, pos));
+    let hovered_link_id = if hovered_node_id.is_none() {
+        pointer_pos.and_then(|pos| {
+            link_segments
                 .iter()
                 .find(|(_, a, b)| dist_to_seg(pos, *a, *b) <= 8.0)
                 .map(|(id, _, _)| *id)
-            {
-                view.selected_link = Some(lid);
-                view.selected_node = None;
-            } else {
-                view.selected_node = None;
-                view.selected_link = None;
+        })
+    } else {
+        None
+    };
+    let hovered_zone_id = if hovered_node_id.is_none() && hovered_link_id.is_none() {
+        pointer_pos.and_then(|pos| {
+            zone_quads
+                .iter()
+                .filter(|(_, q, _)| point_in_quad(pos, q))
+                .max_by(|a, b| a.2.total_cmp(&b.2))
+                .map(|(id, _, _)| *id)
+        })
+    } else {
+        None
+    };
+
+    let shift_held = ui.input(|i| i.modifiers.shift);
+    let prev_sel = (view.selected_node, view.selected_link, view.selected_nodes.len());
+
+    // Drag start / update / stop
+    if response.drag_started_by(egui::PointerButton::Primary) {
+        view.cancel_auto_fit();
+        view.context_menu = None;
+        if pro.rf_wall_tool_active {
+            // RF Wall uses click-start / click-end
+        } else if matches!(view.tool, CanvasTool::BoxSelect)
+            || (matches!(view.tool, CanvasTool::Select) && shift_held && hovered_node_id.is_none())
+        {
+            view.marquee_start = pointer_pos;
+        } else if matches!(view.tool, CanvasTool::Select) {
+            if let Some(nid) = hovered_node_id {
+                actions.push(CanvasAction::CaptureUndoPoint);
+                view.dragging_node = Some(nid);
+                if !view.selected_nodes.contains(&nid) {
+                    view.selected_nodes.clear();
+                    view.selected_nodes.insert(nid);
+                    view.selected_node = Some(nid);
+                    view.selected_link = None;
+                }
             }
         }
     }
-    if (view.selected_node, view.selected_link) != prev_sel {
+
+    if response.dragged_by(egui::PointerButton::Primary) {
+        let delta = response.drag_delta();
+        if let Some(start_scr) = view.marquee_start {
+            if let Some(cur_scr) = pointer_pos {
+                let mrect = Rect::from_two_pos(start_scr, cur_scr);
+                painter.rect(
+                    mrect,
+                    CornerRadius::same(4),
+                    p.tint(p.primary, 32),
+                    Stroke::new(1.3_f32, p.primary),
+                    egui::StrokeKind::Middle,
+                );
+                view.selected_nodes.clear();
+                for &(nid, hit_r, _) in &node_hitboxes {
+                    if mrect.intersects(hit_r) {
+                        view.selected_nodes.insert(nid);
+                    }
+                }
+                view.selected_node = if view.selected_nodes.len() == 1 {
+                    view.selected_nodes.iter().next().copied()
+                } else {
+                    None
+                };
+                view.selected_link = None;
+            }
+        } else if let Some(nid) = view.dragging_node {
+            let world_delta = proj.screen_delta_to_floor_delta(delta);
+            if view.selected_nodes.len() > 1 && view.selected_nodes.contains(&nid) {
+                for n in &mut lab.nodes {
+                    if view.selected_nodes.contains(&n.id) {
+                        n.x += world_delta.x;
+                        n.y += world_delta.y;
+                    }
+                }
+            } else if let Some(n) = lab.node_mut(nid) {
+                n.x += world_delta.x;
+                n.y += world_delta.y;
+            }
+            ui.ctx().request_repaint();
+        } else if !pro.rf_wall_tool_active && matches!(view.tool, CanvasTool::Select) {
+            // Orbit 360° when dragging empty 3D space
+            view.cancel_auto_fit();
+            view.cam_3d.yaw_deg = (view.cam_3d.yaw_deg + delta.x * 0.42).rem_euclid(360.0);
+            if view.cam_3d.yaw_deg > 180.0 {
+                view.cam_3d.yaw_deg -= 360.0;
+            }
+            view.cam_3d.pitch_deg = (view.cam_3d.pitch_deg + delta.y * 0.35).clamp(14.0, 80.0);
+        }
+    } else if response.dragged_by(egui::PointerButton::Secondary)
+        || response.dragged_by(egui::PointerButton::Middle)
+    {
+        view.cancel_auto_fit();
+        view.context_menu = None;
+        view.cam_3d.pan += response.drag_delta();
+    }
+
+    if response.drag_stopped() {
+        if view.marquee_start.take().is_some() && matches!(view.tool, CanvasTool::BoxSelect) {
+            view.tool = CanvasTool::Select;
+        }
+        if let Some(nid) = view.dragging_node.take() {
+            if view.grid_snap {
+                if view.selected_nodes.len() > 1 && view.selected_nodes.contains(&nid) {
+                    for n in &mut lab.nodes {
+                        if view.selected_nodes.contains(&n.id) {
+                            n.x = (n.x / 20.0).round() * 20.0;
+                            n.y = (n.y / 20.0).round() * 20.0;
+                        }
+                    }
+                } else if let Some(n) = lab.node_mut(nid) {
+                    n.x = (n.x / 20.0).round() * 20.0;
+                    n.y = (n.y / 20.0).round() * 20.0;
+                }
+            }
+            actions.push(CanvasAction::MarkWorkspaceDirty);
+        }
+    }
+
+    // Click & Double-Click handling (RF Wall, Double-Click open, Connect/Ping/Trace/Select, Right-Click Context Menu)
+    if pro.rf_wall_tool_active && response.clicked() {
+        if let Some(pos) = pointer_pos {
+            let target_floor = view.active_floor.unwrap_or(0);
+            let z = (target_floor as f32) * floor_gap;
+            let mut w_pt = proj.unproject_to_floor(pos, z);
+            if view.grid_snap {
+                w_pt.x = (w_pt.x / 20.0).round() * 20.0;
+                w_pt.y = (w_pt.y / 20.0).round() * 20.0;
+            }
+            if let Some(start) = pro.rf_wall_start_world.take() {
+                if (w_pt - start).length() >= 15.0 {
+                    actions.push(CanvasAction::CaptureUndoPoint);
+                    let id = lab.rf_cfg.next_wall_id;
+                    lab.rf_cfg.next_wall_id = lab.rf_cfg.next_wall_id.saturating_add(1);
+                    lab.rf_cfg.walls.push(RfWall {
+                        id,
+                        x1: start.x,
+                        y1: start.y,
+                        x2: w_pt.x,
+                        y2: w_pt.y,
+                        material: pro.rf_wall_material,
+                        floor: target_floor,
+                    });
+                    lab.rf_cfg.enabled = true;
+                    actions.push(CanvasAction::MarkWorkspaceDirty);
+                    actions.push(CanvasAction::ShowToast(format!(
+                        "Added {} RF wall on Floor {}",
+                        pro.rf_wall_material.label(),
+                        target_floor + 1
+                    )));
+                }
+            } else {
+                pro.rf_wall_start_world = Some(w_pt);
+            }
+        }
+    } else if response.double_clicked() {
+        if let Some(nid) = hovered_node_id {
+            if let Some(n) = lab.node(nid) {
+                let is_real = lab.mode == LabMode::RealQemu;
+                if n.is_builtin_office() {
+                    actions.push(CanvasAction::OpenOfficePanel(nid));
+                } else if n.kind.is_fiber_device() {
+                    actions.push(CanvasAction::OpenPonStatus(nid));
+                } else if is_real && (QemuRuntimeManager::is_vm_node(n) || n.is_docker_node()) {
+                    if QemuRuntimeManager::is_desktop_node(n) {
+                        if n.state == NodeState::Running {
+                            actions.push(CanvasAction::OpenDesktop(nid));
+                        } else {
+                            actions.push(CanvasAction::BootAndOpenDesktop(nid));
+                        }
+                    } else if n.state == NodeState::Running {
+                        actions.push(CanvasAction::OpenNativeTerminal { node_id: nid, ssh: false });
+                    } else {
+                        actions.push(CanvasAction::BootAndOpenTerminal(nid));
+                    }
+                } else if !is_real && n.kind == NodeKind::Proxmox {
+                    actions.push(CanvasAction::OpenProxmoxPanel(nid));
+                } else if !is_real && n.kind.has_console() {
+                    actions.push(CanvasAction::OpenConsole(nid));
+                }
+            }
+        }
+    } else if !pro.rf_wall_tool_active && response.clicked() {
+        handle_canvas_primary_click(lab, view, hovered_node_id, hovered_link_id, shift_held, actions);
+    }
+
+    if response.secondary_clicked() {
+        if let Some(pos) = pointer_pos {
+            handle_canvas_secondary_click(view, pos, hovered_node_id, hovered_link_id, hovered_zone_id);
+        }
+    }
+
+    if (view.selected_node, view.selected_link, view.selected_nodes.len()) != prev_sel {
         ui.ctx().request_repaint();
+    }
+
+    // Empty-lab call to action (matching 2D mode)
+    if lab.nodes.is_empty() {
+        egui::Area::new(egui::Id::new("canvas_3d_empty_hint"))
+            .fixed_pos(rect.center() - Vec2::new(150.0, 56.0))
+            .order(egui::Order::Middle)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::new()
+                    .fill(p.surface)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(egui::Margin::same(18))
+                    .show(ui, |ui| {
+                        ui.set_min_width(280.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(egui::RichText::new("3D Canvas is empty").size(14.0).strong().color(p.fg));
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new("Add devices to start building your multi-floor topology.")
+                                    .size(11.5)
+                                    .color(p.fg_dim),
+                            );
+                            ui.add_space(10.0);
+                            if primary_button(ui, p, "+ Add First Device").clicked() {
+                                actions.push(CanvasAction::OpenAddNodeModal);
+                            }
+                        });
+                    });
+            });
     }
 
     // 4. Floating 3D Camera Controls HUD (top-left inside canvas)
@@ -537,12 +817,28 @@ pub fn render_topology_3d_canvas(
                 });
         });
 
+    // Active tool / multi-select banner (placed directly below 3D Camera HUD)
+    if let Some(banner) = active_canvas_tool_banner(lab, view, pro) {
+        let banner_pos = rect.min + Vec2::new(14.0, 56.0);
+        let accent_fg = p.readable_accent(p.primary);
+        let galley = painter.layout_no_wrap(banner, FontId::proportional(12.0), accent_fg);
+        let pill = Rect::from_min_size(banner_pos, galley.size() + Vec2::new(20.0, 10.0));
+        painter.rect(
+            pill,
+            CornerRadius::same(8),
+            p.surface,
+            Stroke::new(1.2_f32, p.primary),
+            egui::StrokeKind::Middle,
+        );
+        painter.galley(banner_pos + Vec2::new(10.0, 5.0), galley, accent_fg);
+    }
+
     // 5. Compass Rose (top-right inside 3D canvas)
     draw_3d_compass(&painter, Pos2::new(rect.max.x - 36.0, rect.min.y + 36.0), view.cam_3d.yaw_deg, p);
 
     // 6. Bottom-right 3D Controls & Building Status Pill
     let legend_text = format!(
-        "{} floor(s) · {} devices · Drag Left: Orbit 360° · Drag Right: Pan · Scroll: Zoom",
+        "{} floor(s) · {} devices · Drag Node: Move · Drag Sky: Orbit · Drag Right: Pan · Right-Click: Menu · C Connect · F Fit",
         floor_count,
         lab.nodes.len()
     );
@@ -559,6 +855,23 @@ pub fn render_topology_3d_canvas(
         egui::StrokeKind::Middle,
     );
     painter.galley(lrect.min + Vec2::new(9.0, 4.0), lgalley, p.fg_dim);
+
+    // 7. Shared Port Picker Popup + Full Right-Click Node / Link / Zone Context Menus (100% parity with 2D!)
+    let port_anchor = match &view.tool {
+        CanvasTool::Connect { picking_port_for: Some(target_nid), .. } => node_screen_centers
+            .get(target_nid)
+            .map(|&pt| pt + Vec2::new(24.0, -10.0)),
+        _ => None,
+    };
+    render_canvas_port_picker_and_context_menus(
+        ui.ctx(),
+        p,
+        lab,
+        view,
+        active_captures,
+        port_anchor,
+        actions,
+    );
 }
 
 fn hit_test_3d_node(hitboxes: &[(u32, Rect, f32)], pos: Pos2) -> Option<u32> {
@@ -686,9 +999,9 @@ fn draw_3d_zone(
     zone: &CanvasZone,
     z: f32,
     alpha_scale: f32,
-) {
+) -> [Pos2; 4] {
     let accent = zone_accent_color(zone.color_idx, p);
-    let pts = vec![
+    let quad = [
         proj.project(zone.x, zone.y, z).0,
         proj.project(zone.x + zone.w, zone.y, z).0,
         proj.project(zone.x + zone.w, zone.y + zone.h, z).0,
@@ -696,7 +1009,7 @@ fn draw_3d_zone(
     ];
     let fill = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), (34.0 * alpha_scale) as u8);
     let stroke = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), (135.0 * alpha_scale) as u8);
-    painter.add(Shape::convex_polygon(pts, fill, Stroke::new(1.1_f32, stroke)));
+    painter.add(Shape::convex_polygon(quad.to_vec(), fill, Stroke::new(1.1_f32, stroke)));
     let (lbl_pos, _) = proj.project(zone.x + 12.0, zone.y + 14.0, z + 2.0);
     painter.text(
         lbl_pos,
@@ -705,6 +1018,7 @@ fn draw_3d_zone(
         FontId::proportional((10.0 * proj.zoom).clamp(8.0, 12.0)),
         p.readable_accent(accent),
     );
+    quad
 }
 
 fn draw_3d_rf_wall(painter: &egui::Painter, proj: &Projector3D, wall: &RfWall, z: f32, alpha_scale: f32) {
@@ -729,14 +1043,23 @@ fn draw_3d_node(
     node: &Node,
     z_floor: f32,
     view: &CanvasViewState,
+    activity: Option<&OfficeCanvasActivity>,
     time_s: f64,
     alpha_scale: f32,
-) -> Rect {
+) -> (Rect, Pos2) {
     let cx = node.x + NODE_W * 0.5;
     let cy = node.y + NODE_H * 0.5;
     let (hw, hd, bh) = node_box_dimensions(node.kind);
-    let selected = view.selected_node == Some(node.id);
-    let accent = node_accent_color(node.kind, p);
+    let is_tool_src = matches!(&view.tool, CanvasTool::Ping { source: Some(id) } | CanvasTool::Trace { source: Some(id) } if *id == node.id)
+        || matches!(&view.tool, CanvasTool::Connect { first: Some((id, _)), .. } if *id == node.id);
+    let selected = view.selected_node == Some(node.id)
+        || view.selected_nodes.contains(&node.id)
+        || is_tool_src;
+    let accent = if is_tool_src {
+        p.accent
+    } else {
+        node_accent_color(node.kind, p)
+    };
     let alpha = (240.0 * alpha_scale) as u8;
 
     // Ground drop shadow on floor slab
@@ -899,6 +1222,33 @@ fn draw_3d_node(
     );
     painter.galley(lrect.min + Vec2::new(5.0, 2.0), lgalley, p.fg);
 
+    // Optional live Office Device activity badge (PRINTING / SYNC / CALL) directly above the label
+    if let Some(act) = activity {
+        let act_col = match act.tone {
+            ActivityTone::Success => p.accent,
+            ActivityTone::Warn => p.warn,
+            ActivityTone::Danger => p.danger,
+            ActivityTone::Info => p.info,
+        };
+        let agalley = painter.layout_no_wrap(
+            act.label.clone(),
+            FontId::monospace((8.8 * proj.zoom * ls).clamp(8.0, 12.0)),
+            p.readable_accent(act_col),
+        );
+        let arect = Rect::from_center_size(
+            Pos2::new(lrect.center().x, lrect.min.y - agalley.size().y * 0.5 - 5.0),
+            agalley.size() + Vec2::new(10.0, 3.0),
+        );
+        painter.rect(
+            arect,
+            CornerRadius::same(4),
+            p.tint(act_col, if act.pulsing { 48 } else { 28 }),
+            Stroke::new(1.0_f32, act_col),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(arect.min + Vec2::new(5.0, 1.5), agalley, p.readable_accent(act_col));
+    }
+
     // Bounding hitbox of the projected 3D box + label
     let mut min_x = lrect.min.x;
     let mut min_y = lrect.min.y;
@@ -910,7 +1260,10 @@ fn draw_3d_node(
         max_x = max_x.max(pt.x);
         max_y = max_y.max(pt.y);
     }
-    Rect::from_min_max(Pos2::new(min_x - 3.0, min_y - 3.0), Pos2::new(max_x + 3.0, max_y + 3.0))
+    (
+        Rect::from_min_max(Pos2::new(min_x - 3.0, min_y - 3.0), Pos2::new(max_x + 3.0, max_y + 3.0)),
+        top_ctr,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1023,6 +1376,34 @@ mod tests {
         let (f1, _) = proj.project(100.0, 100.0, 0.0);
         let (f2, _) = proj.project(100.0, 100.0, cam.effective_floor_gap());
         assert!(f2.y < f1.y, "Floor 2 ({}) must project higher on screen than Floor 1 ({})", f2.y, f1.y);
+    }
+
+    #[test]
+    fn projector_unproject_to_floor_and_canvas_fit_guards_are_exact() {
+        let mut cam = Camera3DState {
+            yaw_deg: -48.0,
+            pitch_deg: 38.0,
+            zoom: 0.85,
+            pan: Vec2::new(24.0, -18.0),
+            ..Default::default()
+        };
+        let proj = Projector3D::new(&cam, [300.0, 200.0, 95.0], Pos2::new(640.0, 360.0));
+
+        for (wx, wy, wz) in [(120.0, 80.0, 0.0), (540.0, 390.0, 190.0), (-50.0, 420.0, 380.0)] {
+            let (scr, _) = proj.project(wx, wy, wz);
+            let back = proj.unproject_to_floor(scr, wz);
+            assert!((back.x - wx).abs() < 1e-2, "unproject X mismatch: got {} vs {}", back.x, wx);
+            assert!((back.y - wy).abs() < 1e-2, "unproject Y mismatch: got {} vs {}", back.y, wy);
+        }
+
+        // Degenerate Frame-0 canvas size must NOT prematurely complete auto-fit
+        let mut view = CanvasViewState::default();
+        let mut lab = Lab::empty("fit-test".into(), "Fit Test".into(), String::new());
+        lab.add_node("R1".into(), NodeKind::Router, 1200.0, 900.0, 4, 256, 1);
+        assert!(!view.fit_to_lab(&lab, Vec2::new(40.0, 40.0)));
+        assert!(view.fit_to_lab(&lab, Vec2::new(960.0, 680.0)));
+        assert!(!cam.fit_to_footprint(0.0, 0.0, 800.0, 600.0, 2, Vec2::new(60.0, 60.0)));
+        assert!(cam.fit_to_footprint(0.0, 0.0, 800.0, 600.0, 2, Vec2::new(960.0, 680.0)));
     }
 
     #[test]

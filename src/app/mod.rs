@@ -437,11 +437,19 @@ impl LabingApp {
         self.docker.set_account(&rec.username);
         let ws = self.account_store.load_workspace(&rec.username);
         self.saved_labs = ws.labs;
-        self.active_lab_idx = ws
-            .active_lab_id
-            .as_ref()
-            .and_then(|id| self.saved_labs.iter().position(|l| &l.id == id))
-            .or(if self.saved_labs.is_empty() { None } else { Some(0) });
+        self.last_sim_lab_id = ws.last_sim_lab_id;
+        self.last_qemu_lab_id = ws.last_qemu_lab_id;
+        self.preferred_mode = ws.preferred_mode;
+        let preferred_mode_id = match self.preferred_mode {
+            LabMode::Simulation => self.last_sim_lab_id.as_deref(),
+            LabMode::RealQemu => self.last_qemu_lab_id.as_deref(),
+        };
+        self.active_lab_idx = resolve_startup_lab_index(
+            &self.saved_labs,
+            ws.active_lab_id.as_deref(),
+            self.preferred_mode,
+            preferred_mode_id,
+        );
         self.snapshots = ws.snapshots;
         self.next_snap_id = ws.next_snap_id.max(1);
         self.completed_tickets = ws.completed_tickets;
@@ -452,9 +460,6 @@ impl LabingApp {
         self.canvas_view.label_scale = ws.canvas_label_scale.clamp(0.80, 1.80);
         self.ticket_window.font_scale = ws.ticket_font_scale;
         self.ticket_window.clamp_font();
-        self.last_sim_lab_id = ws.last_sim_lab_id;
-        self.last_qemu_lab_id = ws.last_qemu_lab_id;
-        self.preferred_mode = ws.preferred_mode;
         if let Some(lab) = self.active_lab() {
             self.preferred_mode = lab.mode;
         }
@@ -463,12 +468,18 @@ impl LabingApp {
         self.auth_theme_applied = false;
         self.page = Page::Topology;
         self.reset_lab_runtime_state(true);
+        if let Some(lab) = self.active_lab() {
+            if lab.mode == LabMode::RealQemu {
+                self.qemu.sync_fabric(lab);
+            }
+        }
         self.refresh_active_ticket_checks();
         self.profile_state.feedback = None;
         self.workspace_dirty = false;
         self.last_saved_label = "Synced".to_string();
         apply_theme(ctx, self.theme);
         ctx.set_zoom_factor(self.ui_scale);
+        ctx.request_repaint();
     }
 
     /// Stops active runtime engines and clears all lab-scoped floating windows/selections cleanly.
@@ -515,7 +526,8 @@ impl LabingApp {
         self.canvas_view.context_menu = None;
         self.canvas_view.highlighted_links.clear();
         self.canvas_view.highlight_label = None;
-        self.canvas_view.needs_fit = true;
+        self.canvas_view.active_floor = None;
+        self.canvas_view.request_fit();
         self.ticket_checks.clear();
         self.ticket_window.open = false;
         self.ticket_window.maximized = false;
@@ -697,6 +709,30 @@ impl Drop for LabingApp {
     }
 }
 
+
+/// Resolves which lab index should open on startup when restoring an account workspace:
+/// 1. Exact `active_lab_id` saved when closing,
+/// 2. Last active lab remembered for `preferred_mode`,
+/// 3. Most recently created non-empty lab,
+/// 4. Newest saved lab.
+pub(super) fn resolve_startup_lab_index(
+    labs: &[Lab],
+    active_lab_id: Option<&str>,
+    preferred_mode: LabMode,
+    preferred_mode_lab_id: Option<&str>,
+) -> Option<usize> {
+    if let Some(id) = active_lab_id {
+        if let Some(pos) = labs.iter().position(|l| l.id == id) {
+            return Some(pos);
+        }
+    }
+    if let Some(pos) = resolve_mode_switch_target(labs, preferred_mode, preferred_mode_lab_id) {
+        return Some(pos);
+    }
+    labs.iter()
+        .rposition(|l| !l.nodes.is_empty())
+        .or_else(|| labs.len().checked_sub(1))
+}
 
 /// Resolves which lab index should become active when switching between Simulation and Real VM mode.
 /// Prefers the last active lab remembered for `target_mode`; if absent or deleted, falls back to the

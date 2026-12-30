@@ -143,6 +143,7 @@ pub struct CanvasViewState {
     pub highlight_label: Option<String>,
     pub grid_snap: bool,
     pub needs_fit: bool,
+    pub fit_settle_frames: u8,
     pub label_scale: f32,
     pub view_mode: CanvasViewMode,
     pub active_floor: Option<u8>,
@@ -175,6 +176,7 @@ impl Default for CanvasViewState {
             highlight_label: None,
             grid_snap: true,
             needs_fit: true,
+            fit_settle_frames: 3,
             label_scale: 1.15,
             view_mode: CanvasViewMode::Mode2D,
             active_floor: None,
@@ -199,34 +201,75 @@ impl CanvasViewState {
         )
     }
 
-    pub fn fit_to_lab(&mut self, lab: &Lab, canvas_size: Vec2) {
-        if lab.nodes.is_empty() || canvas_size.x < 80.0 || canvas_size.y < 80.0 {
+    /// Schedules a resilient topology auto-fit that survives Frame-0 panel layout,
+    /// `ui_scale` zoom factor updates, and OS window configure events.
+    pub fn request_fit(&mut self) {
+        self.needs_fit = true;
+        self.fit_settle_frames = 3;
+    }
+
+    /// Cancels any remaining startup settle fits once the user manually pans, zooms, or drags.
+    pub fn cancel_auto_fit(&mut self) {
+        self.needs_fit = false;
+        self.fit_settle_frames = 0;
+    }
+
+    /// Fits the 2D camera to `lab`. Returns `false` when the canvas rect has not settled yet
+    /// (`< 120px` in either dimension) so the caller retries on the next frame instead of clearing `needs_fit`.
+    pub fn fit_to_lab(&mut self, lab: &Lab, canvas_size: Vec2) -> bool {
+        if !canvas_size.x.is_finite()
+            || !canvas_size.y.is_finite()
+            || canvas_size.x < 120.0
+            || canvas_size.y < 120.0
+        {
+            return false;
+        }
+        if lab.nodes.is_empty() {
             self.pan = Vec2::new(40.0, 30.0);
             self.zoom = 1.0;
-            return;
+            return true;
         }
         let mut min_x = f32::MAX;
         let mut min_y = f32::MAX;
         let mut max_x = f32::MIN;
         let mut max_y = f32::MIN;
+        let consider_node = |n: &Node, min_x: &mut f32, min_y: &mut f32, max_x: &mut f32, max_y: &mut f32| {
+            if !n.x.is_finite() || !n.y.is_finite() {
+                return;
+            }
+            *min_x = min_x.min(n.x);
+            *min_y = min_y.min(n.y);
+            *max_x = max_x.max(n.x + NODE_W);
+            *max_y = max_y.max(n.y + NODE_H + 24.0);
+        };
         for n in &lab.nodes {
-            min_x = min_x.min(n.x);
-            min_y = min_y.min(n.y);
-            max_x = max_x.max(n.x + NODE_W);
-            max_y = max_y.max(n.y + NODE_H + 24.0);
+            if self.active_floor.map(|af| n.floor == af).unwrap_or(true) {
+                consider_node(n, &mut min_x, &mut min_y, &mut max_x, &mut max_y);
+            }
+        }
+        if min_x == f32::MAX {
+            for n in &lab.nodes {
+                consider_node(n, &mut min_x, &mut min_y, &mut max_x, &mut max_y);
+            }
+        }
+        if min_x == f32::MAX {
+            self.pan = Vec2::new(40.0, 30.0);
+            self.zoom = 1.0;
+            return true;
         }
         let margin = 64.0;
         let content_w = (max_x - min_x).max(200.0);
         let content_h = (max_y - min_y).max(160.0);
-        let zx = (canvas_size.x - margin * 2.0) / content_w;
-        let zy = (canvas_size.y - margin * 2.0) / content_h;
-        self.zoom = zx.min(zy).clamp(0.55, 1.15);
+        let zx = (canvas_size.x - margin * 2.0).max(80.0) / content_w;
+        let zy = (canvas_size.y - margin * 2.0).max(80.0) / content_h;
+        self.zoom = zx.min(zy).clamp(0.30, 1.15);
         let scaled_w = content_w * self.zoom;
         let scaled_h = content_h * self.zoom;
         self.pan = Vec2::new(
             (canvas_size.x - scaled_w) * 0.5 - min_x * self.zoom,
             (canvas_size.y - scaled_h) * 0.5 - min_y * self.zoom,
         );
+        true
     }
 }
 
@@ -522,12 +565,7 @@ pub fn render_topology_toolbar(
                     }
                 }
                 if subtle_button(ui, p, "Fit", false).on_hover_text("Fit topology to screen").clicked() {
-                    if view.view_mode == CanvasViewMode::Mode3D {
-                        view.cam_3d.set_iso();
-                        view.cam_3d.zoom = 0.72;
-                    } else {
-                        view.needs_fit = true;
-                    }
+                    view.request_fit();
                 }
 
                 // 3. Analyze, Inspect & Run cluster (Right)
@@ -775,94 +813,28 @@ pub fn render_topology_canvas(
     let (rect, response) = ui.allocate_exact_size(available, Sense::click_and_drag());
     let origin = rect.min;
 
-    if view.needs_fit {
-        view.fit_to_lab(lab, rect.size());
-        view.needs_fit = false;
-    }
-
-    // Cancel active tool & clear multi-select on Escape
-    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-        view.tool = CanvasTool::Select;
-        view.context_menu = None;
-        view.marquee_start = None;
-        view.selected_nodes.clear();
-        pro.rf_wall_tool_active = false;
-        pro.rf_wall_start_world = None;
-    }
-
-    // Power-user canvas shortcuts (only when no text box has keyboard focus)
-    if !ui.ctx().wants_keyboard_input() {
-        let (k_fit, k_reset_zoom, k_connect, k_insp, k_del, k_undo, k_redo, k_sel_all) = ui.input(|i| {
-            let no_mods = !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command;
-            let ctrl = i.modifiers.ctrl || i.modifiers.command;
-            (
-                no_mods && i.key_pressed(egui::Key::F),
-                no_mods && i.key_pressed(egui::Key::Num0),
-                no_mods && i.key_pressed(egui::Key::C),
-                no_mods && i.key_pressed(egui::Key::I),
-                i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace),
-                ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::Z),
-                ctrl && (i.key_pressed(egui::Key::Y) || (i.modifiers.shift && i.key_pressed(egui::Key::Z))),
-                ctrl && i.key_pressed(egui::Key::A),
-            )
-        });
-        if k_undo {
-            actions.push(CanvasAction::Undo);
-        }
-        if k_redo {
-            actions.push(CanvasAction::Redo);
-        }
-        if k_sel_all {
-            view.selected_nodes.clear();
-            for n in &lab.nodes {
-                if view.active_floor.map(|af| n.floor == af).unwrap_or(true) {
-                    view.selected_nodes.insert(n.id);
+    if view.needs_fit || view.fit_settle_frames > 0 {
+        if view.fit_to_lab(lab, rect.size()) {
+            view.needs_fit = false;
+            if view.fit_settle_frames > 0 {
+                view.fit_settle_frames -= 1;
+                if view.fit_settle_frames > 0 {
+                    ui.ctx().request_repaint();
                 }
             }
-            view.selected_node = if view.selected_nodes.len() == 1 {
-                view.selected_nodes.iter().next().copied()
-            } else {
-                None
-            };
-            view.selected_link = None;
-        }
-        if k_fit {
-            view.needs_fit = true;
-        }
-        if k_reset_zoom {
-            view.zoom = 1.0;
-        }
-        if k_connect {
-            view.tool = if matches!(view.tool, CanvasTool::Connect { .. }) {
-                CanvasTool::Select
-            } else {
-                CanvasTool::Connect {
-                    first: None,
-                    picking_port_for: None,
-                }
-            };
-        }
-        if k_insp {
-            actions.push(CanvasAction::ToggleInspector);
-        }
-        if k_del {
-            if view.selected_nodes.len() > 1 {
-                let mut ids: Vec<u32> = view.selected_nodes.iter().copied().collect();
-                ids.sort_unstable();
-                actions.push(CanvasAction::DeleteNodes(ids));
-            } else if let Some(nid) = view.selected_node {
-                actions.push(CanvasAction::DeleteNode(nid));
-            } else if let Some(lid) = view.selected_link {
-                actions.push(CanvasAction::DeleteLink(lid));
-            }
+        } else {
+            ui.ctx().request_repaint();
         }
     }
+
+    handle_canvas_shortcuts(ui, lab, view, pro, actions);
 
     // Zoom with scroll wheel centered on pointer
     if response.hovered() {
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
         if scroll.abs() > 0.5 {
             if let Some(pointer) = ui.input(|i| i.pointer.hover_pos()) {
+                view.cancel_auto_fit();
                 let before = view.screen_to_world(origin, pointer);
                 let factor = if scroll > 0.0 { 1.08 } else { 0.92 };
                 view.zoom = (view.zoom * factor).clamp(0.35, 2.2);
@@ -1068,6 +1040,7 @@ pub fn render_topology_canvas(
                 z.y += delta.y / view.zoom;
             }
         } else if matches!(view.tool, CanvasTool::Select) {
+            view.cancel_auto_fit();
             view.pan += delta;
         }
     }
@@ -1181,121 +1154,12 @@ pub fn render_topology_canvas(
             }
         }
     } else if !pro.rf_wall_tool_active && primary_clicked {
-        view.context_menu = None;
-        match &mut view.tool {
-            CanvasTool::Select | CanvasTool::BoxSelect => {
-                if let Some(nid) = hovered_node_id {
-                    if shift_held {
-                        // Seed existing single selection into the set before toggling
-                        if let Some(prev) = view.selected_node {
-                            view.selected_nodes.insert(prev);
-                        }
-                        if !view.selected_nodes.remove(&nid) {
-                            view.selected_nodes.insert(nid);
-                        }
-                        view.selected_node = if view.selected_nodes.len() == 1 {
-                            view.selected_nodes.iter().next().copied()
-                        } else {
-                            None
-                        };
-                    } else {
-                        view.selected_nodes.clear();
-                        view.selected_nodes.insert(nid);
-                        view.selected_node = Some(nid);
-                    }
-                    view.selected_link = None;
-                } else {
-                    view.selected_nodes.clear();
-                    view.selected_node = None;
-                    view.selected_link = hovered_link_id;
-                }
-            }
-            CanvasTool::Connect { first, picking_port_for } => {
-                if let Some(nid) = hovered_node_id {
-                    if let Some((a_id, _)) = first.as_ref() {
-                        if *a_id == nid {
-                            *picking_port_for = None;
-                            actions.push(CanvasAction::ShowToast(
-                                "Pick a different destination device (Esc cancels)".to_string(),
-                            ));
-                            // Keep `first` selected so user can pick the second device
-                        } else {
-                            let free = lab.free_ports(nid);
-                            if free.is_empty() {
-                                actions.push(CanvasAction::ShowToast("No free ports on that device.".to_string()));
-                            } else if free.len() == 1 {
-                                let port = free[0].clone();
-                                if let Some((a_id, a_port)) = first.take() {
-                                    actions.push(CanvasAction::CreateLink {
-                                        a_node: a_id,
-                                        a_port,
-                                        b_node: nid,
-                                        b_port: port,
-                                    });
-                                }
-                                *picking_port_for = None;
-                            } else {
-                                *picking_port_for = Some(nid);
-                            }
-                        }
-                    } else {
-                        let free = lab.free_ports(nid);
-                        if free.is_empty() {
-                            actions.push(CanvasAction::ShowToast("No free ports on that device.".to_string()));
-                        } else if free.len() == 1 {
-                            *first = Some((nid, free[0].clone()));
-                            *picking_port_for = None;
-                        } else {
-                            *picking_port_for = Some(nid);
-                        }
-                    }
-                } else {
-                    // Clicking empty canvas dismisses port picker cleanly
-                    *picking_port_for = None;
-                }
-            }
-            CanvasTool::Ping { source } => {
-                if let Some(nid) = hovered_node_id {
-                    if let Some(src_id) = source.take() {
-                        if src_id != nid {
-                            actions.push(CanvasAction::RunPing(src_id, nid));
-                            view.tool = CanvasTool::Select;
-                        }
-                    } else {
-                        *source = Some(nid);
-                    }
-                }
-            }
-            CanvasTool::Trace { source } => {
-                if let Some(nid) = hovered_node_id {
-                    if let Some(src_id) = source.take() {
-                        if src_id != nid {
-                            actions.push(CanvasAction::RunTrace(src_id, nid));
-                            view.tool = CanvasTool::Select;
-                        }
-                    } else {
-                        *source = Some(nid);
-                    }
-                }
-            }
-        }
+        handle_canvas_primary_click(lab, view, hovered_node_id, hovered_link_id, shift_held, actions);
     }
 
     if secondary_clicked {
         if let Some(pos) = pointer_pos {
-            if let Some(nid) = hovered_node_id {
-                view.selected_node = Some(nid);
-                view.selected_link = None;
-                view.context_menu = Some(CanvasContextMenu::Node { node_id: nid, pos });
-            } else if let Some(lid) = hovered_link_id {
-                view.selected_link = Some(lid);
-                view.selected_node = None;
-                view.context_menu = Some(CanvasContextMenu::Link { link_id: lid, pos });
-            } else if let Some(zid) = hovered_zone_header {
-                view.context_menu = Some(CanvasContextMenu::Zone { zone_id: zid, pos });
-            } else {
-                view.context_menu = None;
-            }
+            handle_canvas_secondary_click(view, pos, hovered_node_id, hovered_link_id, hovered_zone_header);
         }
     }
 
@@ -1656,47 +1520,7 @@ pub fn render_topology_canvas(
     }
 
     // 9. Active tool floating banner at top-left of canvas
-    let mode_banner: Option<String> = if pro.rf_wall_tool_active {
-        Some(format!(
-            "RF Wall mode ({}): click start & end points on canvas (Esc to cancel)",
-            pro.rf_wall_material.label()
-        ))
-    } else {
-        match &view.tool {
-            CanvasTool::Select => {
-                if view.selected_nodes.len() > 1 {
-                    Some(format!(
-                        "{} devices selected — drag any selected device to move group, or Delete to remove (Esc to clear)",
-                        view.selected_nodes.len()
-                    ))
-                } else {
-                    view.highlight_label.clone()
-                }
-            }
-            CanvasTool::BoxSelect => {
-                Some("Box Select mode: drag a rectangle around devices to select & move them together (Esc to cancel)".to_string())
-            }
-            CanvasTool::Connect { first: None, .. } => {
-                Some("Connect mode: click the first device to cable (Esc to cancel)".to_string())
-            }
-            CanvasTool::Connect { first: Some((nid, port)), .. } => {
-                let name = lab.node(*nid).map(|n| n.name.as_str()).unwrap_or("?");
-                Some(format!("Connecting from {name}:{port} — click the second device (Esc to cancel)"))
-            }
-            CanvasTool::Ping { source: None } => Some("Ping mode: click the source device".to_string()),
-            CanvasTool::Ping { source: Some(nid) } => {
-                let name = lab.node(*nid).map(|n| n.name.as_str()).unwrap_or("?");
-                Some(format!("Ping from {name} — click the target device"))
-            }
-            CanvasTool::Trace { source: None } => Some("Traceroute mode: click the source device".to_string()),
-            CanvasTool::Trace { source: Some(nid) } => {
-                let name = lab.node(*nid).map(|n| n.name.as_str()).unwrap_or("?");
-                Some(format!("Trace from {name} — click the target device"))
-            }
-        }
-    };
-
-    if let Some(banner) = mode_banner {
+    if let Some(banner) = active_canvas_tool_banner(lab, view, pro) {
         let banner_pos = rect.min + Vec2::new(14.0, 14.0);
         let accent_fg = p.readable_accent(p.primary);
         let galley = painter.layout_no_wrap(banner, FontId::proportional(12.0), accent_fg);
@@ -1734,17 +1558,327 @@ pub fn render_topology_canvas(
     );
     painter.galley(lrect.min + Vec2::new(9.0, 4.0), lgalley, p.fg_dim);
 
+    // 11 & 12. Port picker popup + Right-Click Context Menus (shared with 3D View!)
+    let port_anchor = match &view.tool {
+        CanvasTool::Connect { picking_port_for: Some(target_nid), .. } => lab
+            .node(*target_nid)
+            .map(|n| node_center_screen(n, origin, view) + Vec2::new(24.0, -10.0)),
+        _ => None,
+    };
+    render_canvas_port_picker_and_context_menus(
+        ui.ctx(),
+        p,
+        lab,
+        view,
+        active_captures,
+        port_anchor,
+        actions,
+    );
+}
+
+/// Shared keyboard shortcuts for both 2D and 3D topology canvases.
+pub(crate) fn handle_canvas_shortcuts(
+    ui: &egui::Ui,
+    lab: &Lab,
+    view: &mut CanvasViewState,
+    pro: &mut ProToolsUiState,
+    actions: &mut Vec<CanvasAction>,
+) {
+    // Cancel active tool & clear multi-select on Escape
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        view.tool = CanvasTool::Select;
+        view.context_menu = None;
+        view.marquee_start = None;
+        view.selected_nodes.clear();
+        view.selected_node = None;
+        view.selected_link = None;
+        pro.rf_wall_tool_active = false;
+        pro.rf_wall_start_world = None;
+    }
+
+    // Power-user canvas shortcuts (only when no text box has keyboard focus)
+    if !ui.ctx().wants_keyboard_input() {
+        let (k_fit, k_reset_zoom, k_connect, k_insp, k_del, k_undo, k_redo, k_sel_all) = ui.input(|i| {
+            let no_mods = !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command;
+            let ctrl = i.modifiers.ctrl || i.modifiers.command;
+            (
+                no_mods && i.key_pressed(egui::Key::F),
+                no_mods && i.key_pressed(egui::Key::Num0),
+                no_mods && i.key_pressed(egui::Key::C),
+                no_mods && i.key_pressed(egui::Key::I),
+                i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace),
+                ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::Z),
+                ctrl && (i.key_pressed(egui::Key::Y) || (i.modifiers.shift && i.key_pressed(egui::Key::Z))),
+                ctrl && i.key_pressed(egui::Key::A),
+            )
+        });
+        if k_undo {
+            actions.push(CanvasAction::Undo);
+        }
+        if k_redo {
+            actions.push(CanvasAction::Redo);
+        }
+        if k_sel_all {
+            view.selected_nodes.clear();
+            for n in &lab.nodes {
+                if view.active_floor.map(|af| n.floor == af).unwrap_or(true) {
+                    view.selected_nodes.insert(n.id);
+                }
+            }
+            view.selected_node = if view.selected_nodes.len() == 1 {
+                view.selected_nodes.iter().next().copied()
+            } else {
+                None
+            };
+            view.selected_link = None;
+        }
+        if k_fit {
+            view.request_fit();
+        }
+        if k_reset_zoom {
+            if view.view_mode == CanvasViewMode::Mode3D {
+                view.cam_3d.zoom = 0.72;
+            } else {
+                view.zoom = 1.0;
+            }
+        }
+        if k_connect {
+            view.tool = if matches!(view.tool, CanvasTool::Connect { .. }) {
+                CanvasTool::Select
+            } else {
+                CanvasTool::Connect {
+                    first: None,
+                    picking_port_for: None,
+                }
+            };
+        }
+        if k_insp {
+            actions.push(CanvasAction::ToggleInspector);
+        }
+        if k_del {
+            if view.selected_nodes.len() > 1 {
+                let mut ids: Vec<u32> = view.selected_nodes.iter().copied().collect();
+                ids.sort_unstable();
+                actions.push(CanvasAction::DeleteNodes(ids));
+            } else if let Some(nid) = view.selected_node {
+                actions.push(CanvasAction::DeleteNode(nid));
+            } else if let Some(lid) = view.selected_link {
+                actions.push(CanvasAction::DeleteLink(lid));
+            }
+        }
+    }
+}
+
+/// Shared primary-click handler across 2D & 3D canvases (`Select`, `BoxSelect`, `Connect`, `Ping`, `Trace`).
+pub(crate) fn handle_canvas_primary_click(
+    lab: &Lab,
+    view: &mut CanvasViewState,
+    hovered_node_id: Option<u32>,
+    hovered_link_id: Option<u32>,
+    shift_held: bool,
+    actions: &mut Vec<CanvasAction>,
+) {
+    view.context_menu = None;
+    match &mut view.tool {
+        CanvasTool::Select | CanvasTool::BoxSelect => {
+            if let Some(nid) = hovered_node_id {
+                if shift_held {
+                    if let Some(prev) = view.selected_node {
+                        view.selected_nodes.insert(prev);
+                    }
+                    if !view.selected_nodes.remove(&nid) {
+                        view.selected_nodes.insert(nid);
+                    }
+                    view.selected_node = if view.selected_nodes.len() == 1 {
+                        view.selected_nodes.iter().next().copied()
+                    } else {
+                        None
+                    };
+                } else {
+                    view.selected_nodes.clear();
+                    view.selected_nodes.insert(nid);
+                    view.selected_node = Some(nid);
+                }
+                view.selected_link = None;
+            } else {
+                view.selected_nodes.clear();
+                view.selected_node = None;
+                view.selected_link = hovered_link_id;
+            }
+        }
+        CanvasTool::Connect { first, picking_port_for } => {
+            if let Some(nid) = hovered_node_id {
+                if let Some((a_id, _)) = first.as_ref() {
+                    if *a_id == nid {
+                        *picking_port_for = None;
+                        actions.push(CanvasAction::ShowToast(
+                            "Pick a different destination device (Esc cancels)".to_string(),
+                        ));
+                    } else {
+                        let free = lab.free_ports(nid);
+                        if free.is_empty() {
+                            actions.push(CanvasAction::ShowToast("No free ports on that device.".to_string()));
+                        } else if free.len() == 1 {
+                            let port = free[0].clone();
+                            if let Some((a_id, a_port)) = first.take() {
+                                actions.push(CanvasAction::CreateLink {
+                                    a_node: a_id,
+                                    a_port,
+                                    b_node: nid,
+                                    b_port: port,
+                                });
+                            }
+                            *picking_port_for = None;
+                        } else {
+                            *picking_port_for = Some(nid);
+                        }
+                    }
+                } else {
+                    let free = lab.free_ports(nid);
+                    if free.is_empty() {
+                        actions.push(CanvasAction::ShowToast("No free ports on that device.".to_string()));
+                    } else if free.len() == 1 {
+                        *first = Some((nid, free[0].clone()));
+                        *picking_port_for = None;
+                    } else {
+                        *picking_port_for = Some(nid);
+                    }
+                }
+            } else {
+                *picking_port_for = None;
+            }
+        }
+        CanvasTool::Ping { source } => {
+            if let Some(nid) = hovered_node_id {
+                if let Some(src_id) = source.take() {
+                    if src_id != nid {
+                        actions.push(CanvasAction::RunPing(src_id, nid));
+                        view.tool = CanvasTool::Select;
+                    }
+                } else {
+                    *source = Some(nid);
+                }
+            }
+        }
+        CanvasTool::Trace { source } => {
+            if let Some(nid) = hovered_node_id {
+                if let Some(src_id) = source.take() {
+                    if src_id != nid {
+                        actions.push(CanvasAction::RunTrace(src_id, nid));
+                        view.tool = CanvasTool::Select;
+                    }
+                } else {
+                    *source = Some(nid);
+                }
+            }
+        }
+    }
+}
+
+/// Shared right-click handler across 2D & 3D canvases for Node, Link, and Zone context menus.
+pub(crate) fn handle_canvas_secondary_click(
+    view: &mut CanvasViewState,
+    pos: Pos2,
+    hovered_node_id: Option<u32>,
+    hovered_link_id: Option<u32>,
+    hovered_zone_id: Option<u32>,
+) {
+    if let Some(nid) = hovered_node_id {
+        if !view.selected_nodes.contains(&nid) {
+            view.selected_nodes.clear();
+            view.selected_nodes.insert(nid);
+        }
+        view.selected_node = Some(nid);
+        view.selected_link = None;
+        view.context_menu = Some(CanvasContextMenu::Node { node_id: nid, pos });
+    } else if let Some(lid) = hovered_link_id {
+        view.selected_nodes.clear();
+        view.selected_link = Some(lid);
+        view.selected_node = None;
+        view.context_menu = Some(CanvasContextMenu::Link { link_id: lid, pos });
+    } else if let Some(zid) = hovered_zone_id {
+        view.context_menu = Some(CanvasContextMenu::Zone { zone_id: zid, pos });
+    } else {
+        view.context_menu = None;
+    }
+}
+
+/// Shared active-tool HUD banner text for both 2D and 3D canvases.
+pub(crate) fn active_canvas_tool_banner(
+    lab: &Lab,
+    view: &CanvasViewState,
+    pro: &ProToolsUiState,
+) -> Option<String> {
+    if pro.rf_wall_tool_active {
+        return Some(format!(
+            "RF Wall mode ({}): click start & end points on floor (Esc to cancel)",
+            pro.rf_wall_material.label()
+        ));
+    }
+    match &view.tool {
+        CanvasTool::Select => {
+            if view.selected_nodes.len() > 1 {
+                Some(format!(
+                    "{} devices selected — drag any selected device to move group, or Delete to remove (Esc to clear)",
+                    view.selected_nodes.len()
+                ))
+            } else {
+                view.highlight_label.clone()
+            }
+        }
+        CanvasTool::BoxSelect => {
+            Some("Box Select mode: drag a rectangle around devices to select & move them together (Esc to cancel)".to_string())
+        }
+        CanvasTool::Connect { first: None, .. } => {
+            Some("Connect mode: click the first device to cable (Esc to cancel)".to_string())
+        }
+        CanvasTool::Connect { first: Some((nid, port)), .. } => {
+            let name = lab.node(*nid).map(|n| n.name.as_str()).unwrap_or("?");
+            Some(format!("Connecting from {name}:{port} — click the second device (Esc to cancel)"))
+        }
+        CanvasTool::Ping { source: None } => Some("Ping mode: click the source device".to_string()),
+        CanvasTool::Ping { source: Some(nid) } => {
+            let name = lab.node(*nid).map(|n| n.name.as_str()).unwrap_or("?");
+            Some(format!("Ping from {name} — click the target device"))
+        }
+        CanvasTool::Trace { source: None } => Some("Traceroute mode: click the source device".to_string()),
+        CanvasTool::Trace { source: Some(nid) } => {
+            let name = lab.node(*nid).map(|n| n.name.as_str()).unwrap_or("?");
+            Some(format!("Trace from {name} — click the target device"))
+        }
+    }
+}
+
+/// Shared Connect-mode port picker popup and right-click Node/Link/Zone context menus for both 2D and 3D views.
+pub(crate) fn render_canvas_port_picker_and_context_menus(
+    ctx: &egui::Context,
+    p: &ThemePalette,
+    lab: &Lab,
+    view: &mut CanvasViewState,
+    active_captures: &HashSet<CaptureTarget>,
+    port_picker_anchor: Option<Pos2>,
+    actions: &mut Vec<CanvasAction>,
+) {
+    let is_real_vm = lab.mode == LabMode::RealQemu;
     // 11. Port picker popup for Connect mode
     let mut picked_port_event: Option<(u32, String)> = None;
-    if let CanvasTool::Connect { picking_port_for: Some(target_nid), .. } = &view.tool {
+    if let (
+        CanvasTool::Connect { picking_port_for: Some(target_nid), .. },
+        Some(screen_pos),
+    ) = (&view.tool, port_picker_anchor)
+    {
         let target_nid = *target_nid;
         if let Some(node) = lab.node(target_nid) {
-            let screen_pos = node_center_screen(node, origin, view) + Vec2::new(24.0, -10.0);
             let free = lab.free_ports(target_nid);
+            let sr = ctx.screen_rect();
+            let clamped = Pos2::new(
+                screen_pos.x.clamp(sr.min.x + 8.0, (sr.max.x - 160.0).max(sr.min.x + 8.0)),
+                screen_pos.y.clamp(sr.min.y + 8.0, (sr.max.y - 220.0).max(sr.min.y + 8.0)),
+            );
             egui::Area::new(egui::Id::new("port_picker_popup"))
-                .fixed_pos(screen_pos)
+                .fixed_pos(clamped)
                 .order(egui::Order::Foreground)
-                .show(ui.ctx(), |ui| {
+                .show(ctx, |ui| {
                     egui::Frame::new()
                         .fill(p.bg_elev)
                         .stroke(Stroke::new(1.2_f32, p.primary))
@@ -1788,7 +1922,7 @@ pub fn render_topology_canvas(
     // 12. Right-Click Context Menus (Node, Link, or Zone — clamped inside viewport)
     if let Some(ctx_menu) = view.context_menu.clone() {
         let mut close_menu = false;
-        let screen_r = ui.ctx().screen_rect();
+        let screen_r = ctx.screen_rect();
         let clamp_menu = |pos: Pos2, est_w: f32, est_h: f32| -> Pos2 {
             Pos2::new(
                 pos.x.clamp(screen_r.min.x + 8.0, (screen_r.max.x - est_w - 8.0).max(screen_r.min.x + 8.0)),
@@ -1802,7 +1936,7 @@ pub fn render_topology_canvas(
                     egui::Area::new(egui::Id::new("node_context_menu"))
                         .fixed_pos(menu_pos)
                         .order(egui::Order::Foreground)
-                        .show(ui.ctx(), |ui| {
+                        .show(ctx, |ui| {
                             egui::Frame::new()
                                 .fill(p.bg_elev)
                                 .stroke(Stroke::new(1.0_f32, p.border_strong))
@@ -2131,7 +2265,7 @@ pub fn render_topology_canvas(
                     egui::Area::new(egui::Id::new("link_context_menu"))
                         .fixed_pos(menu_pos)
                         .order(egui::Order::Foreground)
-                        .show(ui.ctx(), |ui| {
+                        .show(ctx, |ui| {
                             egui::Frame::new()
                                 .fill(p.bg_elev)
                                 .stroke(Stroke::new(1.0_f32, p.border_strong))
@@ -2202,7 +2336,7 @@ pub fn render_topology_canvas(
                     egui::Area::new(egui::Id::new("zone_context_menu"))
                         .fixed_pos(menu_pos)
                         .order(egui::Order::Foreground)
-                        .show(ui.ctx(), |ui| {
+                        .show(ctx, |ui| {
                             egui::Frame::new()
                                 .fill(p.bg_elev)
                                 .stroke(Stroke::new(1.0_f32, p.border_strong))

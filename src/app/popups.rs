@@ -977,7 +977,7 @@ impl LabingApp {
                     self.record_active_lab_for_mode();
                     self.refresh_active_ticket_checks();
                     self.page = Page::Topology;
-                    self.canvas_view.needs_fit = true;
+                    self.canvas_view.request_fit();
                     self.new_lab_modal.open = false;
                     self.workspace_dirty = true;
                     self.set_toast(format!("Created clean lab '{name}'"), now);
@@ -1038,7 +1038,7 @@ impl LabingApp {
                                         self.record_active_lab_for_mode();
                                         self.refresh_active_ticket_checks();
                                         self.page = Page::Topology;
-                                        self.canvas_view.needs_fit = true;
+                                        self.canvas_view.request_fit();
                                         self.yaml_modal.open = false;
                                         self.workspace_dirty = true;
                                         self.set_toast(format!("Imported lab '{nm}'"), now);
