@@ -394,6 +394,112 @@ pub fn render_quick_config_modal(
                         ui.end_row();
                     }
                 });
+
+                // Zero-Touch Provisioning (ZTP) for Real QEMU / Docker nodes
+                if lab.mode == LabMode::RealQemu {
+                    if let Some(node_ref) = lab.node(modal.node_id) {
+                        let flavor = crate::infra::ztp::detect_ztp_flavor(node_ref);
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("ZERO-TOUCH PROVISIONING (ZTP)")
+                                    .size(11.0)
+                                    .strong()
+                                    .color(p.fg_dim),
+                            );
+                            soft_badge(ui, p, flavor.label(), p.info);
+                        });
+                        ui.separator();
+                        ui.checkbox(
+                            &mut modal.ztp_enabled,
+                            "Auto-inject IPs, gateway, routing & startup script on boot (cloud-init / Docker exec)",
+                        );
+                        ui.label(
+                            RichText::new(
+                                "Optional custom startup commands (shell for Linux/Docker/FRR or RouterOS .rsc):",
+                            )
+                            .size(11.0)
+                            .color(p.fg_dim),
+                        );
+                        ui.add(
+                            egui::TextEdit::multiline(&mut modal.startup_script)
+                                .font(egui::TextStyle::Monospace)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(3)
+                                .hint_text("e.g. ip route add 10.20.0.0/24 via 10.0.12.2"),
+                        );
+                        ui.horizontal(|ui| {
+                            if subtle_button(
+                                ui,
+                                p,
+                                if modal.show_ztp_preview {
+                                    "Hide ZTP Script"
+                                } else {
+                                    "Preview ZTP Script"
+                                },
+                                modal.show_ztp_preview,
+                            )
+                            .clicked()
+                            {
+                                modal.show_ztp_preview = !modal.show_ztp_preview;
+                            }
+                        });
+                        if modal.show_ztp_preview {
+                            let mut draft = node_ref.clone();
+                            for row in &modal.port_ips {
+                                if let Some(iface) = draft.interface_mut(&row.port) {
+                                    iface.ip_cidr = if row.ip.trim().is_empty() {
+                                        None
+                                    } else {
+                                        Some(row.ip.trim().to_string())
+                                    };
+                                    iface.vlan_id = row
+                                        .vlan
+                                        .trim()
+                                        .parse::<u16>()
+                                        .ok()
+                                        .filter(|v| (1..=4094).contains(v));
+                                    iface.vlan_tagged = row.tagged;
+                                    iface.enabled = row.enabled;
+                                }
+                            }
+                            draft.default_gateway = if modal.default_gw.trim().is_empty() {
+                                None
+                            } else {
+                                Some(modal.default_gw.trim().to_string())
+                            };
+                            draft.loopback_ip = if modal.loopback.trim().is_empty() {
+                                None
+                            } else {
+                                Some(modal.loopback.trim().to_string())
+                            };
+                            draft.ospf_enabled = modal.ospf_enabled;
+                            draft.ospf_area = modal.ospf_area.trim().to_string();
+                            draft.nat_masquerade = modal.nat_masquerade;
+                            draft.ztp_enabled = modal.ztp_enabled;
+                            draft.startup_script = modal.startup_script.clone();
+                            let mut preview = crate::infra::ztp::build_ztp_preview(&draft);
+                            ui.horizontal(|ui| {
+                                if subtle_button(ui, p, "Copy Script", false).clicked() {
+                                    ctx.copy_text(preview.clone());
+                                    *toast = Some("Copied ZTP provisioning script".to_string());
+                                }
+                            });
+                            egui::ScrollArea::vertical()
+                                .id_salt("ztp_preview_scroll")
+                                .max_height(130.0)
+                                .show(ui, |ui| {
+                                    ui.add_enabled(
+                                        false,
+                                        egui::TextEdit::multiline(&mut preview)
+                                            .font(egui::TextStyle::Monospace)
+                                            .desired_width(f32::INFINITY)
+                                            .desired_rows(6),
+                                    );
+                                });
+                        }
+                    }
+                }
             }
 
             if let Some(err) = &modal.error {
@@ -458,6 +564,8 @@ pub fn render_quick_config_modal(
                         n.ospf_enabled = modal.ospf_enabled;
                         n.ospf_area = modal.ospf_area.trim().to_string();
                         n.nat_masquerade = modal.nat_masquerade;
+                        n.ztp_enabled = modal.ztp_enabled;
+                        n.startup_script = modal.startup_script.clone();
                         *toast = Some(format!("Updated configuration on {}", n.name));
                         modal.open = false;
                     }

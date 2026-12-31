@@ -405,6 +405,9 @@ pub struct QuickConfigModalState {
     pub ospf_enabled: bool,
     pub ospf_area: String,
     pub nat_masquerade: bool,
+    pub ztp_enabled: bool,
+    pub startup_script: String,
+    pub show_ztp_preview: bool,
     pub error: Option<String>,
 }
 
@@ -419,6 +422,9 @@ impl Default for QuickConfigModalState {
             ospf_enabled: false,
             ospf_area: "0.0.0.0".to_string(),
             nat_masquerade: false,
+            ztp_enabled: false,
+            startup_script: String::new(),
+            show_ztp_preview: false,
             error: None,
         }
     }

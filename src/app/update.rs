@@ -260,6 +260,44 @@ impl eframe::App for LabingApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(180));
         }
 
+        // Poll background Real-Mode Auto-Grading result slot
+        let finished_real_verify = self
+            .real_verify_slot
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some(rv) = finished_real_verify {
+            self.real_verify_running = false;
+            if self.active_lab().is_some_and(|l| l.id == rv.lab_id) {
+                if rv.close_after_verify {
+                    self.finalize_close_active_ticket(rv.results, now);
+                } else {
+                    let passed = rv.results.iter().filter(|r| r.passed).count();
+                    let total = rv.results.len();
+                    self.ticket_checks = rv.results;
+                    if total == 0 {
+                        self.set_toast(
+                            "No automated checks configured on this lab.".to_string(),
+                            now,
+                        );
+                    } else if passed == total {
+                        self.set_toast(
+                            format!("Real-Mode Verification: All {passed}/{total} checks PASSED!"),
+                            now,
+                        );
+                    } else {
+                        self.set_toast(
+                            format!("Real-Mode Verification: {passed}/{total} passed — see Ticket Window."),
+                            now,
+                        );
+                    }
+                }
+            }
+        }
+        if self.real_verify_running {
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        }
+
         // Smooth live Helpdesk SLA timer while an unresolved Incident Ticket lab is open
         let sla_dt = if self.last_sla_frame_time > 0.0 {
             (now - self.last_sla_frame_time).clamp(0.0, 1.0) as f32
@@ -294,6 +332,14 @@ impl eframe::App for LabingApp {
                 if is_real_vm {
                     self.qemu.poll_processes(&mut self.saved_labs[idx]);
                     self.docker.poll_containers(&mut self.saved_labs[idx]);
+                    let mut tg_links: Vec<u32> = Vec::new();
+                    if self.traffic_gen.running {
+                        tg_links.extend_from_slice(&self.traffic_gen.active_path_links);
+                    }
+                    if self.traffic_gen.download.active && !self.traffic_gen.download.paused {
+                        tg_links.extend_from_slice(&self.traffic_gen.download.active_links);
+                    }
+                    self.qemu.sample_fabric_telemetry(&mut self.saved_labs[idx], &tg_links);
                     if self.capture_win.open && !self.capture_win.paused {
                         let real_frames = self.qemu.drain_captured_frames();
                         self.capture_win.frames.extend(real_frames);
@@ -373,7 +419,11 @@ impl eframe::App for LabingApp {
 
         if let Some(lab) = self.active_lab() {
             if (self.page == Page::Topology && lab.running && self.canvas_view.show.traffic_flow)
-                || (lab.mode == LabMode::RealQemu && self.qemu.running_count() > 0 && !self.consoles.is_empty())
+                || (lab.mode == LabMode::RealQemu
+                    && (self.qemu.running_count() > 0 || self.docker.running_count() > 0)
+                    && (!self.consoles.is_empty()
+                        || (self.real_console.open && !self.real_console.tabs.is_empty())
+                        || self.page == Page::Topology))
                 || canvas_activities.values().any(|a| a.pulsing)
                 || !active_captures.is_empty()
                 || !chaos_badges.is_empty()
@@ -793,6 +843,31 @@ impl eframe::App for LabingApp {
                 self.workspace_dirty = true;
                 if self.saved_labs[idx].mode == LabMode::RealQemu {
                     self.qemu.sync_fabric(&self.saved_labs[idx]);
+                }
+            }
+            if self.saved_labs[idx].mode == LabMode::RealQemu && self.real_console.open {
+                let rc_acts = render_real_console_window(
+                    ctx,
+                    &p,
+                    &self.saved_labs[idx],
+                    &self.qemu,
+                    &mut self.docker,
+                    &mut self.real_console,
+                );
+                if !rc_acts.is_empty() {
+                    let mapped: Vec<CanvasAction> = rc_acts
+                        .into_iter()
+                        .map(|a| match a {
+                            RealConsoleAction::PopOutTerminal { node_id, ssh } => {
+                                CanvasAction::OpenNativeTerminal { node_id, ssh }
+                            }
+                            RealConsoleAction::PushZtp(nid) => CanvasAction::PushZtpNow(nid),
+                            RealConsoleAction::StartNode(nid) => {
+                                CanvasAction::NodePowerToggle(nid)
+                            }
+                        })
+                        .collect();
+                    self.handle_canvas_actions(mapped, now);
                 }
             }
             let office_panel_res = render_office_device_panels(

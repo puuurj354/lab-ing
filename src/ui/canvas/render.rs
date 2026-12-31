@@ -522,6 +522,19 @@ pub fn render_topology_canvas(
         let issue = issue_by_link.get(&link.id).copied();
         let operational = is_link_operational(lab, link);
 
+        let util = link.utilization_ratio();
+        let heatmap_col = if link.live_drops_total > 0 || util >= 0.85 {
+            p.danger
+        } else if util >= 0.55 {
+            p.warn
+        } else if util >= 0.15 || link.traffic_kbps >= 100.0 {
+            p.info
+        } else if link.traffic_kbps >= 0.5 {
+            p.accent
+        } else {
+            p.blend(p.border_strong, p.info, 0.35)
+        };
+
         let base_color = if !link.up {
             p.danger
         } else if let Some(iss) = issue {
@@ -531,12 +544,12 @@ pub fn render_topology_canvas(
             }
         } else if is_highlighted {
             p.accent
+        } else if view.insights.traffic_heatmap && operational {
+            heatmap_col
         } else if link.fiber {
             Color32::from_rgb(0xEA, 0xB3, 0x08)
         } else if link.impairment.is_impaired() {
             p.warn
-        } else if view.insights.traffic_heatmap && operational {
-            p.info
         } else if is_hov {
             p.primary
         } else {
@@ -548,7 +561,7 @@ pub fn render_topology_canvas(
         } else if is_hov {
             3.0_f32
         } else if view.insights.traffic_heatmap && operational {
-            2.8_f32
+            (2.2 + util.min(1.0) * 2.2).clamp(2.2, 4.4)
         } else {
             2.0_f32
         };
@@ -559,20 +572,36 @@ pub fn render_topology_canvas(
             painter.line_segment([p1, p2], Stroke::new(width, base_color));
         }
 
-        // Animated traffic flow packets along operational links
+        // Animated traffic flow packets along operational links (speed & radius scale with real L2Fabric kbps!)
         if view.show.traffic_flow && operational {
             let dir_vec = p2 - p1;
             let len = dir_vec.length();
             if len > 40.0 {
-                let speed = if is_highlighted { 0.55 } else { 0.22 };
+                let rate_boost = (link.traffic_kbps / 5000.0).clamp(0.0, 0.85);
+                let speed = if is_highlighted {
+                    0.55 + rate_boost * 0.5
+                } else if link.traffic_kbps >= 1.0 {
+                    0.28 + rate_boost
+                } else {
+                    0.20
+                };
                 let phase = ((time_s as f32 * speed) + (link.id as f32 * 0.37)).fract();
                 let dot_pos = p1 + dir_vec * phase;
-                let dot_col = if is_highlighted { p.accent } else { p.primary };
-                painter.circle_filled(
-                    dot_pos,
-                    if is_highlighted { 4.2 } else { 2.8 },
-                    dot_col,
-                );
+                let dot_col = if is_highlighted {
+                    p.accent
+                } else if view.insights.traffic_heatmap && link.traffic_kbps >= 0.5 {
+                    heatmap_col
+                } else {
+                    p.primary
+                };
+                let dot_r = if is_highlighted {
+                    4.2
+                } else if link.traffic_kbps >= 500.0 {
+                    3.8
+                } else {
+                    2.8
+                };
+                painter.circle_filled(dot_pos, dot_r, dot_col);
             }
         }
 
@@ -654,9 +683,29 @@ pub fn render_topology_canvas(
             );
         }
 
+        // Live L2Fabric / TrafficGen throughput badge on active cables
+        let show_rate_badge = link.up
+            && !is_ws_captured
+            && chaos_badge.is_none()
+            && (link.traffic_kbps >= 1.0
+                || (view.insights.traffic_heatmap
+                    && (link.traffic_kbps >= 0.5 || link.live_drops_total > 0)));
+        if show_rate_badge {
+            let rate_txt = link.format_rate_label();
+            let rate_col = p.readable_accent(heatmap_col);
+            draw_pill_label(
+                &painter,
+                mid - Vec2::new(0.0, 14.0 * ls.min(1.3)),
+                &rate_txt,
+                rate_col,
+                p.surface,
+                (9.2 * ls).clamp(8.5, 16.5),
+            );
+        }
+
         // Inter-floor riser badge on 2D cables connecting two different floors
         if let (Some(na), Some(nb)) = (lab.node(link.a_node), lab.node(link.b_node)) {
-            if na.floor != nb.floor && link.up && !is_ws_captured && chaos_badge.is_none() {
+            if na.floor != nb.floor && link.up && !is_ws_captured && chaos_badge.is_none() && !show_rate_badge {
                 let rtag = format!("F{} <-> F{}", na.floor + 1, nb.floor + 1);
                 draw_pill_label(
                     &painter,

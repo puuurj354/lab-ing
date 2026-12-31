@@ -6,3 +6,5 @@ pub mod docker_engine;
 pub mod office_engine;
 pub mod pcap_capture;
 pub mod qemu_engine;
+pub mod real_grader;
+pub mod ztp;

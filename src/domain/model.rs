@@ -900,6 +900,13 @@ pub struct Node {
     pub qemu_iso_path: Option<String>,
     #[serde(default)]
     pub qemu_extra_args: String,
+    /// When true, Lab-ing injects interface IPs, gateway, routing, and `startup_script`
+    /// automatically into Real QEMU / Docker guests on boot (Zero-Touch Provisioning).
+    #[serde(default)]
+    pub ztp_enabled: bool,
+    /// Optional custom startup commands (POSIX shell for Linux/Docker/FRR or RouterOS `.rsc`).
+    #[serde(default)]
+    pub startup_script: String,
 }
 
 /// Type of virtualized workload running inside a simulated Proxmox VE node.
@@ -1509,6 +1516,8 @@ impl Node {
             qemu_display: None,
             qemu_iso_path: None,
             qemu_extra_args: String::new(),
+            ztp_enabled: false,
+            startup_script: String::new(),
         }
     }
 
@@ -1705,8 +1714,42 @@ pub struct Link {
     pub fiber: bool,
     pub impairment: LinkImpairment,
     pub traffic_kbps: f32,
+    #[serde(skip)]
+    pub live_pps: f32,
+    #[serde(skip)]
+    pub live_bytes_total: u64,
+    #[serde(skip)]
+    pub live_packets_total: u64,
+    #[serde(skip)]
+    pub live_drops_total: u64,
     #[serde(default)]
     pub fiber_cfg: FiberLinkConfig,
+}
+
+impl Link {
+    /// Returns instantaneous utilization in `[0.0, 1.0+]` relative to `impairment.bandwidth_mbps`.
+    pub fn utilization_ratio(&self) -> f32 {
+        let cap_kbps = (self.impairment.bandwidth_mbps.max(1) as f32) * 1000.0;
+        (self.traffic_kbps.max(0.0) / cap_kbps).max(0.0)
+    }
+
+    /// Formats a concise throughput (+ optional drop count) label for 2D/3D cable badges.
+    pub fn format_rate_label(&self) -> String {
+        let rate = if self.traffic_kbps >= 1000.0 {
+            format!("{:.1} Mbps", self.traffic_kbps / 1000.0)
+        } else if self.traffic_kbps >= 10.0 {
+            format!("{:.0} Kbps", self.traffic_kbps)
+        } else if self.traffic_kbps > 0.05 {
+            format!("{:.1} Kbps", self.traffic_kbps)
+        } else {
+            "0 Kbps".to_string()
+        };
+        if self.live_drops_total > 0 {
+            format!("{rate} · {} drop", self.live_drops_total)
+        } else {
+            rate
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2125,6 +2168,10 @@ impl Lab {
             fiber,
             impairment: LinkImpairment::default(),
             traffic_kbps: 0.0,
+            live_pps: 0.0,
+            live_bytes_total: 0,
+            live_packets_total: 0,
+            live_drops_total: 0,
             fiber_cfg: FiberLinkConfig::default(),
         });
         Some(id)
@@ -2168,6 +2215,10 @@ impl Lab {
         }
         for l in &mut self.links {
             l.traffic_kbps = 0.0;
+            l.live_pps = 0.0;
+            l.live_bytes_total = 0;
+            l.live_packets_total = 0;
+            l.live_drops_total = 0;
         }
     }
 

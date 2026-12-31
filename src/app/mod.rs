@@ -32,6 +32,14 @@ use crate::infra::qemu_engine::{
     FilePickerContext, QemuRuntimeManager,
 };
 #[allow(unused_imports)]
+use crate::infra::real_grader::{
+    spawn_real_lab_verification, RealGraderSnapshot, RealVerifySlot,
+};
+#[allow(unused_imports)]
+use crate::ui::real_console::{
+    render_real_console_window, RealConsoleAction, RealConsoleDrawerState,
+};
+#[allow(unused_imports)]
 use crate::ui::canvas::{
     render_topology_canvas, render_topology_toolbar, zone_accent_color, CanvasAction,
     CanvasViewState,
@@ -274,6 +282,9 @@ pub struct LabingApp {
 
     // Floating windows & modals
     pub consoles: Vec<ConsoleWindowState>,
+    pub real_console: RealConsoleDrawerState,
+    pub real_verify_slot: RealVerifySlot,
+    pub real_verify_running: bool,
     pub office_panels: HashMap<u32, OfficePanelUiState>,
     pub open_proxmox_panels: Vec<u32>,
     pub proxmox_panel_states: HashMap<u32, ProxmoxPanelState>,
@@ -372,6 +383,9 @@ impl LabingApp {
             labs_state: LabsPageState::default(),
             catalog_state: CatalogPageState::default(),
             consoles: Vec::new(),
+            real_console: RealConsoleDrawerState::default(),
+            real_verify_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            real_verify_running: false,
             office_panels: HashMap::new(),
             open_proxmox_panels: Vec::new(),
             proxmox_panel_states: HashMap::new(),
@@ -500,6 +514,11 @@ impl LabingApp {
         self.open_proxmox_panels.clear();
         self.proxmox_panel_states.clear();
         self.consoles.clear();
+        self.real_console.reset();
+        self.real_verify_running = false;
+        if let Ok(mut g) = self.real_verify_slot.lock() {
+            *g = None;
+        }
         self.sim_desktop = None;
         self.ping_popup = None;
         self.trace_popup = None;
@@ -663,12 +682,94 @@ impl LabingApp {
     pub(super) fn refresh_active_ticket_checks(&mut self) {
         if let Some(lab) = self.active_lab() {
             if lab.ticket.is_some() {
-                self.ticket_checks = evaluate_lab_checks(lab);
+                if lab.mode == LabMode::RealQemu {
+                    let snap = RealGraderSnapshot::capture(lab, &self.qemu, &self.docker);
+                    self.real_verify_running = true;
+                    spawn_real_lab_verification(
+                        snap,
+                        std::sync::Arc::clone(&self.real_verify_slot),
+                        false,
+                    );
+                } else {
+                    self.ticket_checks = evaluate_lab_checks(lab);
+                }
             } else {
                 self.ticket_checks.clear();
             }
         } else {
             self.ticket_checks.clear();
+        }
+    }
+
+    /// Finalizes ticket closure once verification checks (either Simulation or Real-Mode) complete.
+    pub(super) fn finalize_close_active_ticket(&mut self, checks: Vec<CheckResult>, now: f64) {
+        let all_passed = !checks.is_empty() && checks.iter().all(|r| r.passed);
+        self.ticket_checks = checks;
+
+        if !all_passed {
+            self.set_toast(
+                "Some verification checks are still failing — fix them before closing the ticket."
+                    .to_string(),
+                now,
+            );
+            return;
+        }
+        if let Some(lab) = self.active_lab_mut() {
+            let lab_title = lab.name.clone();
+            if let Some(tkt) = &mut lab.ticket {
+                if tkt.selected_root_cause_idx == Some(tkt.correct_root_cause_idx) {
+                    let elapsed = tkt.elapsed_secs.max(0.0) as u32;
+                    let sla_secs = (tkt.sla_minutes.max(1) as u32) * 60;
+                    let within_sla = elapsed <= sla_secs;
+                    let score = compute_ticket_score(
+                        elapsed,
+                        tkt.sla_minutes,
+                        tkt.revealed_hints,
+                        tkt.wrong_root_causes,
+                        tkt.verify_attempts.max(1),
+                    );
+                    tkt.final_score = Some(score);
+                    tkt.resolved = true;
+
+                    let cid = tkt.catalog_id.clone();
+                    let tid = tkt.ticket_id.clone();
+                    let rec = TicketResolutionRecord {
+                        catalog_id: cid.clone(),
+                        ticket_id: tid.clone(),
+                        title: lab_title,
+                        department: tkt.department.clone(),
+                        resolved_at: wall_clock_date_hms(),
+                        elapsed_secs: elapsed,
+                        sla_minutes: tkt.sla_minutes,
+                        within_sla,
+                        hints_used: tkt.revealed_hints,
+                        verify_attempts: tkt.verify_attempts.max(1),
+                        wrong_root_causes: tkt.wrong_root_causes,
+                        score,
+                    };
+                    if !self.completed_tickets.iter().any(|c| c == &cid) {
+                        self.completed_tickets.push(cid);
+                    }
+                    self.ticket_history.insert(0, rec);
+                    self.workspace_dirty = true;
+                    self.set_toast(
+                        format!(
+                            "Ticket {tid} CLOSED! Score {score}/100 (Grade {}) · {}",
+                            ticket_score_grade(score),
+                            format_duration_mmss(elapsed)
+                        ),
+                        now,
+                    );
+                } else {
+                    tkt.wrong_root_causes = tkt.wrong_root_causes.saturating_add(1);
+                    self.workspace_dirty = true;
+                    self.set_toast(
+                        "Root cause kurang tepat — tinjau kembali hasil verifikasi sebelum menutup tiket."
+                            .to_string(),
+                        now,
+                    );
+                }
+            }
         }
     }
 

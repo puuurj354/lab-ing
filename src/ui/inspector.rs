@@ -370,13 +370,31 @@ fn render_open_actions(
             }
         }
         NodeEngine::Docker => {
-            let (lbl, act, ic) = if running {
-                ("Open Shell", CanvasAction::OpenNativeTerminal { node_id: nid, ssh: false }, UiIcon::Terminal)
-            } else {
-                ("Start & Open Shell", CanvasAction::BootAndOpenTerminal(nid), UiIcon::Play)
-            };
-            if icon_action_button(ui, p, ic, lbl, Some(p.accent), BtnKind::Neutral, true).clicked() {
-                actions.push(act);
+            if running {
+                if icon_action_button(ui, p, UiIcon::Terminal, "In-App Console (Tab)", Some(p.accent), BtnKind::Primary, true).clicked() {
+                    actions.push(CanvasAction::OpenRealConsole(nid));
+                }
+                ui.add_space(SP_XS);
+                ui.columns(2, |cols| {
+                    if icon_action_button(&mut cols[0], p, UiIcon::Ssh, "Pop-Out", Some(p.info), BtnKind::Ghost, true)
+                        .on_hover_text("Open Docker shell in native OS terminal")
+                        .clicked()
+                    {
+                        actions.push(CanvasAction::OpenNativeTerminal { node_id: nid, ssh: false });
+                    }
+                    if icon_action_button(&mut cols[1], p, UiIcon::Zap, "Push ZTP", Some(p.warn), BtnKind::Ghost, true)
+                        .on_hover_text("Apply configured IPv4, gateway, routing & startup script now")
+                        .clicked()
+                    {
+                        actions.push(CanvasAction::PushZtpNow(nid));
+                    }
+                });
+            } else if icon_action_button(ui, p, UiIcon::Play, "Start & Open Shell", Some(p.accent), BtnKind::Neutral, true).clicked() {
+                actions.push(CanvasAction::BootAndOpenTerminal(nid));
+            }
+            ui.add_space(SP_XS);
+            if icon_action_button(ui, p, UiIcon::Sliders, "Configure IP & ZTP…", Some(p.primary), BtnKind::Ghost, true).clicked() {
+                actions.push(CanvasAction::OpenQuickConfig(nid));
             }
         }
         NodeEngine::RealQemu => {
@@ -391,19 +409,35 @@ fn render_open_actions(
                 }
                 ui.add_space(SP_XS);
             }
-            let (lbl, act, ic) = if running {
-                ("Open Terminal", CanvasAction::OpenNativeTerminal { node_id: nid, ssh: false }, UiIcon::Terminal)
-            } else {
-                ("Start & Open Terminal", CanvasAction::BootAndOpenTerminal(nid), UiIcon::Play)
-            };
-            if icon_action_button(ui, p, ic, lbl, Some(p.accent), BtnKind::Neutral, true).clicked() {
-                actions.push(act);
-            }
             if running {
-                ui.add_space(SP_XS);
-                if icon_action_button(ui, p, UiIcon::Ssh, "Open SSH", Some(p.info), BtnKind::Ghost, true).clicked() {
-                    actions.push(CanvasAction::OpenNativeTerminal { node_id: nid, ssh: true });
+                if icon_action_button(ui, p, UiIcon::Terminal, "In-App Serial (Tab)", Some(p.accent), BtnKind::Primary, true).clicked() {
+                    actions.push(CanvasAction::OpenRealConsole(nid));
                 }
+                ui.add_space(SP_XS);
+                ui.columns(2, |cols| {
+                    if icon_action_button(&mut cols[0], p, UiIcon::Terminal, "Pop-Out", Some(p.info), BtnKind::Ghost, true)
+                        .on_hover_text("Open QEMU serial console in native OS terminal")
+                        .clicked()
+                    {
+                        actions.push(CanvasAction::OpenNativeTerminal { node_id: nid, ssh: false });
+                    }
+                    if icon_action_button(&mut cols[1], p, UiIcon::Ssh, "Open SSH", Some(p.info), BtnKind::Ghost, true).clicked() {
+                        actions.push(CanvasAction::OpenNativeTerminal { node_id: nid, ssh: true });
+                    }
+                });
+                ui.add_space(SP_XS);
+                if icon_action_button(ui, p, UiIcon::Zap, "Push ZTP via Serial", Some(p.warn), BtnKind::Ghost, true)
+                    .on_hover_text("Inject configured IPs, gateway, routing & startup script into serial console")
+                    .clicked()
+                {
+                    actions.push(CanvasAction::PushZtpNow(nid));
+                }
+            } else if icon_action_button(ui, p, UiIcon::Play, "Start & Open Terminal", Some(p.accent), BtnKind::Neutral, true).clicked() {
+                actions.push(CanvasAction::BootAndOpenTerminal(nid));
+            }
+            ui.add_space(SP_XS);
+            if icon_action_button(ui, p, UiIcon::Sliders, "Configure IP & ZTP…", Some(p.primary), BtnKind::Ghost, true).clicked() {
+                actions.push(CanvasAction::OpenQuickConfig(nid));
             }
         }
         NodeEngine::OpticalPon => {
@@ -1095,10 +1129,69 @@ fn render_link_inspector(
             format!("{} B", imp.mtu)
         };
         kv_row(ui, p, "MTU", RichText::new(mtu_lbl).monospace().color(mtu_col));
-        if link.traffic_kbps > 0.0 {
-            kv_row(ui, p, "Traffic", RichText::new(format!("{:.0} kbps", link.traffic_kbps)).monospace().color(p.fg));
-        }
     });
+
+    // ---- Live L2Fabric Telemetry ----
+    if c.lab.mode == LabMode::RealQemu
+        || link.traffic_kbps > 0.0
+        || link.live_packets_total > 0
+        || link.live_drops_total > 0
+    {
+        section_heading(ui, p, "LIVE FABRIC TELEMETRY");
+        kv_grid(ui, &format!("insp_telem_{lid}"), |ui| {
+            let util_pct = (link.utilization_ratio() * 100.0).min(100.0);
+            let rate_col = if link.live_drops_total > 0 || util_pct >= 85.0 {
+                p.readable_accent(p.danger)
+            } else if util_pct >= 55.0 {
+                p.readable_accent(p.warn)
+            } else if link.traffic_kbps >= 0.5 {
+                p.readable_accent(p.accent)
+            } else {
+                p.fg_dim
+            };
+            kv_row(
+                ui,
+                p,
+                "Throughput",
+                RichText::new(format!("{} ({:.1}%)", link.format_rate_label(), util_pct))
+                    .monospace()
+                    .color(rate_col),
+            );
+            kv_row(
+                ui,
+                p,
+                "Packet Rate",
+                RichText::new(format!("{:.1} pps", link.live_pps)).monospace().color(p.fg),
+            );
+            let bytes_lbl = if link.live_bytes_total >= 1024 * 1024 {
+                format!("{:.2} MB", link.live_bytes_total as f64 / (1024.0 * 1024.0))
+            } else if link.live_bytes_total >= 1024 {
+                format!("{:.1} KB", link.live_bytes_total as f64 / 1024.0)
+            } else {
+                format!("{} B", link.live_bytes_total)
+            };
+            kv_row(
+                ui,
+                p,
+                "Total",
+                RichText::new(format!("{} frames · {bytes_lbl}", link.live_packets_total))
+                    .monospace()
+                    .color(p.fg_muted),
+            );
+            kv_row(
+                ui,
+                p,
+                "Drops",
+                RichText::new(format!("{} frames", link.live_drops_total)).monospace().color(
+                    if link.live_drops_total > 0 {
+                        p.readable_accent(p.danger)
+                    } else {
+                        p.fg_dim
+                    },
+                ),
+            );
+        });
+    }
 
     // ---- Tools ----
     section_heading(ui, p, "TOOLS");

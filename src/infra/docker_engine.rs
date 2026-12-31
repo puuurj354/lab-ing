@@ -8,7 +8,7 @@
 use crate::domain::model::{Lab, Node, NodeKind, NodeState};
 use crate::infra::qemu_engine::{
     fabric_udp_port, find_binary, launch_terminal_emulator, sanitize_path_component,
-    spawn_fabric_port_relay, vm_udp_port, FabricShared,
+    spawn_fabric_port_relay, strip_ansi_into_lines, vm_udp_port, AnsiStripState, FabricShared,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -1333,6 +1333,158 @@ pub fn parse_docker_mem_to_mb(raw: &str) -> u32 {
     (mb.round() as u32).max(1)
 }
 
+struct DockerConsoleSession {
+    output: Arc<Mutex<VecDeque<String>>>,
+    partial: Arc<Mutex<String>>,
+    tx_queue: Arc<Mutex<VecDeque<Vec<u8>>>>,
+    connected: Arc<AtomicBool>,
+    stop_flag: Arc<AtomicBool>,
+}
+
+impl DockerConsoleSession {
+    fn spawn(docker_bin: PathBuf, container_name: String, node_name: String) -> Result<Self, String> {
+        let mut child = Command::new(&docker_bin)
+            .args(["exec", "-i", &container_name, "sh"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Failed starting docker exec shell: {e}"))?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "Failed capturing docker exec stdin".to_string())?;
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        let output = Arc::new(Mutex::new(VecDeque::with_capacity(400)));
+        let partial = Arc::new(Mutex::new(String::new()));
+        let tx_queue: Arc<Mutex<VecDeque<Vec<u8>>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let connected = Arc::new(AtomicBool::new(true));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+
+        if let Ok(mut out) = output.lock() {
+            out.push_back(format!(
+                "[Lab-ing Docker Shell] Attached to {} ({})",
+                node_name, container_name
+            ));
+        }
+
+        // Stdout reader thread
+        if let Some(mut so) = stdout {
+            let out_c = Arc::clone(&output);
+            let part_c = Arc::clone(&partial);
+            let conn_c = Arc::clone(&connected);
+            let stop_c = Arc::clone(&stop_flag);
+            thread::spawn(move || {
+                let mut buf = [0u8; 2048];
+                let mut ansi = AnsiStripState::Normal;
+                while !stop_c.load(Ordering::Relaxed) {
+                    match so.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if let (Ok(mut o), Ok(mut p)) = (out_c.lock(), part_c.lock()) {
+                                strip_ansi_into_lines(&buf[..n], &mut ansi, &mut o, &mut p);
+                            }
+                        }
+                        Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+                conn_c.store(false, Ordering::Relaxed);
+            });
+        }
+
+        // Stderr reader thread
+        if let Some(mut se) = stderr {
+            let out_c = Arc::clone(&output);
+            let part_c = Arc::clone(&partial);
+            let stop_c = Arc::clone(&stop_flag);
+            thread::spawn(move || {
+                let mut buf = [0u8; 2048];
+                let mut ansi = AnsiStripState::Normal;
+                while !stop_c.load(Ordering::Relaxed) {
+                    match se.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if let (Ok(mut o), Ok(mut p)) = (out_c.lock(), part_c.lock()) {
+                                strip_ansi_into_lines(&buf[..n], &mut ansi, &mut o, &mut p);
+                            }
+                        }
+                        Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+            });
+        }
+
+        // Stdin writer + child reaper thread
+        {
+            let mut stdin_w = stdin;
+            let tx_c = Arc::clone(&tx_queue);
+            let conn_c = Arc::clone(&connected);
+            let stop_c = Arc::clone(&stop_flag);
+            thread::spawn(move || {
+                while !stop_c.load(Ordering::Relaxed) && conn_c.load(Ordering::Relaxed) {
+                    let pending: Vec<Vec<u8>> = tx_c
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .drain(..)
+                        .collect();
+                    if pending.is_empty() {
+                        if let Ok(Some(_)) = child.try_wait() {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(12));
+                        continue;
+                    }
+                    for chunk in pending {
+                        if stdin_w.write_all(&chunk).is_err() || stdin_w.flush().is_err() {
+                            conn_c.store(false, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                conn_c.store(false, Ordering::Relaxed);
+            });
+        }
+
+        Ok(Self {
+            output,
+            partial,
+            tx_queue,
+            connected,
+            stop_flag,
+        })
+    }
+
+    fn stop(&self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        self.connected.store(false, Ordering::Relaxed);
+    }
+
+    fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Relaxed)
+    }
+
+    fn lines_snapshot(&self) -> Vec<String> {
+        let mut lines: Vec<String> = self
+            .output
+            .lock()
+            .map(|o| o.iter().cloned().collect())
+            .unwrap_or_default();
+        if let Ok(p) = self.partial.lock() {
+            if !p.is_empty() {
+                lines.push(p.clone());
+            }
+        }
+        lines
+    }
+}
+
 struct RunningContainer {
     info: LiveDockerInfo,
     sock_dir: PathBuf,
@@ -1344,6 +1496,7 @@ pub struct DockerRuntimeManager {
     pub host: HostDockerInfo,
     pub image_op: AsyncDockerImageOp,
     containers: HashMap<u32, RunningContainer>,
+    consoles: HashMap<u32, DockerConsoleSession>,
     account_name: String,
     last_poll: Instant,
     last_stats_spawn: Instant,
@@ -1357,6 +1510,7 @@ impl DockerRuntimeManager {
             host: HostDockerInfo::detect(data_dir),
             image_op: AsyncDockerImageOp::default(),
             containers: HashMap::new(),
+            consoles: HashMap::new(),
             account_name: "default".to_string(),
             last_poll: Instant::now() - Duration::from_secs(10),
             last_stats_spawn: Instant::now() - Duration::from_secs(10),
@@ -1459,6 +1613,14 @@ impl DockerRuntimeManager {
             .map_err(|e| format!("Failed writing tap bridge script: {e}"))?;
         let _ = fs::set_permissions(&bridge_py_path, fs::Permissions::from_mode(0o755));
 
+        let ztp_needed = crate::infra::ztp::has_ztp_payload(node);
+        if ztp_needed {
+            let ztp_path = sock_dir.join("ztp-init.sh");
+            let script = crate::infra::ztp::build_linux_ztp_script(node);
+            let _ = fs::write(&ztp_path, script);
+            let _ = fs::set_permissions(&ztp_path, fs::Permissions::from_mode(0o755));
+        }
+
         let cname = self.container_name_for(&lab.id, node.id);
         // Defensively remove any leftover container with the same name
         let _ = Command::new(&docker_bin)
@@ -1530,6 +1692,20 @@ impl DockerRuntimeManager {
                 .spawn();
         }
 
+        // Auto-apply Zero-Touch Provisioning script inside the freshly started container
+        if ztp_needed {
+            let bin_c = docker_bin.clone();
+            let cname_c = cname.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(900));
+                let _ = Command::new(&bin_c)
+                    .args(["exec", &cname_c, "sh", "/run/labing/ztp-init.sh"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            });
+        }
+
         let base = node.management_port();
         let info = LiveDockerInfo {
             node_id: node.id,
@@ -1559,6 +1735,7 @@ impl DockerRuntimeManager {
     }
 
     pub fn stop_node(&mut self, node_id: u32) -> String {
+        self.close_console_session(node_id);
         let Some(rc) = self.containers.remove(&node_id) else {
             return "Container is already stopped".to_string();
         };
@@ -1780,6 +1957,167 @@ impl DockerRuntimeManager {
             }
         });
         Ok(())
+    }
+
+    /// Ensures an interactive in-app `docker exec -i` shell session is attached for `node_id`.
+    pub fn ensure_console_session(&mut self, node_id: u32, node_name: &str) -> Result<(), String> {
+        if self
+            .consoles
+            .get(&node_id)
+            .is_some_and(DockerConsoleSession::is_connected)
+        {
+            return Ok(());
+        }
+        let rc = self
+            .containers
+            .get(&node_id)
+            .ok_or_else(|| format!("{node_name} Docker container is not running."))?;
+        let docker_bin = self
+            .host
+            .docker_bin
+            .clone()
+            .ok_or_else(|| "Docker CLI not found.".to_string())?;
+        let session = DockerConsoleSession::spawn(
+            docker_bin,
+            rc.info.container_name.clone(),
+            node_name.to_string(),
+        )?;
+        if let Some(old) = self.consoles.insert(node_id, session) {
+            old.stop();
+        }
+        Ok(())
+    }
+
+    pub fn console_lines_snapshot(&self, node_id: u32) -> Option<(bool, Vec<String>)> {
+        let s = self.consoles.get(&node_id)?;
+        Some((s.is_connected(), s.lines_snapshot()))
+    }
+
+    pub fn send_console_command(
+        &mut self,
+        node_id: u32,
+        node_name: &str,
+        cmd: &str,
+    ) -> Result<(), String> {
+        self.ensure_console_session(node_id, node_name)?;
+        if let Some(sess) = self.consoles.get(&node_id) {
+            if !cmd.is_empty() {
+                if let Ok(mut out) = sess.output.lock() {
+                    out.push_back(format!("$ {cmd}"));
+                    while out.len() > 500 {
+                        out.pop_front();
+                    }
+                }
+            }
+            if let Ok(mut q) = sess.tx_queue.lock() {
+                q.push_back(format!("{cmd}\n").into_bytes());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn send_console_bytes(&self, node_id: u32, bytes: &[u8]) -> Result<(), String> {
+        let sess = self
+            .consoles
+            .get(&node_id)
+            .ok_or_else(|| "Docker console session is not attached.".to_string())?;
+        if let Ok(mut q) = sess.tx_queue.lock() {
+            q.push_back(bytes.to_vec());
+        }
+        Ok(())
+    }
+
+    pub fn clear_console_output(&self, node_id: u32) {
+        if let Some(sess) = self.consoles.get(&node_id) {
+            if let Ok(mut out) = sess.output.lock() {
+                out.clear();
+            }
+            if let Ok(mut part) = sess.partial.lock() {
+                part.clear();
+            }
+        }
+    }
+
+    pub fn close_console_session(&mut self, node_id: u32) {
+        if let Some(sess) = self.consoles.remove(&node_id) {
+            sess.stop();
+        }
+    }
+
+    /// Runs a single bounded `docker exec <cname> sh -c <cmd>` synchronously (intended for
+    /// background ZTP injection and Real-Mode Auto-Grading threads).
+    pub fn exec_command_capture(
+        docker_bin: &Path,
+        container_name: &str,
+        sh_cmd: &str,
+        timeout: Duration,
+    ) -> Result<(i32, String), String> {
+        let mut child = Command::new(docker_bin)
+            .args(["exec", container_name, "sh", "-c", sh_cmd])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Failed spawning docker exec: {e}"))?;
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err("Command timed out".to_string());
+                    }
+                    thread::sleep(Duration::from_millis(30));
+                }
+                Err(e) => return Err(format!("Failed waiting for docker exec: {e}")),
+            }
+        }
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("Failed reading docker exec output: {e}"))?;
+        let code = out.status.code().unwrap_or(-1);
+        let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+        let err = String::from_utf8_lossy(&out.stderr);
+        if !err.trim().is_empty() {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&err);
+        }
+        Ok((code, text.trim().to_string()))
+    }
+
+    /// Writes the latest Zero-Touch Provisioning script into a running container's `/run/labing`
+    /// bind mount and executes it asynchronously via `docker exec`.
+    pub fn push_ztp_now(&self, node: &Node) -> Result<String, String> {
+        let rc = self
+            .containers
+            .get(&node.id)
+            .ok_or_else(|| format!("{} container is not running.", node.name))?;
+        let docker_bin = self
+            .host
+            .docker_bin
+            .clone()
+            .ok_or_else(|| "Docker CLI not found.".to_string())?;
+        let ztp_path = rc.sock_dir.join("ztp-init.sh");
+        let script = crate::infra::ztp::build_linux_ztp_script(node);
+        fs::write(&ztp_path, script).map_err(|e| format!("Failed writing ZTP script: {e}"))?;
+        let _ = fs::set_permissions(&ztp_path, fs::Permissions::from_mode(0o755));
+        let cname = rc.info.container_name.clone();
+        thread::spawn(move || {
+            let _ = Command::new(&docker_bin)
+                .args(["exec", &cname, "sh", "/run/labing/ztp-init.sh"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        });
+        Ok(format!(
+            "Pushed ZTP config to Docker container {} (/run/labing/ztp-init.sh)",
+            node.name
+        ))
     }
 
     pub fn open_native_terminal(

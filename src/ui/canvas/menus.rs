@@ -489,7 +489,19 @@ pub(crate) fn render_canvas_port_picker_and_context_menus(
                                                     ui,
                                                     p,
                                                     UiIcon::Terminal,
-                                                    "Open Docker Shell",
+                                                    "In-App Console (Tab)",
+                                                    false,
+                                                ) {
+                                                    actions.push(CanvasAction::OpenRealConsole(
+                                                        node_id,
+                                                    ));
+                                                    close_menu = true;
+                                                }
+                                                if ctx_menu_item(
+                                                    ui,
+                                                    p,
+                                                    UiIcon::Ssh,
+                                                    "Pop-Out Docker Shell",
                                                     false,
                                                 ) {
                                                     actions.push(CanvasAction::OpenNativeTerminal {
@@ -508,6 +520,28 @@ pub(crate) fn render_canvas_port_picker_and_context_menus(
                                                 actions.push(CanvasAction::BootAndOpenTerminal(
                                                     node_id,
                                                 ));
+                                                close_menu = true;
+                                            }
+                                            if ctx_menu_item(
+                                                ui,
+                                                p,
+                                                UiIcon::Sliders,
+                                                "Configure IP & ZTP…",
+                                                false,
+                                            ) {
+                                                actions.push(CanvasAction::OpenQuickConfig(node_id));
+                                                close_menu = true;
+                                            }
+                                            if node.state == NodeState::Running
+                                                && ctx_menu_item(
+                                                    ui,
+                                                    p,
+                                                    UiIcon::Zap,
+                                                    "Push ZTP Config Now",
+                                                    false,
+                                                )
+                                            {
+                                                actions.push(CanvasAction::PushZtpNow(node_id));
                                                 close_menu = true;
                                             }
                                             if ctx_menu_item(
@@ -539,7 +573,19 @@ pub(crate) fn render_canvas_port_picker_and_context_menus(
                                                     ui,
                                                     p,
                                                     UiIcon::Terminal,
-                                                    "Open Terminal",
+                                                    "In-App Serial Console (Tab)",
+                                                    false,
+                                                ) {
+                                                    actions.push(CanvasAction::OpenRealConsole(
+                                                        node_id,
+                                                    ));
+                                                    close_menu = true;
+                                                }
+                                                if ctx_menu_item(
+                                                    ui,
+                                                    p,
+                                                    UiIcon::Terminal,
+                                                    "Pop-Out Terminal",
                                                     false,
                                                 ) {
                                                     actions.push(CanvasAction::OpenNativeTerminal {
@@ -588,6 +634,28 @@ pub(crate) fn render_canvas_port_picker_and_context_menus(
                                                     ));
                                                     close_menu = true;
                                                 }
+                                            }
+                                            if ctx_menu_item(
+                                                ui,
+                                                p,
+                                                UiIcon::Sliders,
+                                                "Configure IP & ZTP…",
+                                                false,
+                                            ) {
+                                                actions.push(CanvasAction::OpenQuickConfig(node_id));
+                                                close_menu = true;
+                                            }
+                                            if node.state == NodeState::Running
+                                                && ctx_menu_item(
+                                                    ui,
+                                                    p,
+                                                    UiIcon::Zap,
+                                                    "Push ZTP Config Now",
+                                                    false,
+                                                )
+                                            {
+                                                actions.push(CanvasAction::PushZtpNow(node_id));
+                                                close_menu = true;
                                             }
                                             if ctx_menu_item(
                                                 ui,

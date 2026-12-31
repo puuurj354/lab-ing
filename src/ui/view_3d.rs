@@ -1287,12 +1287,27 @@ fn draw_3d_cable_segment(
     let is_ws = active_captures.contains(&CaptureTarget::Cable(link.id));
     let has_chaos = chaos_badges.contains_key(&link.id);
 
+    let util = link.utilization_ratio();
+    let heatmap_col = if link.live_drops_total > 0 || util >= 0.85 {
+        p.danger
+    } else if util >= 0.55 {
+        p.warn
+    } else if util >= 0.15 || link.traffic_kbps >= 100.0 {
+        p.info
+    } else if link.traffic_kbps >= 0.5 {
+        p.accent
+    } else {
+        p.blend(p.border_strong, p.info, 0.35)
+    };
+
     let raw_col = if !link.up || has_chaos {
         p.danger
     } else if is_ws {
         p.info
     } else if highlighted {
         p.accent
+    } else if view.insights.traffic_heatmap && operational {
+        heatmap_col
     } else if link.fiber {
         Color32::from_rgb(0xEA, 0xB3, 0x08)
     } else if link.impairment.is_impaired() {
@@ -1303,7 +1318,13 @@ fn draw_3d_cable_segment(
         p.readable_accent(p.primary)
     };
     let col = Color32::from_rgba_unmultiplied(raw_col.r(), raw_col.g(), raw_col.b(), (225.0 * alpha_scale) as u8);
-    let width = if highlighted || selected { 3.0_f32 } else { 2.0_f32 };
+    let width = if highlighted || selected {
+        3.0_f32
+    } else if view.insights.traffic_heatmap && operational {
+        (2.2 + util.min(1.0) * 2.0).clamp(2.2, 4.2)
+    } else {
+        2.0_f32
+    };
 
     if !link.up {
         // Dashed red line for cut/unplugged cables
@@ -1323,15 +1344,47 @@ fn draw_3d_cable_segment(
     }
 
     if view.show.traffic_flow && operational && (pb - pa).length() > 18.0 {
-        let speed = if highlighted || link.traffic_kbps > 500.0 { 0.65 } else { 0.25 };
+        let rate_boost = (link.traffic_kbps / 5000.0).clamp(0.0, 0.85);
+        let speed = if highlighted {
+            0.65 + rate_boost * 0.45
+        } else if link.traffic_kbps >= 1.0 {
+            0.30 + rate_boost
+        } else {
+            0.22
+        };
         let phase = ((time_s as f32 * speed) + (link.id as f32 * 0.37)).fract();
         let dot = pa + (pb - pa) * phase;
-        painter.circle_filled(dot, if highlighted { 4.0 } else { 2.8 }, p.readable_accent(p.accent));
+        let dot_col = if view.insights.traffic_heatmap && link.traffic_kbps >= 0.5 {
+            p.readable_accent(heatmap_col)
+        } else {
+            p.readable_accent(p.accent)
+        };
+        painter.circle_filled(
+            dot,
+            if highlighted || link.traffic_kbps >= 500.0 { 4.0 } else { 2.8 },
+            dot_col,
+        );
     }
 
-    if let Some(tag) = mid_tag {
+    let rate_owned = if mid_tag.is_none()
+        && link.up
+        && (link.traffic_kbps >= 1.0
+            || (view.insights.traffic_heatmap
+                && (link.traffic_kbps >= 0.5 || link.live_drops_total > 0)))
+    {
+        Some(link.format_rate_label())
+    } else {
+        None
+    };
+    let effective_tag = mid_tag.or(rate_owned.as_deref());
+
+    if let Some(tag) = effective_tag {
         let mid = Pos2::new((pa.x + pb.x) * 0.5, (pa.y + pb.y) * 0.5);
-        let fg = p.readable_accent(p.info);
+        let fg = if rate_owned.is_some() {
+            p.readable_accent(heatmap_col)
+        } else {
+            p.readable_accent(p.info)
+        };
         let galley = painter.layout_no_wrap(tag.to_string(), FontId::monospace(9.0), fg);
         let brect = Rect::from_center_size(mid, galley.size() + Vec2::new(10.0, 4.0));
         painter.rect(

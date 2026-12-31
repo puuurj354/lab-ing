@@ -239,6 +239,7 @@ pub fn render_topology_toolbar(
                         ui.checkbox(&mut view.show.cpu_ram, "CPU / RAM usage");
                         ui.checkbox(&mut view.show.traffic_flow, "Animated traffic flow");
                         ui.checkbox(&mut view.show.wifi_waves, "Wi-Fi RF waves");
+                        ui.checkbox(&mut view.insights.traffic_heatmap, "Live traffic heatmap");
 
                         if !is_real_vm {
                             ui.add_space(4.0);
@@ -258,7 +259,6 @@ pub fn render_topology_toolbar(
                                 "OSPF neighbor arcs",
                             );
                             ui.checkbox(&mut view.insights.vlan_tags, "VLAN tags on ports");
-                            ui.checkbox(&mut view.insights.traffic_heatmap, "Traffic heatmap");
                             if !view.highlighted_links.is_empty() {
                                 ui.separator();
                                 if ui.button("Clear highlighted path").clicked() {
@@ -399,6 +399,16 @@ pub fn render_topology_toolbar(
                         .clicked()
                     {
                         *inspector_open = !*inspector_open;
+                    }
+
+                    if is_real_vm
+                        && subtle_button(ui, p, "Console Tabs", false)
+                            .on_hover_text(
+                                "Open or hide the Integrated Multi-Tab Console for QEMU VMs & Docker containers",
+                            )
+                            .clicked()
+                    {
+                        actions.push(CanvasAction::ToggleRealConsoleDrawer);
                     }
 
                     if let Some(tkt) = &lab.ticket {

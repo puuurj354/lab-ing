@@ -216,6 +216,48 @@ impl LabingApp {
                         self.net_services_win.loaded_bgp_node = None;
                     }
                 }
+                CanvasAction::OpenRealConsole(nid) => {
+                    if let Some(n) = self.active_lab().and_then(|l| l.node(nid)).cloned() {
+                        self.real_console.open_tab(nid);
+                        if n.is_docker_node() && self.docker.is_running(nid) {
+                            if let Err(e) = self.docker.ensure_console_session(nid, &n.name) {
+                                self.set_toast(e, now);
+                            }
+                        }
+                    }
+                }
+                CanvasAction::ToggleRealConsoleDrawer => {
+                    self.real_console.open = !self.real_console.open;
+                    if self.real_console.open && self.real_console.tabs.is_empty() {
+                        if let Some(lab) = self.active_lab() {
+                            if let Some(first_running) = lab.nodes.iter().find(|n| {
+                                (n.is_docker_node() && self.docker.is_running(n.id))
+                                    || (QemuRuntimeManager::is_vm_node(n)
+                                        && self.qemu.is_running(n.id))
+                            }) {
+                                self.real_console.open_tab(first_running.id);
+                            }
+                        }
+                    }
+                }
+                CanvasAction::PushZtpNow(nid) => {
+                    if let Some(n) = self.active_lab().and_then(|l| l.node(nid)).cloned() {
+                        let res = if n.is_docker_node() {
+                            self.docker.push_ztp_now(&n)
+                        } else if QemuRuntimeManager::is_vm_node(&n) {
+                            self.qemu.push_ztp_via_serial(&n)
+                        } else {
+                            Err(format!(
+                                "{} does not support Real-Mode ZTP injection.",
+                                n.name
+                            ))
+                        };
+                        match res {
+                            Ok(msg) => self.set_toast(msg, now),
+                            Err(e) => self.set_toast(e, now),
+                        }
+                    }
+                }
                 CanvasAction::OpenOfficePanel(nid) => {
                     let is_real = self.active_lab().map(|l| l.mode == LabMode::RealQemu).unwrap_or(false);
                     if let Some(n) = self.active_lab().and_then(|l| l.node(nid)).cloned() {
@@ -356,6 +398,9 @@ impl LabingApp {
                             ospf_enabled: n.ospf_enabled,
                             ospf_area: n.ospf_area.clone(),
                             nat_masquerade: n.nat_masquerade,
+                            ztp_enabled: n.ztp_enabled,
+                            startup_script: n.startup_script.clone(),
+                            show_ztp_preview: false,
                             error: None,
                         };
                     }
@@ -1077,23 +1122,42 @@ impl LabingApp {
                         }
                     }
                     if let Some(lab) = self.active_lab() {
-                        let results = evaluate_lab_checks(lab);
-                        let passed = results.iter().filter(|r| r.passed).count();
-                        let total = results.len();
-                        self.ticket_checks = results;
-                        self.ticket_window.tab = TicketWindowTab::Verify;
-                        if total == 0 {
-                            self.set_toast("No automated checks configured on this lab.".to_string(), now);
-                        } else if passed == total {
+                        if lab.mode == LabMode::RealQemu {
+                            let snap = RealGraderSnapshot::capture(lab, &self.qemu, &self.docker);
+                            self.real_verify_running = true;
+                            self.ticket_window.tab = TicketWindowTab::Verify;
+                            spawn_real_lab_verification(
+                                snap,
+                                std::sync::Arc::clone(&self.real_verify_slot),
+                                false,
+                            );
                             self.set_toast(
-                                format!("All {passed}/{total} checks PASSED! Select the root cause to close the ticket."),
+                                "Running Real-Mode live probes on QEMU VMs & Docker containers…"
+                                    .to_string(),
                                 now,
                             );
                         } else {
-                            self.set_toast(
-                                format!("Verification: {passed}/{total} passed — check failing items in Ticket Window."),
-                                now,
-                            );
+                            let results = evaluate_lab_checks(lab);
+                            let passed = results.iter().filter(|r| r.passed).count();
+                            let total = results.len();
+                            self.ticket_checks = results;
+                            self.ticket_window.tab = TicketWindowTab::Verify;
+                            if total == 0 {
+                                self.set_toast(
+                                    "No automated checks configured on this lab.".to_string(),
+                                    now,
+                                );
+                            } else if passed == total {
+                                self.set_toast(
+                                    format!("All {passed}/{total} checks PASSED! Select the root cause to close the ticket."),
+                                    now,
+                                );
+                            } else {
+                                self.set_toast(
+                                    format!("Verification: {passed}/{total} passed — check failing items in Ticket Window."),
+                                    now,
+                                );
+                            }
                         }
                     }
                 }
@@ -1127,75 +1191,23 @@ impl LabingApp {
                     }
                 }
                 CanvasAction::CloseActiveTicket => {
-                    // Defensively re-verify all automated checks before permitting closure
-                    let checks = self
-                        .active_lab()
-                        .map(evaluate_lab_checks)
-                        .unwrap_or_default();
-                    let all_passed = !checks.is_empty() && checks.iter().all(|r| r.passed);
-                    self.ticket_checks = checks;
-
-                    if !all_passed {
-                        self.set_toast(
-                            "Some verification checks are still failing — fix them before closing the ticket."
-                                .to_string(),
-                            now,
-                        );
-                    } else if let Some(lab) = self.active_lab_mut() {
-                        let lab_title = lab.name.clone();
-                        if let Some(tkt) = &mut lab.ticket {
-                            if tkt.selected_root_cause_idx == Some(tkt.correct_root_cause_idx) {
-                                let elapsed = tkt.elapsed_secs.max(0.0) as u32;
-                                let sla_secs = (tkt.sla_minutes.max(1) as u32) * 60;
-                                let within_sla = elapsed <= sla_secs;
-                                let score = compute_ticket_score(
-                                    elapsed,
-                                    tkt.sla_minutes,
-                                    tkt.revealed_hints,
-                                    tkt.wrong_root_causes,
-                                    tkt.verify_attempts.max(1),
-                                );
-                                tkt.final_score = Some(score);
-                                tkt.resolved = true;
-
-                                let cid = tkt.catalog_id.clone();
-                                let tid = tkt.ticket_id.clone();
-                                let rec = TicketResolutionRecord {
-                                    catalog_id: cid.clone(),
-                                    ticket_id: tid.clone(),
-                                    title: lab_title,
-                                    department: tkt.department.clone(),
-                                    resolved_at: wall_clock_date_hms(),
-                                    elapsed_secs: elapsed,
-                                    sla_minutes: tkt.sla_minutes,
-                                    within_sla,
-                                    hints_used: tkt.revealed_hints,
-                                    verify_attempts: tkt.verify_attempts.max(1),
-                                    wrong_root_causes: tkt.wrong_root_causes,
-                                    score,
-                                };
-                                if !self.completed_tickets.iter().any(|c| c == &cid) {
-                                    self.completed_tickets.push(cid);
-                                }
-                                self.ticket_history.insert(0, rec);
-                                self.workspace_dirty = true;
-                                self.set_toast(
-                                    format!(
-                                        "Ticket {tid} CLOSED! Score {score}/100 (Grade {}) · {}",
-                                        ticket_score_grade(score),
-                                        format_duration_mmss(elapsed)
-                                    ),
-                                    now,
-                                );
-                            } else {
-                                tkt.wrong_root_causes = tkt.wrong_root_causes.saturating_add(1);
-                                self.workspace_dirty = true;
-                                self.set_toast(
-                                    "Root cause kurang tepat — tinjau kembali hasil verifikasi sebelum menutup tiket."
-                                        .to_string(),
-                                    now,
-                                );
-                            }
+                    if let Some(lab) = self.active_lab() {
+                        if lab.mode == LabMode::RealQemu {
+                            let snap = RealGraderSnapshot::capture(lab, &self.qemu, &self.docker);
+                            self.real_verify_running = true;
+                            spawn_real_lab_verification(
+                                snap,
+                                std::sync::Arc::clone(&self.real_verify_slot),
+                                true,
+                            );
+                            self.set_toast(
+                                "Verifying live Real-Mode checks before closing ticket…"
+                                    .to_string(),
+                                now,
+                            );
+                        } else {
+                            let checks = evaluate_lab_checks(lab);
+                            self.finalize_close_active_ticket(checks, now);
                         }
                     }
                 }

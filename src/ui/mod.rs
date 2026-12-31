@@ -10,6 +10,7 @@ pub mod office_panel;
 pub mod pages;
 pub mod pro_tools;
 pub mod proxmox_panel;
+pub mod real_console;
 pub mod sim_advanced_ui;
 pub mod theme;
 pub mod ticket_window;

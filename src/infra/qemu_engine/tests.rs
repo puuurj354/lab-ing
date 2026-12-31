@@ -891,3 +891,46 @@ fn l2_fabric_gpon_olt_splitter_onu_pppoe_vlan_and_los_gate() {
         assert!(dests.is_empty(), "Weak optical signal (< -28 dBm LOS) must block data plane");
     }
 }
+
+#[test]
+fn l2_fabric_telemetry_tracks_bytes_pps_and_mtu_drops() {
+    let mut lab = Lab::empty("telem-test".into(), "Telemetry Test".into(), String::new());
+    lab.mode = LabMode::RealQemu;
+    let r1 = lab.add_node("R1".into(), NodeKind::Router, 0.0, 0.0, 2, 256, 1);
+    let r2 = lab.add_node("R2".into(), NodeKind::Router, 200.0, 0.0, 2, 256, 1);
+    let l1 = lab.add_link(r1, "ether1".into(), r2, "ether1".into()).unwrap();
+    lab.link_mut(l1).unwrap().impairment.mtu = 1400;
+    lab.start_all();
+
+    let mut mgr = QemuRuntimeManager::new();
+    mgr.sync_fabric(&lab);
+
+    // Baseline sample so `prev_link_counters` starts at 0
+    mgr.last_telemetry_sample = Instant::now() - Duration::from_secs(1);
+    mgr.sample_fabric_telemetry(&mut lab, &[]);
+    assert_eq!(lab.link(l1).unwrap().live_packets_total, 0);
+
+    // Emit 10 normal 1000-byte frames (10,000 bytes total) + 1 oversized frame (1500B L3 > 1400 MTU)
+    let ok_frame = vec![0xAAu8; 1000];
+    let started = mgr.fabric_started_at();
+    for _ in 0..10 {
+        emit_synthetic_fabric_frames(&mgr.fabric, started, &[l1], &ok_frame);
+    }
+    let big_frame = vec![0xBBu8; 1514];
+    {
+        let mut sh = mgr.fabric.lock().unwrap();
+        let (dests, _) = forward_l2_fabric_frame(&mut sh, r1, 0, &big_frame, 1.0);
+        assert!(dests.is_empty(), "Oversized frame must be dropped by 1400 MTU");
+    }
+
+    mgr.last_telemetry_sample = Instant::now() - Duration::from_secs(1);
+    mgr.sample_fabric_telemetry(&mut lab, &[]);
+
+    let link = lab.link(l1).unwrap();
+    assert_eq!(link.live_packets_total, 10);
+    assert_eq!(link.live_bytes_total, 10_000);
+    assert_eq!(link.live_drops_total, 1);
+    assert!(link.traffic_kbps > 30.0, "Expected live smoothed kbps > 30, got {}", link.traffic_kbps);
+    assert!(link.live_pps > 3.0, "Expected live smoothed pps > 3, got {}", link.live_pps);
+    assert!(link.format_rate_label().contains("drop"));
+}

@@ -151,6 +151,8 @@ pub struct QemuRuntimeManager {
     pub fabric: Arc<Mutex<FabricShared>>,
     carrier_states: Mutex<HashMap<(u32, usize), bool>>,
     fabric_started_at: Instant,
+    prev_link_counters: HashMap<u32, FabricLinkCounters>,
+    pub(super) last_telemetry_sample: Instant,
 }
 
 impl QemuRuntimeManager {
@@ -162,6 +164,8 @@ impl QemuRuntimeManager {
             fabric: Arc::new(Mutex::new(FabricShared::default())),
             carrier_states: Mutex::new(HashMap::new()),
             fabric_started_at: Instant::now(),
+            prev_link_counters: HashMap::new(),
+            last_telemetry_sample: Instant::now(),
         }
     }
 
@@ -615,6 +619,84 @@ impl QemuRuntimeManager {
             .unwrap_or(0)
     }
 
+    /// Samples live L2Fabric byte/packet/drop deltas and projects smoothed `traffic_kbps`,
+    /// `live_pps`, and cumulative counters onto every cable in `lab`.
+    pub fn sample_fabric_telemetry(&mut self, lab: &mut Lab, skip_rate_links: &[u32]) {
+        let dt = self.last_telemetry_sample.elapsed().as_secs_f32();
+        if dt < 0.10 {
+            return;
+        }
+        self.last_telemetry_sample = Instant::now();
+        let snap: HashMap<u32, FabricLinkCounters> = match self.fabric.lock() {
+            Ok(s) => s.link_counters.clone(),
+            Err(_) => return,
+        };
+        let active_ids: HashSet<u32> = lab.links.iter().map(|l| l.id).collect();
+        self.prev_link_counters.retain(|id, _| active_ids.contains(id));
+
+        for link in &mut lab.links {
+            let cur = snap.get(&link.id).copied().unwrap_or_default();
+            let prev = self.prev_link_counters.insert(link.id, cur).unwrap_or(cur);
+            let d_bytes = cur.total_bytes.saturating_sub(prev.total_bytes);
+            let d_pkts = cur.total_packets.saturating_sub(prev.total_packets);
+
+            link.live_bytes_total = cur.total_bytes;
+            link.live_packets_total = cur.total_packets;
+            link.live_drops_total = cur.dropped_packets;
+
+            let inst_pps = (d_pkts as f32) / dt;
+            link.live_pps = if inst_pps < 0.05 && link.live_pps < 0.2 {
+                0.0
+            } else {
+                link.live_pps * 0.35 + inst_pps * 0.65
+            };
+
+            if !skip_rate_links.contains(&link.id) {
+                let inst_kbps = ((d_bytes as f32) * 8.0) / (dt * 1000.0);
+                let smoothed = link.traffic_kbps * 0.35 + inst_kbps * 0.65;
+                link.traffic_kbps = if smoothed < 0.15 { 0.0 } else { smoothed };
+            }
+        }
+    }
+
+    /// Clears live L2Fabric traffic counters (e.g. when switching labs or stopping all VMs).
+    pub fn reset_fabric_telemetry(&mut self) {
+        self.prev_link_counters.clear();
+        self.last_telemetry_sample = Instant::now();
+        if let Ok(mut s) = self.fabric.lock() {
+            s.link_bytes.clear();
+            s.link_counters.clear();
+        }
+    }
+
+    /// Returns `(is_connected, lines_snapshot)` for a running QEMU VM's integrated serial console.
+    pub fn serial_lines_snapshot(&self, node_id: u32) -> Option<(bool, Vec<String>)> {
+        let vm = self.vms.get(&node_id)?;
+        Some((vm.serial.is_connected(), vm.serial.lines_snapshot()))
+    }
+
+    /// Sends raw bytes (keystrokes, command lines, Ctrl+C `0x03`, Enter `\r`) to a running QEMU VM serial console.
+    pub fn send_serial_input(&self, node_id: u32, bytes: &[u8]) -> Result<(), String> {
+        let vm = self
+            .vms
+            .get(&node_id)
+            .ok_or_else(|| "QEMU VM is not running.".to_string())?;
+        vm.serial.send_bytes(bytes);
+        Ok(())
+    }
+
+    /// Clears the buffered output lines of a running QEMU VM's integrated serial console.
+    pub fn clear_serial_output(&self, node_id: u32) {
+        if let Some(vm) = self.vms.get(&node_id) {
+            if let Ok(mut out) = vm.serial.output.lock() {
+                out.clear();
+            }
+            if let Ok(mut part) = vm.serial.partial_line.lock() {
+                part.clear();
+            }
+        }
+    }
+
     pub fn poll_processes(&mut self, lab: &mut Lab) {
         let mut exited = Vec::new();
         for (&nid, vm) in &mut self.vms {
@@ -952,6 +1034,14 @@ impl QemuRuntimeManager {
                     seed_iso.display()
                 ));
             }
+        } else if node.ztp_enabled {
+            if let Some(seed_iso) = crate::infra::ztp::ensure_ztp_seed_iso(&vm_dir, node) {
+                args.push("-drive".into());
+                args.push(format!(
+                    "file={},media=cdrom,readonly=on",
+                    seed_iso.display()
+                ));
+            }
         }
 
         // Attach Canvas data NICs & optional OOB Mgmt NIC honoring `node.effective_qemu_mgmt_mode()`.
@@ -1088,7 +1178,36 @@ impl QemuRuntimeManager {
         let _ = fs::remove_file(vm_dir.join(format!("node-{node_id}-seed.iso")));
         let _ = fs::remove_file(vm_dir.join(format!("node-{node_id}-provision.sh")));
         let _ = fs::remove_dir_all(vm_dir.join(format!("seed-{node_id}")));
+        let _ = fs::remove_file(vm_dir.join(format!("node-{node_id}-ztp-seed.iso")));
+        let _ = fs::remove_file(vm_dir.join(format!("node-{node_id}-ztp-seed.hash")));
+        let _ = fs::remove_file(vm_dir.join(format!("node-{node_id}-ztp.sh")));
+        let _ = fs::remove_dir_all(vm_dir.join(format!("ztp-seed-{node_id}")));
         Ok("Wiped VM disk overlay — next boot starts fresh from base image".to_string())
+    }
+
+    /// Injects generated Zero-Touch Provisioning commands directly into a running QEMU VM's
+    /// serial console (`RouterOS .rsc` or Linux/FRR POSIX commands).
+    pub fn push_ztp_via_serial(&self, node: &Node) -> Result<String, String> {
+        let vm = self
+            .vms
+            .get(&node.id)
+            .ok_or_else(|| format!("{} QEMU VM is not running.", node.name))?;
+        let flavor = crate::infra::ztp::detect_ztp_flavor(node);
+        let script = crate::infra::ztp::build_ztp_preview(node);
+        let mut pushed = 0usize;
+        for line in script.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            vm.serial.send_text(&format!("{trimmed}\r"));
+            pushed += 1;
+        }
+        Ok(format!(
+            "Injected {pushed} ZTP command(s) ({}) into {} serial console",
+            flavor.label(),
+            node.name
+        ))
     }
 
     pub fn stop_all(&mut self) {
@@ -1096,6 +1215,7 @@ impl QemuRuntimeManager {
         for id in ids {
             self.stop_node(id, false);
         }
+        self.reset_fabric_telemetry();
     }
 }
 
@@ -1149,7 +1269,7 @@ fn read_proc_rss_mb(pid: u32) -> u32 {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum AnsiStripState {
+pub enum AnsiStripState {
     Normal,
     EscSeen,
     Csi,
@@ -1157,7 +1277,7 @@ pub(super) enum AnsiStripState {
     OscEsc,
 }
 
-pub(super) fn strip_ansi_into_lines(
+pub fn strip_ansi_into_lines(
     slice: &[u8],
     state: &mut AnsiStripState,
     out: &mut VecDeque<String>,

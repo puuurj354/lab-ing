@@ -84,6 +84,7 @@ pub struct FabricMacEntry {
 /// Resolved destination delivery emitted by `forward_l2_fabric_frame`.
 #[derive(Debug, Clone)]
 pub struct ResolvedFabricEgress {
+    pub last_link_id: u32,
     pub dst_node: u32,
     pub dst_port_idx: usize,
     pub delay_ms: u32,
@@ -91,6 +92,14 @@ pub struct ResolvedFabricEgress {
     pub loss_pct: f32,
     pub bandwidth_mbps: f32,
     pub payload: Vec<u8>,
+}
+
+/// Real-time cumulative L2Fabric packet, byte, and drop counters per canvas cable.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FabricLinkCounters {
+    pub total_bytes: u64,
+    pub total_packets: u64,
+    pub dropped_packets: u64,
 }
 
 pub(super) const MAC_AGING_SECS: f32 = 300.0;
@@ -145,6 +154,7 @@ pub struct FabricShared {
     pub wifi_seq_counter: u16,
     pub frame_counter: u32,
     pub link_bytes: HashMap<u32, u64>,
+    pub link_counters: HashMap<u32, FabricLinkCounters>,
 }
 
 /// Identifies OLT-facing upstream port indices for each optical `Splitter` via BFS from all OLTs,
@@ -296,6 +306,7 @@ pub fn forward_l2_fabric_frame(
             continue;
         };
         if raw_l3_len > l.mtu as usize {
+            shared.link_counters.entry(l.link_id).or_default().dropped_packets += 1;
             continue;
         }
         traversed_links.push((l.link_id, raw_frame.to_vec()));
@@ -311,6 +322,7 @@ pub fn forward_l2_fabric_frame(
             });
         } else {
             dests.push(ResolvedFabricEgress {
+                last_link_id: l.link_id,
                 dst_node: pn,
                 dst_port_idx: pp,
                 delay_ms: l.delay_ms,
@@ -393,7 +405,7 @@ pub fn forward_l2_fabric_frame(
 
             let cur_l3_len = ethernet_l3_payload_len(&out_frame);
             for l in links_snap.iter() {
-                if !l.up || cur_l3_len > l.mtu as usize {
+                if !l.up {
                     continue;
                 }
                 let out = if l.a_node == hop.node_id && l.a_port_idx != hop.in_port {
@@ -406,6 +418,10 @@ pub fn forward_l2_fabric_frame(
                 let Some((out_port, pn, pp)) = out else {
                     continue;
                 };
+                if cur_l3_len > l.mtu as usize {
+                    shared.link_counters.entry(l.link_id).or_default().dropped_packets += 1;
+                    continue;
+                }
                 if let Some((in_is_up, up_ports)) = upstream_filter {
                     let out_is_up = up_ports.contains(&out_port);
                     // Downstream frames only go to ONU-side ports; upstream frames only go to OLT-side ports
@@ -436,6 +452,7 @@ pub fn forward_l2_fabric_frame(
                     });
                 } else {
                     dests.push(ResolvedFabricEgress {
+                        last_link_id: l.link_id,
                         dst_node: pn,
                         dst_port_idx: pp,
                         delay_ms: next_dly,
@@ -455,7 +472,7 @@ pub fn forward_l2_fabric_frame(
             }
             let cur_l3_len = ethernet_l3_payload_len(&hop.frame);
             for l in links_snap.iter() {
-                if !l.up || cur_l3_len > l.mtu as usize {
+                if !l.up {
                     continue;
                 }
                 let out = if l.a_node == hop.node_id && l.a_port_idx != hop.in_port {
@@ -468,6 +485,10 @@ pub fn forward_l2_fabric_frame(
                 let Some((pn, pp)) = out else {
                     continue;
                 };
+                if cur_l3_len > l.mtu as usize {
+                    shared.link_counters.entry(l.link_id).or_default().dropped_packets += 1;
+                    continue;
+                }
                 if pn == src_node && pp == src_port_idx {
                     continue;
                 }
@@ -491,6 +512,7 @@ pub fn forward_l2_fabric_frame(
                     });
                 } else {
                     dests.push(ResolvedFabricEgress {
+                        last_link_id: l.link_id,
                         dst_node: pn,
                         dst_port_idx: pp,
                         delay_ms: next_dly,
@@ -612,6 +634,7 @@ pub fn forward_l2_fabric_frame(
                 strip_vlan_tag(&hop.frame)
             };
             if ethernet_l3_payload_len(&out_frame) > l.mtu as usize {
+                shared.link_counters.entry(l.link_id).or_default().dropped_packets += 1;
                 continue;
             }
             let combined_loss = 100.0
@@ -634,6 +657,7 @@ pub fn forward_l2_fabric_frame(
                 });
             } else {
                 dests.push(ResolvedFabricEgress {
+                    last_link_id: l.link_id,
                     dst_node: pn,
                     dst_port_idx: pp,
                     delay_ms: next_dly,
@@ -747,6 +771,9 @@ pub fn spawn_fabric_port_relay(
                 let mut sent_live_targets: HashSet<CaptureTarget> = HashSet::new();
                 for (lid, wire_bytes) in traversed_links {
                     *shared.link_bytes.entry(lid).or_insert(0) += wire_bytes.len() as u64;
+                    let cnt = shared.link_counters.entry(lid).or_default();
+                    cnt.total_bytes = cnt.total_bytes.saturating_add(wire_bytes.len() as u64);
+                    cnt.total_packets = cnt.total_packets.saturating_add(1);
                     if shared.capture_link_id == Some(lid) {
                         shared.frame_counter = shared.frame_counter.wrapping_add(1);
                         let frame = decode_ethernet_frame(shared.frame_counter, now_s, &wire_bytes);
@@ -799,8 +826,10 @@ pub fn spawn_fabric_port_relay(
             };
 
             let recv_now = Instant::now();
+            let mut dropped_links: Vec<u32> = Vec::new();
             for target in targets {
                 if target.bandwidth_mbps <= 0.05 || target.loss_pct >= 99.9 {
+                    dropped_links.push(target.last_link_id);
                     continue;
                 }
                 if target.loss_pct > 0.0 {
@@ -808,6 +837,7 @@ pub fn spawn_fabric_port_relay(
                     *acc += (target.loss_pct / 100.0).clamp(0.0, 1.0);
                     if *acc >= 1.0 - 1e-4 {
                         *acc -= 1.0;
+                        dropped_links.push(target.last_link_id);
                         continue;
                     }
                 }
@@ -831,6 +861,7 @@ pub fn spawn_fabric_port_relay(
                         let wait_s = deficit / rate_bps;
                         if wait_s > 0.35 {
                             // Tail-drop when virtual router queue exceeds 350ms -> authentic TCP congestion control!
+                            dropped_links.push(target.last_link_id);
                             continue;
                         }
                         entry.0 -= frame_bytes;
@@ -859,9 +890,19 @@ pub fn spawn_fabric_port_relay(
                             dst_udp,
                             payload: target.payload,
                         }));
+                    } else {
+                        dropped_links.push(target.last_link_id);
                     }
                 } else {
                     let _ = sock.send_to(&target.payload, ("127.0.0.1", dst_udp));
+                }
+            }
+            if !dropped_links.is_empty() {
+                if let Ok(mut shared) = fabric.lock() {
+                    for lid in dropped_links {
+                        let cnt = shared.link_counters.entry(lid).or_default();
+                        cnt.dropped_packets = cnt.dropped_packets.saturating_add(1);
+                    }
                 }
             }
         }
@@ -886,6 +927,9 @@ pub fn emit_synthetic_fabric_frames(
     let mut sent_live_targets: HashSet<CaptureTarget> = HashSet::new();
     for &lid in link_ids {
         *shared.link_bytes.entry(lid).or_insert(0) += eth_frame.len() as u64;
+        let cnt = shared.link_counters.entry(lid).or_default();
+        cnt.total_bytes = cnt.total_bytes.saturating_add(eth_frame.len() as u64);
+        cnt.total_packets = cnt.total_packets.saturating_add(1);
         if shared.capture_link_id == Some(lid) {
             shared.frame_counter = shared.frame_counter.wrapping_add(1);
             let frame = decode_ethernet_frame(

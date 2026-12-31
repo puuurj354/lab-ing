@@ -326,6 +326,9 @@ fn render_window_controls(
             soft_badge(ui, p, &course.code, p.primary);
             soft_badge(ui, p, &course.level, p.info);
         }
+        if lab.mode == crate::domain::model::LabMode::RealQemu {
+            soft_badge(ui, p, "REAL-MODE LIVE PROBE", p.violet);
+        }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
