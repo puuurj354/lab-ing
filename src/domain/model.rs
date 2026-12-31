@@ -1,6 +1,17 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// Logical 2D/RF footprint width of a topology node in canvas units.
+pub const NODE_W: f32 = 198.0;
+/// Logical 2D/RF footprint height of a topology node in canvas units.
+pub const NODE_H: f32 = 58.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThemeMode {
+    Day,
+    Night,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NodeKind {
     Router,

@@ -1,10 +1,6 @@
 use egui::{Color32, CornerRadius, Margin, Shadow, Stroke, Visuals};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum ThemeMode {
-    Day,
-    Night,
-}
+pub use crate::domain::model::ThemeMode;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ThemePalette {

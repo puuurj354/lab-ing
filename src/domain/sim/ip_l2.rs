@@ -210,7 +210,7 @@ pub(super) fn l2_reachable_l3_peers(lab: &Lab, start_node: u32, start_port: &str
         };
         if curr_node.kind.is_l2_transparent() {
             if curr_node.kind == NodeKind::Onu {
-                let paths = crate::ui::pro_tools::compute_pon_paths_for_lab(lab, 1490);
+                let paths = crate::domain::physics::compute_pon_paths_for_lab(lab, 1490);
                 let has_any = paths.iter().any(|pt| pt.onu_id == curr_id);
                 if has_any && !paths.iter().any(|pt| pt.onu_id == curr_id && pt.data_plane_up) {
                     continue;

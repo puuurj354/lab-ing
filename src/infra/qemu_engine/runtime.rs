@@ -350,7 +350,7 @@ impl QemuRuntimeManager {
             let Ok(mut shared) = self.fabric.lock() else {
                 return;
             };
-            let pon_paths = crate::ui::pro_tools::compute_pon_paths_for_lab(lab, 1490);
+            let pon_paths = crate::domain::physics::compute_pon_paths_for_lab(lab, 1490);
             let splitter_upstreams = compute_splitter_upstream_ports(lab);
 
             let l2_nodes: HashMap<u32, FabricL2Node> = lab
@@ -428,7 +428,7 @@ impl QemuRuntimeManager {
                     let nb = lab.node(l.b_node)?;
                     let a_idx = na.interfaces.iter().position(|i| i.name == l.a_port)?;
                     let b_idx = nb.interfaces.iter().position(|i| i.name == l.b_port)?;
-                    let eff = crate::ui::pro_tools::effective_link_physics(lab, l);
+                    let eff = crate::domain::physics::effective_link_physics(lab, l);
                     Some(FabricLinkRule {
                         link_id: l.id,
                         a_node: l.a_node,
@@ -470,7 +470,7 @@ impl QemuRuntimeManager {
         if !link.up {
             return false;
         }
-        let eff = crate::ui::pro_tools::effective_link_physics(lab, link);
+        let eff = crate::domain::physics::effective_link_physics(lab, link);
         if eff.bandwidth_mbps <= 0.05 || eff.loss_pct >= 99.9 {
             return false;
         }

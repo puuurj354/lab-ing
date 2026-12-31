@@ -917,7 +917,7 @@ fn execute_pon_cli(
     lower: &str,
 ) -> Option<Vec<String>> {
     if lower == "show autofind" || lower == "display ont autofind all" || lower == "show gpon onu uncfg" {
-        let paths = crate::ui::pro_tools::compute_pon_paths_for_lab(lab, 1490);
+        let paths = crate::domain::physics::compute_pon_paths_for_lab(lab, 1490);
         let mut out = vec![format!(
             "Autofind ONUs discovered on {} ({}):",
             node_snapshot.name,
@@ -956,7 +956,7 @@ fn execute_pon_cli(
         || lower.starts_with("display ont info")
         || lower == "show gpon onu state"
     {
-        let paths = crate::ui::pro_tools::compute_pon_paths_for_lab(lab, 1490);
+        let paths = crate::domain::physics::compute_pon_paths_for_lab(lab, 1490);
         let relevant: Vec<_> = paths
             .iter()
             .filter(|pt| pt.olt_id == node_id || pt.onu_id == node_id)
@@ -1024,7 +1024,7 @@ fn execute_pon_cli(
     }
 
     if lower == "show optical" || lower == "show pon power" {
-        let paths = crate::ui::pro_tools::compute_pon_paths_for_lab(lab, 1490);
+        let paths = crate::domain::physics::compute_pon_paths_for_lab(lab, 1490);
         let relevant: Vec<_> = paths
             .iter()
             .filter(|pt| pt.olt_id == node_id || pt.onu_id == node_id)

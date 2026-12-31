@@ -1420,9 +1420,9 @@ mod tests {
         lab.node_mut(pc).unwrap().rf.radio_enabled = true;
         let lid = lab.add_link(ap, "ether1".into(), pc, "eth1".into()).unwrap();
 
-        let same_floor = crate::ui::pro_tools::effective_link_physics(&lab, lab.link(lid).unwrap());
+        let same_floor = crate::domain::physics::effective_link_physics(&lab, lab.link(lid).unwrap());
         lab.node_mut(pc).unwrap().floor = f2;
-        let cross_floor = crate::ui::pro_tools::effective_link_physics(&lab, lab.link(lid).unwrap());
+        let cross_floor = crate::domain::physics::effective_link_physics(&lab, lab.link(lid).unwrap());
 
         assert!(
             cross_floor.rf_budget.as_ref().unwrap().dbm < same_floor.rf_budget.as_ref().unwrap().dbm - 12.0,

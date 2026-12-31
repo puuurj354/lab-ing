@@ -389,7 +389,7 @@ pub fn evaluate_lab_checks(lab: &Lab) -> Vec<CheckResult> {
     };
     let summary = compute_routing_summary(lab);
     let mut results = Vec::with_capacity(course.checks.len());
-    let mut cached_pon: Option<Vec<crate::ui::pro_tools::PonOpticalPath>> = None;
+    let mut cached_pon: Option<Vec<crate::domain::physics::PonOpticalPath>> = None;
 
     for check in &course.checks {
         let (passed, detail) = match &check.kind {
@@ -504,9 +504,9 @@ pub fn evaluate_lab_checks(lab: &Lab) -> Vec<CheckResult> {
             CheckKind::MinThroughputMbps { from, to, min_mbps } => {
                 match (lab.node_by_name(from), lab.node_by_name(to)) {
                     (Some(src), Some(dst)) => {
-                        let telem = crate::ui::traffic_gen::analyze_lab_path(lab, src.id, dst.id);
-                        let cfg = crate::ui::traffic_gen::TrafficGenState::default();
-                        let sample = crate::ui::traffic_gen::compute_interval_metrics(&cfg, &telem, 3, false);
+                        let telem = crate::domain::physics::analyze_lab_path(lab, src.id, dst.id);
+                        let cfg = crate::domain::physics::TrafficSimParams::default();
+                        let sample = crate::domain::physics::compute_throughput_sample(&cfg, &telem, 3, false);
                         if !sample.reachable {
                             let reason = telem
                                 .reason
@@ -538,7 +538,7 @@ pub fn evaluate_lab_checks(lab: &Lab) -> Vec<CheckResult> {
             }
             CheckKind::PonOnuOnline { onu } => {
                 let paths = cached_pon
-                    .get_or_insert_with(|| crate::ui::pro_tools::compute_pon_paths_for_lab(lab, 1490));
+                    .get_or_insert_with(|| crate::domain::physics::compute_pon_paths_for_lab(lab, 1490));
                 match paths.iter().find(|p| p.onu_name.eq_ignore_ascii_case(onu)) {
                     Some(path) => {
                         let ok = path.data_plane_up;

@@ -1,7 +1,9 @@
 //! Unit tests for QEMU hypervisor discovery, argument generation, and L2 Ethernet Fabric.
 
 #[allow(unused_imports)]
-use crate::domain::model::{Lab, Node, NodeKind, PacketFrame, QemuMgmtNicMode};
+use crate::domain::model::{
+    Lab, LabMode, LabOriginKind, Node, NodeKind, PacketFrame, QemuMgmtNicMode,
+};
 #[allow(unused_imports)]
 use crate::infra::pcap_capture::{
     wrap_ethernet_as_wifi_radiotap, CaptureEncapsulation, CaptureTarget, FabricCaptureSink,
@@ -37,7 +39,85 @@ use std::thread::{self, JoinHandle};
 #[allow(unused_imports)]
 use std::time::{Duration, Instant};
 
-use crate::domain::catalog_data::build_real_qemu_starter_lab;
+fn build_real_qemu_starter_lab(host: &HostQemuInfo) -> Lab {
+    let mut lab = Lab::empty(
+        "qemu-real-starter".to_string(),
+        "Real QEMU RouterOS Lab".to_string(),
+        "Genuine QEMU virtual machines wired through Lab-ing's L2 Ethernet fabric with thin qcow2 overlays".to_string(),
+    );
+    lab.mode = LabMode::RealQemu;
+    lab.origin = LabOriginKind::Custom;
+
+    let chr_img = host.default_image_for(NodeKind::Router).cloned();
+    let ap_img = host
+        .images
+        .iter()
+        .find(|i| i.kind == NodeKind::WifiAp)
+        .cloned();
+    let srv_img = host
+        .images
+        .iter()
+        .find(|i| i.kind == NodeKind::Server)
+        .cloned();
+
+    let r1 = lab.add_node("R1-CHR".into(), NodeKind::Router, 190.0, 140.0, 4, 256, 1);
+    let r2 = lab.add_node("R2-CHR".into(), NodeKind::Router, 610.0, 140.0, 4, 256, 1);
+    let sw = lab.add_node("SW1-Fabric".into(), NodeKind::Switch, 400.0, 320.0, 6, 0, 1);
+    let (edge, edge_img) = if let Some(img) = srv_img {
+        (
+            lab.add_node("Ubuntu-1".into(), NodeKind::Server, 610.0, 445.0, 2, 512, 1),
+            Some(img),
+        )
+    } else {
+        (
+            lab.add_node("OpenWrt-1".into(), NodeKind::WifiAp, 610.0, 445.0, 2, 128, 1),
+            ap_img.clone(),
+        )
+    };
+    let ap = lab.add_node("OpenWrt-AP".into(), NodeKind::WifiAp, 190.0, 445.0, 2, 128, 1);
+
+    if let Some(img) = &chr_img {
+        for nid in [r1, r2] {
+            if let Some(n) = lab.node_mut(nid) {
+                n.vm_image_path = Some(img.path.to_string_lossy().to_string());
+                n.vm_image_label = Some(img.label.clone());
+                n.os_version = img.version.clone();
+            }
+        }
+    }
+    if let Some(img) = &ap_img {
+        if let Some(n) = lab.node_mut(ap) {
+            n.vm_image_path = Some(img.path.to_string_lossy().to_string());
+            n.vm_image_label = Some(img.label.clone());
+            n.os_version = img.version.clone();
+        }
+    }
+    if let Some(img) = &edge_img {
+        if let Some(n) = lab.node_mut(edge) {
+            n.vm_image_path = Some(img.path.to_string_lossy().to_string());
+            n.vm_image_label = Some(img.label.clone());
+            n.os_version = img.version.clone();
+        }
+    }
+
+    // Wire real L2 Ethernet links between QEMU NICs and L2 Switch Fabric
+    lab.add_link(r1, "ether1".into(), r2, "ether1".into());
+    lab.add_link(r1, "ether2".into(), sw, "ether1".into());
+    lab.add_link(r2, "ether2".into(), sw, "ether2".into());
+    lab.add_link(sw, "ether3".into(), ap, "ether1".into());
+    if let Some(en) = lab.node(edge) {
+        let p = en
+            .interfaces
+            .first()
+            .map(|i| i.name.clone())
+            .unwrap_or_else(|| "eth1".into());
+        lab.add_link(sw, "ether4".into(), edge, p);
+    }
+
+    // Keep QEMU VMs stopped initially so user chooses when to boot real VMs
+    lab.stop_all();
+    lab
+}
 
 #[test]
 fn host_qemu_discovery_and_real_vm_boot() {
