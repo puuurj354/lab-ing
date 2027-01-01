@@ -33,11 +33,22 @@ use crate::ui::ui_kit::{
     action_button, copy_chip, empty_hint, icon_action_button, kv_grid, kv_row, notice_banner,
     page_header, page_scroll_container, page_section_card, segmented_tabs, stat_tile,
     status_dot_pill, table_header_row, BtnKind, UiIcon, SP_L, SP_M, SP_S, SP_XS,
+    collapsible_section, section_heading,
 };
 #[allow(unused_imports)]
 use super::*;
 #[allow(unused_imports)]
 use egui::{Align2, Color32, CornerRadius, Margin, RichText, Stroke};
+
+/// Grid label with a small leading icon so every row is recognizable at a glance.
+fn field_label(ui: &mut egui::Ui, p: &ThemePalette, icon: UiIcon, text: &str) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let (r, _) = ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
+        crate::ui::ui_kit::draw_ui_icon(ui.painter(), icon, r.center(), p.fg_dim);
+        ui.label(RichText::new(text).size(12.5).color(p.fg_muted));
+    });
+}
 
 /// Renders Add Node modal — supports 3-way Engine Mode (`Built-in` · `Docker` · `Real QEMU`),
 /// realistic default Lab-ing Docker image building/pulling/importing, and strict QEMU image matching.
@@ -144,9 +155,13 @@ pub fn render_add_node_modal(
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
-            ui.set_min_width(470.0);
-            egui::Grid::new("add_node_grid").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
-                ui.label("Device Type:");
+            ui.set_min_width(500.0);
+            // The body scrolls so the dialog never grows taller than the window; the footer stays visible.
+            let body_h = (ctx.screen_rect().height() - 230.0).clamp(260.0, 760.0);
+            egui::ScrollArea::vertical().max_height(body_h).auto_shrink([true, true]).show(ui, |ui| {
+            section_heading(ui, p, "DEVICE");
+            egui::Grid::new("add_node_grid").num_columns(2).min_col_width(120.0).spacing([14.0, 9.0]).show(ui, |ui| {
+                field_label(ui, p, UiIcon::Cube, "Device Type");
                 egui::ComboBox::from_id_salt("add_node_kind")
                     .selected_text(modal.kind.label())
                     .width(290.0)
@@ -207,7 +222,7 @@ pub fn render_add_node_modal(
                 if is_real_vm {
                     // 1. Segmented Engine Mode selector for hybrid devices (Switch/Printer/NAS: 3-way; Router/Server/PC: Docker vs QEMU; Other Office: Built-in vs QEMU)
                     if modal.kind.supports_docker() || modal.kind.supports_real_vm_office() {
-                        ui.label("Engine Mode:");
+                        field_label(ui, p, UiIcon::Zap, "Engine Mode");
                         ui.horizontal(|ui| {
                             if (modal.kind.is_office_device() || modal.kind == NodeKind::Switch)
                                 && subtle_button(
@@ -271,23 +286,23 @@ pub fn render_add_node_modal(
 
                     // 2. Runtime-specific image picker row
                     if matches!(modal.kind, NodeKind::Hub | NodeKind::Internet) {
-                        ui.label("Runtime:");
+                        field_label(ui, p, UiIcon::Cpu, "Runtime");
                         soft_badge(ui, p, "Built-in Virtual Network (0 MB)", p.info);
                         ui.end_row();
                     } else if modal.kind.is_fiber_device() {
-                        ui.label("Runtime:");
+                        field_label(ui, p, UiIcon::Cpu, "Runtime");
                         soft_badge(ui, p, "Built-in Optical PON (0 MB)", Color32::from_rgb(0xEA, 0xB3, 0x08));
                         ui.end_row();
                     } else if modal.kind == NodeKind::Switch && modal.engine_mode == DeviceEngineMode::BuiltIn {
-                        ui.label("Runtime:");
+                        field_label(ui, p, UiIcon::Cpu, "Runtime");
                         soft_badge(ui, p, "Managed 802.1Q Virtual Switch (0 MB, Instant)", p.accent);
                         ui.end_row();
                     } else if modal.kind.is_office_device() && modal.engine_mode == DeviceEngineMode::BuiltIn {
-                        ui.label("Runtime:");
+                        field_label(ui, p, UiIcon::Cpu, "Runtime");
                         soft_badge(ui, p, "Built-in Protocol Engine (0 MB, Instant)", p.accent);
                         ui.end_row();
                     } else if is_docker_mode {
-                        ui.label("Docker Image:");
+                        field_label(ui, p, UiIcon::Layers, "Docker Image");
                         ui.vertical(|ui| {
                             let def_prof = default_docker_profile_for(modal.kind);
                             let selected_is_default = def_prof
@@ -467,7 +482,7 @@ pub fn render_add_node_modal(
                         });
                         ui.end_row();
                     } else {
-                        ui.label("QEMU Disk Image:");
+                        field_label(ui, p, UiIcon::Save, "QEMU Disk Image");
                         ui.vertical(|ui| {
                             if matching_imgs.is_empty() {
                                 ui.label(
@@ -536,6 +551,7 @@ pub fn render_add_node_modal(
                                         *toast = Some(e);
                                     }
                                 }
+                                ui.end_row();
                                 let official_dls: &[(&str, &str)] = match modal.kind {
                                     NodeKind::Router => &[
                                         ("CHR…", "https://mikrotik.com/download"),
@@ -567,6 +583,9 @@ pub fn render_add_node_modal(
                                     NodeKind::Pc => &[("Kali Linux…", "https://www.kali.org/get-kali/#kali-virtual-machines")],
                                     _ => &[],
                                 };
+                                if !official_dls.is_empty() {
+                                    ui.label(RichText::new("Get an image:").size(11.0).color(p.fg_dim));
+                                }
                                 for (lbl, url) in official_dls {
                                     if subtle_button(ui, p, lbl, false)
                                         .on_hover_text(format!("Open official download page: {url}"))
@@ -578,7 +597,7 @@ pub fn render_add_node_modal(
                                 }
                             });
                             ui.label(
-                                RichText::new("Installing from an .iso? Create a Blank .qcow2 in Images → VM Disks, select it above, then attach the .iso in QEMU Hardware below.")
+                                RichText::new("Installing from an .iso? Create a Blank .qcow2 in Images → VM Disks, select it above, then attach the .iso under QEMU HARDWARE below.")
                                     .size(10.5)
                                     .color(p.fg_dim),
                             );
@@ -608,33 +627,40 @@ pub fn render_add_node_modal(
                     }
                 }
 
-                ui.label("Quantity:");
+            });
+
+            section_heading(ui, p, "DEPLOYMENT");
+            egui::Grid::new("add_node_deploy_grid").num_columns(2).min_col_width(120.0).spacing([14.0, 9.0]).show(ui, |ui| {
+                field_label(ui, p, UiIcon::Grid, "Quantity");
                 ui.add(egui::DragValue::new(&mut modal.count).range(1..=10));
                 ui.end_row();
 
-                ui.label("Name:");
+                field_label(ui, p, UiIcon::Edit, "Name");
                 ui.add(
                     egui::TextEdit::singleline(&mut modal.name_prefix)
                         .hint_text(format!("Auto ({}1, {}2…)", modal.kind.short_prefix(), modal.kind.short_prefix()))
-                        .desired_width(290.0),
+                        .desired_width(300.0),
                 );
                 ui.end_row();
+            });
 
-                ui.label("Ports:");
+            section_heading(ui, p, "RESOURCES");
+            ui.horizontal(|ui| {
+                field_label(ui, p, UiIcon::Cable, "Ports");
                 ui.add(egui::DragValue::new(&mut modal.ports).range(1..=16));
-                ui.end_row();
-
                 if !is_real_vm || !is_pure_fabric {
-                    ui.label("RAM (MB):");
-                    ui.add(egui::DragValue::new(&mut modal.ram_mb).range(0..=16384).speed(32));
-                    ui.end_row();
-
-                    ui.label("vCPUs:");
+                    ui.add_space(SP_M);
+                    field_label(ui, p, UiIcon::Gauge, "RAM");
+                    ui.add(egui::DragValue::new(&mut modal.ram_mb).range(0..=16384).speed(32).suffix(" MB"));
+                    ui.add_space(SP_M);
+                    field_label(ui, p, UiIcon::Cpu, "vCPUs");
                     ui.add(egui::DragValue::new(&mut modal.cpus).range(1..=8));
-                    ui.end_row();
                 }
+            });
 
-                if is_real_vm && !is_pure_fabric && !is_docker_mode {
+            if is_real_vm && !is_pure_fabric && !is_docker_mode {
+                let summary = if modal.qemu_iso_path.trim().is_empty() { "Advanced" } else { "ISO attached" };
+                collapsible_section(ui, p, "QEMU HARDWARE", summary, false, |ui| {
                     let mut hw = QemuHwEditFields {
                         nic_model: &mut modal.qemu_nic_model,
                         machine: &mut modal.qemu_machine,
@@ -648,19 +674,24 @@ pub fn render_add_node_modal(
                         cpus: &mut modal.cpus,
                         ports: &mut modal.ports,
                     };
-                    render_qemu_hw_profile_rows(
-                        ui,
-                        p,
-                        "add_node",
-                        &mut hw,
-                        file_picker,
-                        FilePickerContext::AddNodeIso,
-                        toast,
-                    );
-                }
+                    egui::Grid::new("add_node_hw_grid").num_columns(2).min_col_width(120.0).spacing([14.0, 9.0]).show(ui, |ui| {
+                        render_qemu_hw_profile_rows(
+                            ui,
+                            p,
+                            "add_node",
+                            &mut hw,
+                            file_picker,
+                            FilePickerContext::AddNodeIso,
+                            toast,
+                        );
+                    });
+                });
+            }
             });
 
-            ui.add_space(12.0);
+            ui.add_space(SP_S);
+            ui.separator();
+            ui.add_space(SP_S);
             let can_add = if !is_real_vm || is_pure_fabric {
                 true
             } else if is_docker_mode {
@@ -668,8 +699,28 @@ pub fn render_add_node_modal(
             } else {
                 modal.selected_image_path.is_some()
             };
+            let engine_tag = if !is_real_vm {
+                "Simulation"
+            } else if is_pure_fabric {
+                "Built-in"
+            } else if is_docker_mode {
+                "Docker"
+            } else {
+                "QEMU VM"
+            };
             ui.horizontal(|ui| {
-                if ui.add_enabled(can_add, egui::Button::new(RichText::new("+ Add to Canvas").color(p.primary_fg).strong()).fill(p.primary).corner_radius(CornerRadius::same(7))).clicked() {
+                if can_add {
+                    ui.label(
+                        RichText::new(format!("{} × {} · {engine_tag}", modal.count, modal.kind.label()))
+                            .size(11.5)
+                            .color(p.fg_dim),
+                    );
+                } else {
+                    ui.label(RichText::new("Select a disk image to continue").size(11.5).color(p.readable_accent(p.warn)));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let add_label = if modal.count > 1 { format!("Add {} to Canvas", modal.count) } else { "Add to Canvas".to_string() };
+                if ui.add_enabled(can_add, egui::Button::new(RichText::new(add_label).color(p.primary_fg).strong()).fill(p.primary).corner_radius(CornerRadius::same(7))).clicked() {
                     let base_x = 140.0 + ((lab.nodes.len() % 4) as f32) * 220.0;
                     let base_y = 110.0 + ((lab.nodes.len() / 4) as f32) * 145.0;
                     let chosen_img = modal.selected_image_path.as_ref().and_then(|pstr| {
@@ -736,6 +787,7 @@ pub fn render_add_node_modal(
                 if ui.button("Cancel").clicked() {
                     modal.open = false;
                 }
+                });
             });
         });
     if !is_open {
@@ -1306,27 +1358,33 @@ fn render_qemu_hw_profile_rows(
     iso_picker_ctx: FilePickerContext,
     toast: &mut Option<String>,
 ) {
-    ui.label("HW Preset:");
-    ui.horizontal_wrapped(|ui| {
-        for preset in QemuHardwarePreset::ALL {
-            let spec = preset.spec();
-            if subtle_button(ui, p, spec.short_label, false).clicked() {
-                *hw.nic_model = Some(spec.nic_model.to_string());
-                *hw.disk_if = Some(spec.disk_if.to_string());
-                *hw.machine = spec.machine.map(ToString::to_string);
-                *hw.cpu_model = spec.cpu_model.map(ToString::to_string);
-                *hw.display = spec.display.map(ToString::to_string);
-                *hw.mgmt_mode = spec.mgmt_mode;
-                *hw.ram_mb = spec.ram_mb;
-                *hw.cpus = spec.cpus;
-                *hw.ports = spec.ports.max(*hw.ports);
-                *toast = Some(format!("Applied {} QEMU hardware preset", spec.short_label));
-            }
+    field_label(ui, p, UiIcon::Sliders, "HW Preset");
+    // Fixed rows of four instead of a wrapping row: a wrapped row inside a grid cell does not
+    // report its real height, so the second line used to overlap the next row.
+    ui.vertical(|ui| {
+        for row in QemuHardwarePreset::ALL.chunks(4) {
+            ui.horizontal(|ui| {
+                for preset in row {
+                    let spec = preset.spec();
+                    if subtle_button(ui, p, spec.short_label, false).clicked() {
+                        *hw.nic_model = Some(spec.nic_model.to_string());
+                        *hw.disk_if = Some(spec.disk_if.to_string());
+                        *hw.machine = spec.machine.map(ToString::to_string);
+                        *hw.cpu_model = spec.cpu_model.map(ToString::to_string);
+                        *hw.display = spec.display.map(ToString::to_string);
+                        *hw.mgmt_mode = spec.mgmt_mode;
+                        *hw.ram_mb = spec.ram_mb;
+                        *hw.cpus = spec.cpus;
+                        *hw.ports = spec.ports.max(*hw.ports);
+                        *toast = Some(format!("Applied {} QEMU hardware preset", spec.short_label));
+                    }
+                }
+            });
         }
     });
     ui.end_row();
 
-    ui.label("NIC Mapping:");
+    field_label(ui, p, UiIcon::Route, "NIC Mapping");
     egui::ComboBox::from_id_salt(format!("{id_prefix}_qemu_mgmt"))
         .selected_text(hw.mgmt_mode.label())
         .width(270.0)
@@ -1341,7 +1399,7 @@ fn render_qemu_hw_profile_rows(
         });
     ui.end_row();
 
-    ui.label("NIC Driver:");
+    field_label(ui, p, UiIcon::Cable, "NIC Driver");
     let nic_lbl = match hw.nic_model.as_deref() {
         Some("virtio-net-pci") => "virtio-net-pci (Fast)",
         Some("e1000") => "e1000 (Intel GbE)",
@@ -1361,7 +1419,7 @@ fn render_qemu_hw_profile_rows(
         });
     ui.end_row();
 
-    ui.label("Disk Bus:");
+    field_label(ui, p, UiIcon::Save, "Disk Bus");
     let disk_lbl = match hw.disk_if.as_deref() {
         Some("virtio") => "virtio (Fast Paravirt)",
         Some("ide") => "ide (Legacy / vEOS)",
@@ -1381,7 +1439,7 @@ fn render_qemu_hw_profile_rows(
         });
     ui.end_row();
 
-    ui.label("Chipset / PCI:");
+    field_label(ui, p, UiIcon::Cpu, "Chipset / PCI");
     let mach_lbl = match hw.machine.as_deref() {
         Some("pc") => "pc (i440FX Legacy)",
         Some("q35") => "q35 (PCIe, up to 16 NICs)",
@@ -1397,7 +1455,7 @@ fn render_qemu_hw_profile_rows(
         });
     ui.end_row();
 
-    ui.label("CPU Model:");
+    field_label(ui, p, UiIcon::Gauge, "CPU Model");
     let cpu_lbl = match hw.cpu_model.as_deref() {
         Some("host") => "host (Passthrough / KVM)",
         Some("qemu64") => "qemu64 (Compatible)",
@@ -1419,7 +1477,7 @@ fn render_qemu_hw_profile_rows(
         });
     ui.end_row();
 
-    ui.label("Display / Console:");
+    field_label(ui, p, UiIcon::Monitor, "Display / Console");
     let disp_lbl = match hw.display.as_deref() {
         Some("serial") => "Serial Only (Headless)",
         Some("vnc-virtio") => "VNC VirtIO VGA (GUI)",
@@ -1437,7 +1495,7 @@ fn render_qemu_hw_profile_rows(
         });
     ui.end_row();
 
-    ui.label("Boot ISO:");
+    field_label(ui, p, UiIcon::FileText, "Boot ISO");
     ui.horizontal(|ui| {
         ui.add(
             egui::TextEdit::singleline(hw.iso_path)
@@ -1455,7 +1513,7 @@ fn render_qemu_hw_profile_rows(
     });
     ui.end_row();
 
-    ui.label("Extra QEMU Args:");
+    field_label(ui, p, UiIcon::Terminal, "Extra QEMU Args");
     ui.add(
         egui::TextEdit::singleline(hw.extra_args)
             .font(egui::TextStyle::Monospace)
@@ -1463,4 +1521,54 @@ fn render_qemu_hw_profile_rows(
             .desired_width(270.0),
     );
     ui.end_row();
+}
+
+#[cfg(test)]
+mod add_device_dialog_tests {
+    use super::*;
+    use crate::ui::test_support::run_frames;
+
+    #[test]
+    fn add_device_dialog_fits_the_window_for_every_device_type_and_engine() {
+        let p = ThemePalette::for_mode(ThemeMode::Night);
+        let mut qemu = QemuRuntimeManager::new();
+        let mut docker = DockerRuntimeManager::new(std::env::temp_dir().join("labing-add-dialog-test"));
+        let mut picker = AsyncFilePicker::default();
+        let kinds = [
+            NodeKind::Router,
+            NodeKind::Switch,
+            NodeKind::Hub,
+            NodeKind::Server,
+            NodeKind::Pc,
+            NodeKind::Printer,
+            NodeKind::Olt,
+            NodeKind::Proxmox,
+            NodeKind::WifiAp,
+        ];
+        for mode in [LabMode::Simulation, LabMode::RealQemu] {
+            let mut lab = Lab::empty("a".into(), "Add".into(), String::new());
+            lab.mode = mode;
+            for kind in kinds {
+                for engine in [DeviceEngineMode::BuiltIn, DeviceEngineMode::Docker, DeviceEngineMode::RealQemu] {
+                    for (w, h) in [(1280.0, 420.0), (1280.0, 720.0), (1920.0, 1080.0)] {
+                        let mut modal = AddNodeModalState::default();
+                        modal.open = true;
+                        modal.kind = kind;
+                        modal.engine_mode = engine;
+                        modal.count = 3;
+                        let mut toast = None;
+                        let used = run_frames(w, h, 3, |ctx| {
+                            render_add_node_modal(ctx, &p, &mut lab, &mut qemu, &mut docker, &mut modal, &mut picker, &mut toast);
+                        });
+                        assert!(modal.open, "{kind:?}/{engine:?} must stay open");
+                        assert!(
+                            used.height() <= h + 1.0,
+                            "Add Device dialog is {}px tall for {kind:?}/{engine:?} in a {h}px window",
+                            used.height()
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
