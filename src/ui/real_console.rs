@@ -545,6 +545,11 @@ pub fn render_real_console_window(
             } else {
                 status_dot_pill(ui, p, "Connecting…", p.warn, true);
             }
+            if running && !is_docker {
+                if let Some(gs) = qemu.guest_status(active_id) {
+                    crate::ui::ui_kit::guest_readiness_pill(ui, p, &gs);
+                }
+            }
 
             if running {
                 if subtle_button(ui, p, "Enter", false).on_hover_text("Send a bare Enter/CR to wake login prompt").clicked() {

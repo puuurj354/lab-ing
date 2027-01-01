@@ -10,7 +10,7 @@ use crate::infra::docker_engine::DockerRuntimeManager;
 use crate::domain::model::*;
 use crate::infra::pcap_capture::CaptureTarget;
 use crate::infra::qemu_engine::{
-    compute_guest_port_mapping, is_proxmox_node, node_has_host_port_forwards, QemuRuntimeManager,
+    compute_guest_port_mapping, GuestReadiness, is_proxmox_node, node_has_host_port_forwards, QemuRuntimeManager,
 };
 use crate::ui::theme::{soft_badge, ThemePalette};
 use crate::ui::ui_kit::{
@@ -222,7 +222,22 @@ fn render_node_header(
     });
 
     if engine == NodeEngine::RealQemu && running {
-        ui.label(RichText::new("QEMU is active. Guest readiness is not verified.").size(11.5).color(p.fg_muted));
+        if let Some(gs) = c.qemu.guest_status(nid) {
+            ui.add_space(SP_XS);
+            ui.horizontal_wrapped(|ui| {
+                crate::ui::ui_kit::guest_readiness_pill(ui, p, &gs);
+                if let (GuestReadiness::Ready, Some(sig), Some(after)) = (gs.state, gs.signal, gs.ready_after) {
+                    ui.label(RichText::new(format!("{sig} after {}s", after.as_secs())).size(11.0).color(p.fg_dim));
+                }
+            });
+            if gs.state == GuestReadiness::Unverified {
+                ui.label(
+                    RichText::new("No prompt was recognized on the serial console. The guest may still be usable.")
+                        .size(11.0)
+                        .color(p.fg_dim),
+                );
+            }
+        }
     }
 
     if engine.has_power() {

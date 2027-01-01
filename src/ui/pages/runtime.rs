@@ -274,7 +274,7 @@ pub fn render_runtime_page(
             ui,
             p,
             "Fleet Controls & Admission Policy",
-            Some("Boot order checks QEMU execution state (not guest OS readiness). VMs are admitted only when RAM fits in free host memory."),
+            Some("Boot order waits for the dependency's QEMU process by default; enable guest readiness to wait for its login prompt instead. VMs are admitted only when RAM fits in free host memory."),
             |_| {},
             |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -383,6 +383,12 @@ pub fn render_runtime_page(
                     ui.label(RichText::new("Boot delay").size(12.0).color(p.fg_muted));
                     ui.add(egui::DragValue::new(&mut qemu.boot_delay).range(1..=60).suffix(" s"));
                     ui.add_space(SP_S);
+                    ui.checkbox(&mut qemu.wait_for_guest_ready, "Wait for guest ready")
+                        .on_hover_text(
+                            "Start VMs that depend on another VM (Boot after) only once its serial console shows a login or shell prompt. \
+                             Guests without a recognizable prompt are treated as ready after the timeout.",
+                        );
+                    ui.add_space(SP_S);
                     ui.label(RichText::new("Shutdown timeout").size(12.0).color(p.fg_muted));
                     ui.add(
                         egui::DragValue::new(&mut qemu.shutdown_seconds)
@@ -456,7 +462,11 @@ pub fn render_runtime_page(
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(name).size(14.0).strong().color(p.fg));
                         let (status_lbl, status_col, lit) = match &info {
-                            Some(v) if v.state == "running" => ("QEMU RUNNING", p.accent, true),
+                            Some(v) if v.state == "running" => match qemu.guest_status(id).map(|g| g.state) {
+                                Some(crate::infra::qemu_engine::GuestReadiness::Booting) => ("BOOTING", p.warn, true),
+                                Some(crate::infra::qemu_engine::GuestReadiness::Ready) => ("READY", p.accent, true),
+                                _ => ("QEMU RUNNING", p.accent, true),
+                            },
                             Some(v) if v.state == "paused" => ("PAUSED", p.warn, true),
                             Some(v) if v.state == "Stopping" => ("STOPPING", p.warn, true),
                             Some(v) if v.state == "Shutdown timeout" => ("SHUTDOWN TIMEOUT", p.danger, true),

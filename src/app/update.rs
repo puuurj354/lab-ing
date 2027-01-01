@@ -467,6 +467,12 @@ impl eframe::App for LabingApp {
 
         let p = ThemePalette::for_mode(self.theme);
 
+        self.canvas_view.booting_nodes = if self.current_canvas_mode() == LabMode::RealQemu {
+            self.qemu.booting_node_ids()
+        } else {
+            Default::default()
+        };
+
         // Shell layout
         self.render_sidebar(ctx, &p);
         self.render_topbar(ctx, &p, now);

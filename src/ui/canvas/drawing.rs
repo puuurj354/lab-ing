@@ -285,7 +285,9 @@ pub(super) fn draw_node(
     );
 
     // Status LED dot
+    let booting = view.booting_nodes.contains(&node.id);
     let dot_col = match node.state {
+        NodeState::Running if booting => p.warn,
         NodeState::Running => p.accent,
         NodeState::Booting => p.warn,
         NodeState::Fault => p.danger,
@@ -348,6 +350,8 @@ pub(super) fn draw_node(
                 } else {
                     img.to_string()
                 }
+            } else if node.state == NodeState::Running && view.booting_nodes.contains(&node.id) {
+                format!("QEMU booting… · :{}", node.management_port())
             } else if node.state == NodeState::Running {
                 format!(
                     "QEMU {}M · :{}",

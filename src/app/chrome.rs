@@ -535,6 +535,7 @@ impl LabingApp {
             .collect();
         rows.sort_by_key(|n| super::palette::natural_name_key(&n.name));
 
+        let booting = self.qemu.booting_node_ids();
         let mut clicked: Option<u32> = None;
         egui::ScrollArea::vertical()
             .id_salt("labing_device_explorer")
@@ -559,6 +560,7 @@ impl LabingApp {
                         ui.painter().rect_filled(rect, CornerRadius::same(6), p.bg_hover);
                     }
                     let dot = match n.state {
+                        NodeState::Running if booting.contains(&n.id) => p.warn,
                         NodeState::Running => p.accent,
                         NodeState::Booting => p.warn,
                         NodeState::Fault => p.danger,

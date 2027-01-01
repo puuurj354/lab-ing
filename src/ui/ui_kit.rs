@@ -233,6 +233,16 @@ pub fn section_heading(ui: &mut egui::Ui, p: &ThemePalette, text: &str) {
     ui.add_space(SP_S - 2.0);
 }
 
+/// Guest readiness of a running VM: booting (amber), ready (green) or unverified (grey).
+pub fn guest_readiness_pill(ui: &mut egui::Ui, p: &ThemePalette, s: &crate::infra::qemu_engine::GuestStatus) {
+    use crate::infra::qemu_engine::GuestReadiness::*;
+    match s.state {
+        Booting => status_dot_pill(ui, p, &format!("Guest booting · {}s", s.uptime.as_secs()), p.warn, true),
+        Ready => status_dot_pill(ui, p, "Guest ready", p.accent, true),
+        Unverified => status_dot_pill(ui, p, "Guest unverified", p.fg_dim, false),
+    }
+}
+
 /// Section header that folds its body. The open/closed state is remembered per section title
 /// (shared across devices), and `summary` stays visible on the right while folded.
 pub fn collapsible_section(
