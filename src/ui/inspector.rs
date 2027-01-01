@@ -14,7 +14,7 @@ use crate::infra::qemu_engine::{
 };
 use crate::ui::theme::{soft_badge, ThemePalette};
 use crate::ui::ui_kit::{
-    action_button, caption, copy_chip, icon_action_button, kv_grid, kv_row, section_heading,
+    action_button, caption, collapsible_section, copy_chip, icon_action_button, kv_grid, kv_row, section_heading,
     status_dot_pill, BtnKind, UiIcon, SP_M, SP_S, SP_XS,
 };
 use egui::{Color32, CornerRadius, Margin, RichText, Sense, Stroke, Vec2};
@@ -154,6 +154,17 @@ pub fn render_inspector_panel(
             });
             ui.add_space(SP_XS);
 
+            let single_node = if c.selected_nodes.len() > 1 {
+                None
+            } else {
+                c.selected_node.and_then(|id| c.lab.node(id))
+            };
+            if let Some(node) = single_node {
+                render_node_header(ui, p, c, node, actions);
+                ui.add_space(SP_XS);
+                ui.separator();
+            }
+
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
@@ -164,7 +175,7 @@ pub fn render_inspector_panel(
                         render_multi_select_inspector(ui, p, c, actions);
                     } else if let Some(node) = c.selected_node.and_then(|id| c.lab.node(id)) {
                         render_compact_ticket_banner(ui, p, c, actions);
-                        render_node_inspector(ui, p, c, node, actions);
+                        render_node_body(ui, p, c, node, actions);
                     } else if let Some(link) = c.selected_link.and_then(|id| c.lab.link(id)) {
                         render_compact_ticket_banner(ui, p, c, actions);
                         render_link_inspector(ui, p, c, link, actions);
@@ -179,7 +190,9 @@ pub fn render_inspector_panel(
 // Node
 // =============================================================================
 
-fn render_node_inspector(
+/// Pinned above the scrolling body: identity, state and the power controls stay reachable
+/// however far the sections below are scrolled.
+fn render_node_header(
     ui: &mut egui::Ui,
     p: &ThemePalette,
     c: &InspectorCtx,
@@ -191,7 +204,6 @@ fn render_node_inspector(
     let engine = NodeEngine::of(node, lab.mode);
     let running = node.state == NodeState::Running;
 
-    // ---- Header ----
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(Vec2::new(48.0, 34.0), Sense::hover());
         draw_device_symbol(ui.painter(), node.kind, r, p);
@@ -213,30 +225,8 @@ fn render_node_inspector(
         ui.label(RichText::new("QEMU is active. Guest readiness is not verified.").size(11.5).color(p.fg_muted));
     }
 
-    // ---- Floor placement selector ----
-    ui.add_space(SP_S);
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Floor:").size(11.5).color(p.fg_dim));
-        let f_cnt = lab.floor_count();
-        for fi in 0..f_cnt {
-            let active = node.floor == fi;
-            let lbl = format!("F{}", fi + 1);
-            if crate::ui::theme::subtle_button(ui, p, &lbl, active)
-                .on_hover_text(lab.floor_label(fi))
-                .clicked()
-                && !active
-            {
-                actions.push(CanvasAction::SetNodeFloor { node_id: nid, floor: fi });
-            }
-        }
-        if f_cnt < 8 && ui.small_button("+ Floor").on_hover_text("Add a new building floor").clicked() {
-            actions.push(CanvasAction::AddFloor);
-        }
-    });
-    ui.add_space(SP_M);
-
-    // ---- Primary actions ----
     if engine.has_power() {
+        ui.add_space(SP_S);
         ui.columns(2, |cols| {
             if running {
                 let vm = engine == NodeEngine::RealQemu;
@@ -259,98 +249,142 @@ fn render_node_inspector(
                 });
             }
         });
-        ui.add_space(SP_XS);
     }
+}
+
+/// Short "4 ports · 2 cabled" text shown on the folded NETWORK section.
+pub(crate) fn network_summary(lab: &Lab, node: &Node) -> String {
+    let cabled = node.interfaces.iter().filter(|i| lab.is_port_connected(node.id, &i.name)).count();
+    let ports = node.interfaces.len();
+    format!("{ports} port{} · {cabled} cabled", if ports == 1 { "" } else { "s" })
+}
+
+fn render_node_body(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    c: &InspectorCtx,
+    node: &Node,
+    actions: &mut Vec<CanvasAction>,
+) {
+    let lab = c.lab;
+    let nid = node.id;
+    let engine = NodeEngine::of(node, lab.mode);
+    let running = node.state == NodeState::Running;
+
+    // ---- Floor placement selector ----
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Floor:").size(11.5).color(p.fg_dim));
+        let f_cnt = lab.floor_count();
+        for fi in 0..f_cnt {
+            let active = node.floor == fi;
+            let lbl = format!("F{}", fi + 1);
+            if crate::ui::theme::subtle_button(ui, p, &lbl, active)
+                .on_hover_text(lab.floor_label(fi))
+                .clicked()
+                && !active
+            {
+                actions.push(CanvasAction::SetNodeFloor { node_id: nid, floor: fi });
+            }
+        }
+        if f_cnt < 8 && ui.small_button("+ Floor").on_hover_text("Add a new building floor").clicked() {
+            actions.push(CanvasAction::AddFloor);
+        }
+    });
+    ui.add_space(SP_S);
 
     render_open_actions(ui, p, node, engine, running, actions);
 
     // ---- Network ----
-    section_heading(ui, p, "NETWORK");
-    render_interfaces(ui, p, lab, node, actions);
-    let has_l3_meta = node.default_gateway.is_some()
-        || node.loopback_ip.is_some()
-        || node.ospf_enabled
-        || node.bgp_as.is_some()
-        || node.dhcp_server
-        || node.dns_enabled
-        || !node.firewall_rules.is_empty()
-        || node.firewall_default_drop;
-    if has_l3_meta {
-        ui.add_space(SP_S);
-        kv_grid(ui, &format!("insp_l3_{nid}"), |ui| {
-            if let Some(gw) = &node.default_gateway {
-                kv_row(ui, p, "Gateway", RichText::new(gw).monospace().color(p.fg));
-            }
-            if let Some(lo) = &node.loopback_ip {
-                kv_row(ui, p, "Loopback", RichText::new(lo).monospace().color(p.fg));
-            }
-            if node.ospf_enabled {
-                kv_row(
-                    ui,
-                    p,
-                    "OSPF",
-                    RichText::new(format!("Area {}", node.ospf_area)).monospace().color(p.readable_accent(p.violet)),
-                );
-            }
-            if let Some(asn) = node.bgp_as {
-                kv_row(
-                    ui,
-                    p,
-                    "BGP",
-                    RichText::new(format!("AS {asn} ({} nbrs)", node.bgp_neighbors.len()))
-                        .monospace()
-                        .color(p.readable_accent(p.violet)),
-                );
-            }
-            if node.dhcp_server {
-                kv_row(
-                    ui,
-                    p,
-                    "DHCP",
-                    RichText::new(format!("{} lease(s)", node.dhcp_leases.len()))
-                        .monospace()
-                        .color(p.readable_accent(p.info)),
-                );
-            }
-            if node.dns_enabled {
-                kv_row(
-                    ui,
-                    p,
-                    "DNS",
-                    RichText::new(format!("{} record(s)", node.dns_records.len()))
-                        .monospace()
-                        .color(p.readable_accent(p.info)),
-                );
-            }
-            if !node.firewall_rules.is_empty() || node.firewall_default_drop {
-                let pol = if node.firewall_default_drop { "drop" } else { "allow" };
-                kv_row(
-                    ui,
-                    p,
-                    "Firewall",
-                    RichText::new(format!("{} rule(s) ({pol})", node.firewall_rules.len()))
-                        .monospace()
-                        .color(p.readable_accent(p.warn)),
-                );
-            }
-        });
-    }
+    collapsible_section(ui, p, "NETWORK", &network_summary(lab, node), true, |ui| {
+        render_interfaces(ui, p, lab, node, actions);
+        let has_l3_meta = node.default_gateway.is_some()
+            || node.loopback_ip.is_some()
+            || node.ospf_enabled
+            || node.bgp_as.is_some()
+            || node.dhcp_server
+            || node.dns_enabled
+            || !node.firewall_rules.is_empty()
+            || node.firewall_default_drop;
+        if has_l3_meta {
+            ui.add_space(SP_S);
+            kv_grid(ui, &format!("insp_l3_{nid}"), |ui| {
+                if let Some(gw) = &node.default_gateway {
+                    kv_row(ui, p, "Gateway", RichText::new(gw).monospace().color(p.fg));
+                }
+                if let Some(lo) = &node.loopback_ip {
+                    kv_row(ui, p, "Loopback", RichText::new(lo).monospace().color(p.fg));
+                }
+                if node.ospf_enabled {
+                    kv_row(
+                        ui,
+                        p,
+                        "OSPF",
+                        RichText::new(format!("Area {}", node.ospf_area)).monospace().color(p.readable_accent(p.violet)),
+                    );
+                }
+                if let Some(asn) = node.bgp_as {
+                    kv_row(
+                        ui,
+                        p,
+                        "BGP",
+                        RichText::new(format!("AS {asn} ({} nbrs)", node.bgp_neighbors.len()))
+                            .monospace()
+                            .color(p.readable_accent(p.violet)),
+                    );
+                }
+                if node.dhcp_server {
+                    kv_row(
+                        ui,
+                        p,
+                        "DHCP",
+                        RichText::new(format!("{} lease(s)", node.dhcp_leases.len()))
+                            .monospace()
+                            .color(p.readable_accent(p.info)),
+                    );
+                }
+                if node.dns_enabled {
+                    kv_row(
+                        ui,
+                        p,
+                        "DNS",
+                        RichText::new(format!("{} record(s)", node.dns_records.len()))
+                            .monospace()
+                            .color(p.readable_accent(p.info)),
+                    );
+                }
+                if !node.firewall_rules.is_empty() || node.firewall_default_drop {
+                    let pol = if node.firewall_default_drop { "drop" } else { "allow" };
+                    kv_row(
+                        ui,
+                        p,
+                        "Firewall",
+                        RichText::new(format!("{} rule(s) ({pol})", node.firewall_rules.len()))
+                            .monospace()
+                            .color(p.readable_accent(p.warn)),
+                    );
+                }
+            });
+        }
+    });
 
     // ---- Runtime ----
     if node.kind != NodeKind::Hub && node.kind != NodeKind::Internet {
-        section_heading(ui, p, "RUNTIME");
-        render_runtime(ui, p, c, node, engine, running, actions);
+        collapsible_section(ui, p, "RUNTIME", node.state.label(), true, |ui| {
+            render_runtime(ui, p, c, node, engine, running, actions);
+        });
     }
 
     // ---- Live CAM / MAC Address Table for Managed Virtual Switch ----
     if engine == NodeEngine::VirtualFabric && node.kind == NodeKind::Switch {
-        section_heading(ui, p, "MAC ADDRESS TABLE (FDB)");
-        render_switch_mac_table(ui, p, c, nid, actions);
+        collapsible_section(ui, p, "MAC ADDRESS TABLE (FDB)", "", true, |ui| {
+            render_switch_mac_table(ui, p, c, nid, actions);
+        });
     }
 
     // ---- Tools ----
-    section_heading(ui, p, "TOOLS");
-    render_node_tools(ui, p, c, node, engine, actions);
+    collapsible_section(ui, p, "TOOLS", "", true, |ui| {
+        render_node_tools(ui, p, c, node, engine, actions);
+    });
 
     ui.add_space(SP_M);
     if icon_action_button(ui, p, UiIcon::Trash, "Delete Device", None, BtnKind::Danger, true).clicked() {
@@ -1692,5 +1726,74 @@ mod tests {
         let hub = Node::new(3, "HUB1".to_string(), NodeKind::Hub, 0.0, 0.0, 8);
         assert_eq!(NodeEngine::of(&hub, LabMode::RealQemu), NodeEngine::VirtualFabric);
         assert!(!NodeEngine::VirtualFabric.has_power());
+    }
+
+    use crate::ui::test_support::run_frames;
+
+
+    fn lab(mode: LabMode) -> (Lab, u32, u32, u32) {
+        let mut lab = Lab::empty("i".into(), "Inspector".into(), String::new());
+        lab.mode = mode;
+        let r1 = lab.add_node("R1".into(), NodeKind::Router, 0., 0., 4, 256, 1);
+        let r2 = lab.add_node("R2".into(), NodeKind::Router, 300., 0., 4, 256, 1);
+        let srv = lab.add_node("SRV1".into(), NodeKind::Server, 600., 0., 1, 128, 1);
+        lab.node_mut(srv).unwrap().docker_image = Some("labing/server:latest".into());
+        let a = lab.free_ports(r1)[0].clone();
+        let b = lab.free_ports(r2)[0].clone();
+        let link = lab.add_link(r1, a, r2, b).expect("link");
+        (lab, r1, srv, link)
+    }
+
+    #[test]
+    fn network_summary_counts_cabled_ports() {
+        let (lab, r1, _, _) = lab(LabMode::Simulation);
+        let n = lab.node(r1).unwrap();
+        assert_eq!(network_summary(&lab, n), "4 ports · 1 cabled");
+        let single = lab.node(3).unwrap();
+        assert_eq!(network_summary(&lab, single), "1 port · 0 cabled");
+    }
+
+    #[test]
+    fn inspector_renders_every_selection_kind_at_any_size() {
+        let p = ThemePalette::for_mode(ThemeMode::Night);
+        let qemu = QemuRuntimeManager::new();
+        let docker = DockerRuntimeManager::new(std::env::temp_dir().join("labing-inspector-test"));
+        let captures = HashSet::new();
+        let badges = HashMap::new();
+        for mode in [LabMode::Simulation, LabMode::RealQemu] {
+            let (lab, r1, srv, link) = lab(mode);
+            let none = HashSet::new();
+            let pair: HashSet<u32> = [r1, srv].into_iter().collect();
+            let cases: [(&str, Option<u32>, &HashSet<u32>, Option<u32>); 5] = [
+                ("lab summary", None, &none, None),
+                ("router", Some(r1), &none, None),
+                ("docker server", Some(srv), &none, None),
+                ("cable", None, &none, Some(link)),
+                ("multi-select", Some(r1), &pair, None),
+            ];
+            for (name, node, many, cable) in cases {
+                for (w, h) in [(720.0, 520.0), (1280.0, 800.0), (2560.0, 1440.0)] {
+                    for open_start in [true, false] {
+                        let mut open = open_start;
+                        let mut actions = Vec::new();
+                        let ictx = InspectorCtx {
+                            lab: &lab,
+                            qemu: &qemu,
+                            docker: &docker,
+                            active_captures: &captures,
+                            chaos_badges: &badges,
+                            ticket_checks: &[],
+                            selected_node: node,
+                            selected_nodes: many,
+                            selected_link: cable,
+                        };
+                        run_frames(w, h, 3, |ctx| {
+                            render_inspector_panel(ctx, &p, &ictx, &mut open, &mut actions);
+                        });
+                        assert_eq!(open, open_start, "{name} must not change visibility by itself ({mode:?} {w}x{h})");
+                    }
+                }
+            }
+        }
     }
 }
