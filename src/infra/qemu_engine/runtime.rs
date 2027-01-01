@@ -3,7 +3,7 @@
 #[allow(unused_imports)]
 use super::*;
 #[allow(unused_imports)]
-use crate::domain::model::{Lab, Node, NodeKind, PacketFrame, QemuMgmtNicMode};
+use crate::domain::model::{HardwareProfile, Lab, Node, NodeKind, PacketFrame, QemuMgmtNicMode};
 #[allow(unused_imports)]
 use crate::infra::pcap_capture::{
     wrap_ethernet_as_wifi_radiotap, CaptureEncapsulation, CaptureTarget, FabricCaptureSink, RawCapturedPacket,
@@ -86,6 +86,7 @@ pub struct LiveVmHandleInfo {
     pub accel: String,
     pub cmdline_preview: String,
     pub rss_mb: u32,
+    pub ram_mb: u32,
     pub started_at: Instant,
 }
 
@@ -138,28 +139,31 @@ impl SerialSession {
 }
 
 use super::qmp::{Action, Monitor};
-struct RunningVm {
-    monitor: Monitor,
-    shutdown: Option<Instant>,
-    status_at: Instant,
-    slot: u32,
-    child: Child,
-    info: LiveVmHandleInfo,
-    serial: SerialSession,
-    port_sockets_stop: Arc<AtomicBool>,
-    relay_handles: Vec<JoinHandle<()>>,
+pub(super) struct RunningVm {
+    pub(super) monitor: Monitor,
+    pub(super) shutdown: Option<Instant>,
+    pub(super) status_at: Instant,
+    pub(super) slot: u32,
+    pub(super) child: Child,
+    pub(super) info: LiveVmHandleInfo,
+    pub(super) serial: SerialSession,
+    pub(super) port_sockets_stop: Arc<AtomicBool>,
+    pub(super) relay_handles: Vec<JoinHandle<()>>,
 }
 
 pub struct QemuRuntimeManager {
     pub host: HostQemuInfo,
     pub active_account: String,
-    vms: HashMap<u32, RunningVm>,
+    pub(super) vms: HashMap<u32, RunningVm>,
+    pub profiles: Vec<HardwareProfile>,
+    pub memory_reserve_mb: u64,
+    pub(super) disk_jobs: HashSet<u32>,
     pub fabric: Arc<Mutex<FabricShared>>,
     pub events: VecDeque<String>,
     pub notice: Option<String>,
     pub shutdown_seconds: u64,
     pub boot_delay: u64,
-    queue: VecDeque<(String, u32)>,
+    pub(super) queue: VecDeque<(String, u32)>,
     next_boot: Instant,
     fabric_started_at: Instant,
     prev_link_counters: HashMap<u32, FabricLinkCounters>,
@@ -168,7 +172,7 @@ pub struct QemuRuntimeManager {
 
 impl QemuRuntimeManager {
     pub fn new() -> Self {
-        Self {
+        let mut me = Self {
             host: HostQemuInfo::detect(),
             active_account: "admin".to_string(),
             vms: HashMap::new(),
@@ -178,11 +182,16 @@ impl QemuRuntimeManager {
             shutdown_seconds: 45,
             boot_delay: 2,
             queue: VecDeque::new(),
+            profiles: Vec::new(),
+            memory_reserve_mb: 512,
+            disk_jobs: HashSet::new(),
             next_boot: Instant::now(),
             fabric_started_at: Instant::now(),
             prev_link_counters: HashMap::new(),
             last_telemetry_sample: Instant::now(),
-        }
+        };
+        me.reload_hardware_profiles();
+        me
     }
 
     pub fn set_active_account(&mut self, username: &str) {
@@ -212,52 +221,9 @@ impl QemuRuntimeManager {
         lab_id: &str,
         node: &Node,
     ) -> Result<DiscoveredImage, String> {
-        if self.is_running(node.id) {
-            return Err(format!(
-                "Stop '{}' first before saving its disk as a reusable base image.",
-                node.name
-            ));
-        }
-        let qemu_img_bin = self
-            .host
-            .qemu_img_bin
-            .clone()
-            .ok_or_else(|| "qemu-img was not found on this machine.".to_string())?;
-        let overlay = self.vm_lab_dir(lab_id).join(format!("node-{}.qcow2", node.id));
-        if !overlay.is_file() {
-            return Err(format!(
-                "No installed disk found for '{}' yet. Boot the VM and install the OS first.",
-                node.name
-            ));
-        }
-
-        let images_dir = self.host.data_dir.join("images");
-        fs::create_dir_all(&images_dir).map_err(|e| format!("Failed creating images directory: {e}"))?;
-        let base_stem = format!("{}-installed", sanitize_path_component(&node.name.to_ascii_lowercase()));
-        let mut target = images_dir.join(format!("{base_stem}.qcow2"));
-        let mut suffix = 2u32;
-        while target.exists() {
-            target = images_dir.join(format!("{base_stem}-{suffix}.qcow2"));
-            suffix += 1;
-        }
-
-        let out = Command::new(&qemu_img_bin)
-            .args([
-                "convert",
-                "-O",
-                "qcow2",
-                &overlay.to_string_lossy(),
-                &target.to_string_lossy(),
-            ])
-            .output()
-            .map_err(|e| format!("Failed running qemu-img convert: {e}"))?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let _ = fs::remove_file(&target);
-            return Err(format!("qemu-img convert failed: {err}"));
-        }
-
-        self.host.add_custom_image(&target.to_string_lossy(), node.kind)
+        let job = self.prepare_disk_export(lab_id, node)?;
+        let result = job.run();
+        self.finish_disk_export(&job, result)
     }
 
     pub fn fabric_started_at(&self) -> Instant {
@@ -815,7 +781,7 @@ impl QemuRuntimeManager {
         !self.queue.is_empty()
     }
     pub fn schedule(&mut self, lab: &Lab, n: &Node) {
-        if !self.queued(n.id) && !self.is_running(n.id) {
+        if !self.queued(n.id) && !self.is_running(n.id) && !self.disk_jobs.contains(&n.id) {
             self.queue.push_back((lab.id.clone(), n.id));
         }
     }
@@ -1066,6 +1032,14 @@ impl QemuRuntimeManager {
             node.ram_mb.max(128)
         };
         let cpus = node.cpus.max(1);
+        if self.disk_jobs.contains(&node.id) {
+            return Err(format!("'{}' has a disk operation in progress; wait for it to finish", node.name));
+        }
+        if let Some(available) = super::ops::host_memory_available_mb() {
+            let untouched: u64 =
+                self.vms.values().map(|v| u64::from(v.info.ram_mb.saturating_sub(v.info.rss_mb))).sum();
+            super::ops::admit_memory(u64::from(ram), available, untouched, self.memory_reserve_mb)?;
+        }
         if let Some(iso) = node.qemu_iso_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             if !Path::new(iso).is_file() {
                 return Err(format!("Configured Boot ISO not found: {iso}"));
@@ -1242,6 +1216,7 @@ impl QemuRuntimeManager {
             accel: accel.to_uppercase(),
             cmdline_preview,
             rss_mb: 0,
+            ram_mb: ram,
             started_at: Instant::now(),
         };
 
@@ -1298,7 +1273,7 @@ impl QemuRuntimeManager {
         self.record(node_id, "Forced stop".into());
         "VM stopped".into()
     }
-    fn cleanup(&mut self, id: u32) {
+    pub(super) fn cleanup(&mut self, id: u32) {
         if let Some(vm) = self.vms.remove(&id) {
             vm.serial.stop();
             vm.port_sockets_stop.store(true, Ordering::Relaxed);
@@ -1319,6 +1294,9 @@ impl QemuRuntimeManager {
 
     pub fn wipe_node_disk(&mut self, lab_id: &str, node_id: u32) -> Result<String, String> {
         self.queue.retain(|(_, id)| *id != node_id);
+        if self.disk_jobs.contains(&node_id) {
+            return Err("A disk export is running; wait for it to finish".into());
+        }
         if self.vms.contains_key(&node_id) {
             self.stop_node(node_id, false);
             if self.is_running(node_id) {
@@ -1392,7 +1370,8 @@ impl QemuRuntimeManager {
 
 impl Drop for QemuRuntimeManager {
     fn drop(&mut self) {
-        self.stop_all();
+        // Closing the app must not corrupt guest disks; the wait is bounded and only applies when VMs are running.
+        self.shutdown_graceful_blocking(Duration::from_secs(8));
     }
 }
 

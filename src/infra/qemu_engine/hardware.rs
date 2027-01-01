@@ -444,6 +444,7 @@ pub fn build_qemu_storage_cpu_display_args(
 /// Builds the `-machine` string and ordered `-netdev`/`-device` arguments for a QEMU VM.
 /// Honors `node.effective_qemu_mgmt_mode()` (`Trailing` zero-shift, `Leading` mgmt-first, or `Disabled` air-gapped).
 /// Returns `(machine_arg, net_args, needs_udp_relay_per_port)`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn build_qemu_network_and_machine_args(
     lab: &Lab,
     node: &Node,

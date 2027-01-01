@@ -598,6 +598,8 @@ impl LabingApp {
 
     pub(super) fn sign_out(&mut self) {
         self.persist_active_workspace();
+        // Give guests time to flush disks before the runtime is torn down for another account.
+        self.qemu.shutdown_graceful_blocking(std::time::Duration::from_secs(8));
         self.reset_lab_runtime_state(true);
         self.auth_theme_applied = false;
         if let Err(err) = self.account_store.set_signed_out() {

@@ -318,7 +318,10 @@ impl eframe::App for LabingApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
 
-        if self.qemu.running_count()>0 || self.qemu.has_queue(){ctx.request_repaint_after(std::time::Duration::from_millis(250));}
+        self.poll_clone_job();
+        if self.qemu.running_count() > 0 || self.qemu.has_queue() || self.runtime_page.clone_active() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
         // Periodic live simulation tick
         if now - self.last_tick_time >= 0.45 {
             self.last_tick_time = now;

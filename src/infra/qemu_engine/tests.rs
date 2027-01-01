@@ -2,8 +2,9 @@
 
 #[allow(unused_imports)]
 use crate::domain::model::{
-    Lab, LabMode, LabOriginKind, Node, NodeKind, PacketFrame, QemuMgmtNicMode,
+    HardwareProfile, Lab, LabMode, LabOriginKind, Node, NodeKind, PacketFrame, QemuMgmtNicMode,
 };
+use super::ops::load_hardware_profiles;
 #[allow(unused_imports)]
 use crate::infra::pcap_capture::{
     wrap_ethernet_as_wifi_radiotap, CaptureEncapsulation, CaptureTarget, FabricCaptureSink,
@@ -996,4 +997,208 @@ fn boot_queue_rejects_cycles_and_deduplicates() {
     assert!(!q.has_queue());
     assert_eq!(q.events.len(), 2);
     assert!(q.events.iter().all(|e|e.contains("cyclic")));
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("labing-{tag}-{}-{:?}", std::process::id(), thread::current().id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn memory_admission_accounts_for_promised_guest_ram_and_host_reserve() {
+    use super::ops::admit_memory;
+    assert!(admit_memory(512, 2048, 0, 512).is_ok());
+    assert!(admit_memory(1536, 2048, 0, 512).is_ok(), "exactly the usable amount fits");
+    assert!(admit_memory(1537, 2048, 0, 512).is_err());
+    // A running 2 GiB guest that has touched only 256 MiB still holds 1792 MiB of future demand.
+    assert!(admit_memory(1024, 2048, 1792, 512).is_err());
+    assert!(admit_memory(1, 100, 0, 512).is_err(), "reserve larger than free memory never underflows");
+    let msg = admit_memory(4096, 1024, 0, 512).unwrap_err();
+    assert!(msg.contains("4096") && msg.contains("512"), "{msg}");
+}
+
+#[test]
+fn hardware_profiles_validate_persist_replace_and_reject_corrupt_entries() {
+    let dir = temp_dir("profiles");
+    let mut q = QemuRuntimeManager::new();
+    q.host.data_dir = dir.clone();
+    q.profiles.clear();
+
+    let mut node = Node::new(7, "r".into(), NodeKind::Router, 0., 0., 2);
+    node.ram_mb = 512;
+    node.cpus = 2;
+    node.qemu_nic_model = Some("e1000".into());
+    node.qemu_mgmt_mode = Some(QemuMgmtNicMode::Leading);
+    let profile = HardwareProfile::from_node("  Edge  ", &node);
+    assert_eq!(profile.name, "Edge");
+    q.save_hardware_profile(profile.clone()).unwrap();
+
+    // Same name in a different case replaces instead of duplicating.
+    let mut bigger = profile.clone();
+    bigger.name = "EDGE".into();
+    bigger.ram_mb = 1024;
+    q.save_hardware_profile(bigger).unwrap();
+    assert_eq!(q.profiles.len(), 1);
+
+    let loaded = load_hardware_profiles(&dir);
+    assert_eq!(loaded, q.profiles);
+    assert_eq!(loaded[0].ram_mb, 1024);
+
+    let mut target = Node::new(8, "other".into(), NodeKind::Router, 0., 0., 2);
+    loaded[0].apply_to(&mut target);
+    assert_eq!((target.ram_mb, target.cpus), (1024, 2));
+    assert_eq!(target.qemu_nic_model.as_deref(), Some("e1000"));
+    assert_eq!(target.effective_qemu_mgmt_mode(), QemuMgmtNicMode::Leading);
+    assert_eq!(target.name, "other", "identity must not be overwritten");
+
+    for bad in [
+        HardwareProfile { name: "".into(), ..profile.clone() },
+        HardwareProfile { name: "x".repeat(41), ..profile.clone() },
+        HardwareProfile { name: "a\nb".into(), ..profile.clone() },
+        HardwareProfile { ram_mb: 8, ..profile.clone() },
+        HardwareProfile { cpus: 0, ..profile.clone() },
+        HardwareProfile { cpus: 65, ..profile.clone() },
+    ] {
+        assert!(q.save_hardware_profile(bad).is_err());
+    }
+    assert_eq!(q.profiles.len(), 1, "rejected saves leave the library untouched");
+
+    // Hand-edited file with an invalid entry: the valid one survives, the invalid one is dropped.
+    let mut mixed = loaded.clone();
+    mixed.push(HardwareProfile { cpus: 0, ..profile });
+    fs::write(dir.join("hardware-profiles.yaml"), serde_yaml::to_string(&mixed).unwrap()).unwrap();
+    assert_eq!(load_hardware_profiles(&dir).len(), 1);
+    fs::write(dir.join("hardware-profiles.yaml"), "not: [valid").unwrap();
+    assert!(load_hardware_profiles(&dir).is_empty());
+
+    q.delete_hardware_profile("edge").unwrap();
+    assert!(q.delete_hardware_profile("edge").is_err());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn hardware_profile_library_is_capped() {
+    let dir = temp_dir("profile-cap");
+    let mut q = QemuRuntimeManager::new();
+    q.host.data_dir = dir.clone();
+    q.profiles.clear();
+    let node = Node::new(1, "r".into(), NodeKind::Router, 0., 0., 1);
+    for i in 0..super::ops::MAX_HARDWARE_PROFILES {
+        q.save_hardware_profile(HardwareProfile::from_node(&format!("p{i}"), &node)).unwrap();
+    }
+    assert!(q.save_hardware_profile(HardwareProfile::from_node("one-too-many", &node)).is_err());
+    assert!(q.save_hardware_profile(HardwareProfile::from_node("P0", &node)).is_ok(), "replacing is still allowed");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// Builds a manager backed by a disposable blank disk so lifecycle tests never touch user data.
+fn disposable_vm_manager(tag: &str, ids: &[u32]) -> (QemuRuntimeManager, Lab, PathBuf) {
+    let tmp = temp_dir(tag);
+    let mut q = QemuRuntimeManager::new();
+    q.host.data_dir = tmp.clone();
+    q.host.kvm_available = false;
+    let base = tmp.join("base.qcow2");
+    assert!(Command::new("qemu-img").args(["create", "-f", "qcow2"]).arg(&base).arg("32M").status().unwrap().success());
+    let mut lab = Lab::empty(tag.into(), tag.into(), String::new());
+    lab.mode = LabMode::RealQemu;
+    for &id in ids {
+        let mut n = Node::new(id, format!("r{id}"), NodeKind::Router, 0., 0., 1);
+        n.vm_image_path = Some(base.to_string_lossy().into_owned());
+        n.qemu_mgmt_mode = Some(QemuMgmtNicMode::Disabled);
+        n.ram_mb = 128;
+        lab.nodes.push(n);
+    }
+    (q, lab, tmp)
+}
+
+#[test]
+#[ignore = "requires qemu-system-x86_64 and qemu-img; uses disposable blank disks"]
+fn graceful_exit_is_bounded_resumes_paused_guests_and_falls_back_to_force() {
+    let (mut q, mut lab, tmp) = disposable_vm_manager("graceful-exit", &[1, 2]);
+    for n in lab.nodes.clone() {
+        q.start_node(&lab, &n).unwrap();
+    }
+    for _ in 0..100 {
+        thread::sleep(Duration::from_millis(60));
+        q.poll_processes(&mut lab);
+        if q.vm_info(1).is_some_and(|v| v.state == "running") {
+            break;
+        }
+    }
+    q.pause(1, true).unwrap();
+    thread::sleep(Duration::from_millis(500));
+    let started = Instant::now();
+    // A guest without an OS cannot honor ACPI powerdown, so this must end at the deadline, not hang.
+    q.shutdown_graceful_blocking(Duration::from_secs(2));
+    let took = started.elapsed();
+    assert!(took >= Duration::from_secs(2) && took < Duration::from_secs(6), "took {took:?}");
+    assert_eq!(q.running_count(), 0);
+    assert!(q.events.iter().any(|e| e.contains("forced off")), "{:?}", q.events);
+    fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+#[ignore = "requires qemu-system-x86_64 and qemu-img; uses disposable blank disks"]
+fn background_disk_export_reserves_the_disk_and_never_exposes_partial_images() {
+    let (mut q, lab, tmp) = disposable_vm_manager("export", &[1, 2]);
+    let (n1, n2) = (lab.nodes[0].clone(), lab.nodes[1].clone());
+    let vm_dir = q.vm_lab_dir(&lab.id);
+    fs::create_dir_all(&vm_dir).unwrap();
+    let base = tmp.join("base.qcow2");
+    for id in [1, 2] {
+        let overlay = vm_dir.join(format!("node-{id}.qcow2"));
+        assert!(Command::new("qemu-img")
+            .args(["create", "-f", "qcow2", "-F", "qcow2", "-b"])
+            .arg(&base)
+            .arg(&overlay)
+            .status()
+            .unwrap()
+            .success());
+    }
+    assert!(q.prepare_disk_export(&lab.id, &Node::new(9, "none".into(), NodeKind::Router, 0., 0., 1)).is_err());
+
+    let job = q.prepare_disk_export(&lab.id, &n1).unwrap();
+    assert!(q.disk_job_active(1));
+    assert!(q.prepare_disk_export(&lab.id, &n1).is_err(), "no second export of the same disk");
+    assert!(q.start_node(&lab, &n1).unwrap_err().contains("disk operation in progress"));
+    assert!(q.wipe_node_disk(&lab.id, 1).is_err());
+    assert!(q.disk_snapshot(&lab.id, 1, "List", "").is_err());
+    q.schedule(&lab, &n1);
+    assert!(!q.queued(1), "a busy disk is never queued");
+    let images = tmp.join("images");
+    assert!(
+        !fs::read_dir(&images).unwrap().flatten().any(|e| e.path().extension().is_some_and(|x| x == "qcow2")),
+        "reservation must not look like a finished image"
+    );
+
+    // A second export with the same display name gets its own file instead of racing for the same one.
+    let mut twin = n2.clone();
+    twin.name = n1.name.clone();
+    let job2 = q.prepare_disk_export(&lab.id, &twin).unwrap();
+    assert_ne!(job.run().unwrap(), job2.run().unwrap());
+    let img = q.finish_disk_export(&job, Ok(images.join("r1-installed.qcow2"))).unwrap();
+    assert!(img.path.is_file());
+    assert!(!q.disk_job_active(1));
+    assert!(q.disk_job_active(2));
+
+    // A failed export releases the reservation and leaves no partial file behind.
+    let err = q.finish_disk_export(&job2, Err("boom".into())).unwrap_err();
+    assert_eq!(err, "boom");
+    assert!(!q.disk_job_active(2));
+    assert!(!fs::read_dir(&images).unwrap().flatten().any(|e| e.path().extension().is_some_and(|x| x == "part")));
+    fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+#[ignore = "requires qemu-system-x86_64 and qemu-img; uses disposable blank disks"]
+fn start_is_refused_when_guest_ram_cannot_fit_on_the_host() {
+    let (mut q, mut lab, tmp) = disposable_vm_manager("admission", &[1]);
+    lab.nodes[0].ram_mb = u32::MAX;
+    let node = lab.nodes[0].clone();
+    let err = q.start_node(&lab, &node).unwrap_err();
+    assert!(err.contains("Not enough host memory"), "{err}");
+    assert!(!q.is_running(1));
+    fs::remove_dir_all(tmp).unwrap();
 }

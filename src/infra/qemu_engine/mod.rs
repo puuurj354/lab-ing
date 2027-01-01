@@ -13,4 +13,5 @@ mod tests;
 pub use fabric::*;
 pub use hardware::*;
 pub use images::*;
+pub use ops::{host_memory_available_mb, DiskExportJob};
 pub use runtime::*;

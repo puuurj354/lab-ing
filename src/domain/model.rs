@@ -1129,6 +1129,64 @@ impl ProxmoxNodeConfig {
     }
 }
 
+/// Reusable QEMU hardware preset that can be saved to the host library and applied to other VM nodes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HardwareProfile {
+    pub name: String,
+    pub ram_mb: u32,
+    pub cpus: u8,
+    pub nic_model: Option<String>,
+    pub machine: Option<String>,
+    pub cpu_model: Option<String>,
+    pub disk_if: Option<String>,
+    pub display: Option<String>,
+    pub mgmt_mode: Option<QemuMgmtNicMode>,
+}
+
+impl HardwareProfile {
+    pub const MAX_NAME_LEN: usize = 40;
+
+    pub fn from_node(name: &str, n: &Node) -> Self {
+        Self {
+            name: name.trim().to_string(),
+            ram_mb: n.ram_mb,
+            cpus: n.cpus,
+            nic_model: n.qemu_nic_model.clone(),
+            machine: n.qemu_machine.clone(),
+            cpu_model: n.qemu_cpu_model.clone(),
+            disk_if: n.qemu_disk_if.clone(),
+            display: n.qemu_display.clone(),
+            mgmt_mode: Some(n.effective_qemu_mgmt_mode()),
+        }
+    }
+
+    /// Copies only hardware fields; identity, links, images, and network configuration stay untouched.
+    pub fn apply_to(&self, n: &mut Node) {
+        n.ram_mb = self.ram_mb;
+        n.cpus = self.cpus;
+        n.qemu_nic_model = self.nic_model.clone();
+        n.qemu_machine = self.machine.clone();
+        n.qemu_cpu_model = self.cpu_model.clone();
+        n.qemu_disk_if = self.disk_if.clone();
+        n.qemu_display = self.display.clone();
+        n.qemu_mgmt_mode = self.mgmt_mode;
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let name = self.name.trim();
+        if name.is_empty() || name.chars().count() > Self::MAX_NAME_LEN || name.chars().any(char::is_control) {
+            return Err(format!("Profile name must be 1-{} printable characters", Self::MAX_NAME_LEN));
+        }
+        if !(64..=262_144).contains(&self.ram_mb) {
+            return Err("Profile RAM must be between 64 MiB and 256 GiB".into());
+        }
+        if !(1..=64).contains(&self.cpus) {
+            return Err("Profile CPU count must be between 1 and 64".into());
+        }
+        Ok(())
+    }
+}
+
 /// Controls where QEMU attaches the OOB management SLIRP NIC relative to Canvas data ports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QemuMgmtNicMode {
