@@ -279,6 +279,7 @@ pub fn render_profile_page(
 #[allow(clippy::too_many_arguments)]
 pub fn render_snapshots_page(
     ui: &mut egui::Ui,
+    blocker: Option<&str>,
     p: &ThemePalette,
     active_lab: Option<&mut Lab>,
     snapshots: &mut Vec<LabSnapshot>,
@@ -403,6 +404,14 @@ pub fn render_snapshots_page(
                         }
                     });
                     if let (Some(i), Some(lab)) = (restore_idx, active_lab) {
+                        if let Some(reason) = blocker {
+                            *toast = Some(reason.to_string());
+                            return;
+                        }
+                        if lab.id != snapshots[i].lab_state.id {
+                            *toast = Some("Open the original lab to restore this snapshot.".into());
+                            return;
+                        }
                         *lab = snapshots[i].lab_state.clone();
                         if lab.mode == LabMode::RealQemu {
                             lab.stop_all();

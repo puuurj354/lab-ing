@@ -380,332 +380,329 @@ pub fn render_topology_toolbar(
                     view.request_fit();
                 }
 
-                // 3. Analyze, Inspect & Run cluster (Right)
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-
-                    if lab.running {
-                        if danger_button(ui, p, "Stop Lab").clicked() {
-                            actions.push(CanvasAction::ToggleLabPower);
-                        }
-                    } else if primary_button(ui, p, "Start Lab").clicked() {
+                // Keep individual controls in the wrapping row, including at high UI zoom.
+                ui.separator();
+                if lab.running {
+                    if danger_button(ui, p, "Stop Lab").clicked() {
                         actions.push(CanvasAction::ToggleLabPower);
                     }
+                } else if primary_button(ui, p, "Start Lab").clicked() {
+                    actions.push(CanvasAction::ToggleLabPower);
+                }
 
-                    ui.separator();
+                ui.separator();
 
-                    if subtle_button(ui, p, "Inspector", *inspector_open)
-                        .on_hover_text("Show or hide the docked right-hand Inspector panel")
+                if subtle_button(ui, p, "Inspector", *inspector_open)
+                    .on_hover_text("Show or hide the docked right-hand Inspector panel")
+                    .clicked()
+                {
+                    *inspector_open = !*inspector_open;
+                }
+
+                if is_real_vm
+                    && subtle_button(ui, p, "Console Tabs", false)
+                        .on_hover_text(
+                            "Open or hide the Integrated Multi-Tab Console for QEMU VMs & Docker containers",
+                        )
+                        .clicked()
+                {
+                    actions.push(CanvasAction::ToggleRealConsoleDrawer);
+                }
+
+                if let Some(tkt) = &lab.ticket {
+                    let lbl = format!("Ticket: {}", tkt.ticket_id);
+                    if subtle_button(ui, p, &lbl, ticket_window_open)
+                        .on_hover_text("Show or hide the Floating Ticket Window (resizable & maximizable)")
                         .clicked()
                     {
-                        *inspector_open = !*inspector_open;
+                        actions.push(CanvasAction::ToggleTicketWindow);
                     }
-
-                    if is_real_vm
-                        && subtle_button(ui, p, "Console Tabs", false)
-                            .on_hover_text(
-                                "Open or hide the Integrated Multi-Tab Console for QEMU VMs & Docker containers",
-                            )
-                            .clicked()
+                } else if let Some(course) = &lab.course {
+                    let lbl = format!("Guide: {}", course.code);
+                    if subtle_button(ui, p, &lbl, ticket_window_open)
+                        .on_hover_text("Show or hide the Floating Blueprint Guide Window")
+                        .clicked()
                     {
-                        actions.push(CanvasAction::ToggleRealConsoleDrawer);
+                        actions.push(CanvasAction::ToggleTicketWindow);
                     }
+                }
 
-                    if let Some(tkt) = &lab.ticket {
-                        let lbl = format!("Ticket: {}", tkt.ticket_id);
-                        if subtle_button(ui, p, &lbl, ticket_window_open)
-                            .on_hover_text("Show or hide the Floating Ticket Window (resizable & maximizable)")
-                            .clicked()
-                        {
-                            actions.push(CanvasAction::ToggleTicketWindow);
-                        }
-                    } else if let Some(course) = &lab.course {
-                        let lbl = format!("Guide: {}", course.code);
-                        if subtle_button(ui, p, &lbl, ticket_window_open)
-                            .on_hover_text("Show or hide the Floating Blueprint Guide Window")
-                            .clicked()
-                        {
-                            actions.push(CanvasAction::ToggleTicketWindow);
-                        }
-                    }
-
-                    // GNS3-style Wireshark Live Capture menu (Cable Ethernet or WiFi AP 802.11)
-                    let ws_label = if active_captures.is_empty() {
-                        "Wireshark".to_string()
-                    } else {
-                        format!("Wireshark ({})", active_captures.len())
-                    };
-                    let ws_color = if !active_captures.is_empty() {
-                        p.readable_accent(p.accent)
-                    } else if wireshark_available {
-                        p.readable_accent(p.info)
-                    } else {
-                        p.fg_dim
-                    };
-                    ui.menu_button(
-                        egui::RichText::new(ws_label)
-                            .size(12.5)
-                            .strong()
-                            .color(ws_color),
-                        |ui| {
-                            ui.set_min_width(275.0);
-                            if !wireshark_available {
-                                ui.label(
-                                    egui::RichText::new(
-                                        "Wireshark binary not detected (install 'wireshark').",
-                                    )
-                                    .size(11.0)
-                                    .color(p.readable_accent(p.warn)),
-                                );
-                                ui.separator();
-                            }
-
+                // GNS3-style Wireshark Live Capture menu (Cable Ethernet or WiFi AP 802.11)
+                let ws_label = if active_captures.is_empty() {
+                    "Wireshark".to_string()
+                } else {
+                    format!("Wireshark ({})", active_captures.len())
+                };
+                let ws_color = if !active_captures.is_empty() {
+                    p.readable_accent(p.accent)
+                } else if wireshark_available {
+                    p.readable_accent(p.info)
+                } else {
+                    p.fg_dim
+                };
+                ui.menu_button(
+                    egui::RichText::new(ws_label)
+                        .size(12.5)
+                        .strong()
+                        .color(ws_color),
+                    |ui| {
+                        ui.set_min_width(275.0);
+                        if !wireshark_available {
                             ui.label(
-                                egui::RichText::new("CAPTURE ON CABLE (ETHERNET)")
-                                    .size(9.5)
-                                    .strong()
-                                    .color(p.fg_dim),
+                                egui::RichText::new(
+                                    "Wireshark binary not detected (install 'wireshark').",
+                                )
+                                .size(11.0)
+                                .color(p.readable_accent(p.warn)),
                             );
-                            if lab.links.is_empty() {
-                                ui.label(
-                                    egui::RichText::new(
-                                        "  (connect two devices with a cable first)",
-                                    )
-                                    .size(11.0)
-                                    .color(p.fg_dim),
-                                );
-                            } else {
-                                for l in &lab.links {
-                                    let a =
-                                        lab.node(l.a_node).map(|n| n.name.as_str()).unwrap_or("?");
-                                    let b =
-                                        lab.node(l.b_node).map(|n| n.name.as_str()).unwrap_or("?");
-                                    let cap_on =
-                                        active_captures.contains(&CaptureTarget::Cable(l.id));
-                                    let item_lbl = if cap_on {
-                                        format!("Stop: {}:{} <-> {}:{}", a, l.a_port, b, l.b_port)
-                                    } else {
-                                        format!("{}:{} <-> {}:{}", a, l.a_port, b, l.b_port)
-                                    };
-                                    if icon_menu_item(
-                                        ui,
-                                        p,
-                                        if cap_on { UiIcon::Capture } else { UiIcon::Cable },
-                                        if cap_on { p.danger } else { p.info },
-                                        &item_lbl,
-                                        cap_on,
-                                    ) {
-                                        actions.push(CanvasAction::ToggleWiresharkCable(l.id));
-                                        ui.close_menu();
-                                    }
-                                }
-                            }
-
-                            ui.add_space(4.0);
                             ui.separator();
-                            ui.label(
-                                egui::RichText::new("CAPTURE ON WIFI AP (802.11 RADIOTAP)")
-                                    .size(9.5)
-                                    .strong()
-                                    .color(p.fg_dim),
-                            );
-                            let wifi_aps: Vec<&Node> = lab
-                                .nodes
-                                .iter()
-                                .filter(|n| n.kind == NodeKind::WifiAp)
-                                .collect();
-                            if wifi_aps.is_empty() {
-                                ui.label(
-                                    egui::RichText::new(
-                                        "  (add a Wi-Fi Access Point to capture 802.11)",
-                                    )
-                                    .size(11.0)
-                                    .color(p.fg_dim),
-                                );
-                            } else {
-                                for ap in wifi_aps {
-                                    let ssid = ap.wifi_ssid.as_deref().unwrap_or("LabWiFi");
-                                    let cap_on =
-                                        active_captures.contains(&CaptureTarget::WifiAp(ap.id));
-                                    let item_lbl = if cap_on {
-                                        format!("Stop: {} ({ssid}, Ch {})", ap.name, ap.wifi_channel)
-                                    } else {
-                                        format!(
-                                            "{} ({ssid}, Ch {}) - 802.11",
-                                            ap.name, ap.wifi_channel
-                                        )
-                                    };
-                                    if icon_menu_item(
-                                        ui,
-                                        p,
-                                        UiIcon::Wifi,
-                                        if cap_on { p.danger } else { p.violet },
-                                        &item_lbl,
-                                        cap_on,
-                                    ) {
-                                        actions.push(CanvasAction::ToggleWiresharkWifi {
-                                            node_id: ap.id,
-                                            radiotap: true,
-                                        });
-                                        ui.close_menu();
-                                    }
-                                }
-                            }
+                        }
 
-                            if !active_captures.is_empty() {
-                                ui.add_space(4.0);
-                                ui.separator();
-                                if danger_button(ui, p, "Stop All Wireshark Captures").clicked() {
-                                    actions.push(CanvasAction::StopAllWireshark);
+                        ui.label(
+                            egui::RichText::new("CAPTURE ON CABLE (ETHERNET)")
+                                .size(9.5)
+                                .strong()
+                                .color(p.fg_dim),
+                        );
+                        if lab.links.is_empty() {
+                            ui.label(
+                                egui::RichText::new(
+                                    "  (connect two devices with a cable first)",
+                                )
+                                .size(11.0)
+                                .color(p.fg_dim),
+                            );
+                        } else {
+                            for l in &lab.links {
+                                let a =
+                                    lab.node(l.a_node).map(|n| n.name.as_str()).unwrap_or("?");
+                                let b =
+                                    lab.node(l.b_node).map(|n| n.name.as_str()).unwrap_or("?");
+                                let cap_on =
+                                    active_captures.contains(&CaptureTarget::Cable(l.id));
+                                let item_lbl = if cap_on {
+                                    format!("Stop: {}:{} <-> {}:{}", a, l.a_port, b, l.b_port)
+                                } else {
+                                    format!("{}:{} <-> {}:{}", a, l.a_port, b, l.b_port)
+                                };
+                                if icon_menu_item(
+                                    ui,
+                                    p,
+                                    if cap_on { UiIcon::Capture } else { UiIcon::Cable },
+                                    if cap_on { p.danger } else { p.info },
+                                    &item_lbl,
+                                    cap_on,
+                                ) {
+                                    actions.push(CanvasAction::ToggleWiresharkCable(l.id));
                                     ui.close_menu();
                                 }
                             }
-                        },
-                    );
+                        }
 
-                    ui.menu_button(
-                        egui::RichText::new("Tools")
-                            .size(12.5)
-                            .strong()
-                            .color(p.fg_muted),
-                        |ui| {
-                            ui.set_min_width(275.0);
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new("CAPTURE ON WIFI AP (802.11 RADIOTAP)")
+                                .size(9.5)
+                                .strong()
+                                .color(p.fg_dim),
+                        );
+                        let wifi_aps: Vec<&Node> = lab
+                            .nodes
+                            .iter()
+                            .filter(|n| n.kind == NodeKind::WifiAp)
+                            .collect();
+                        if wifi_aps.is_empty() {
                             ui.label(
-                                egui::RichText::new("NETWORK ENGINEERING")
-                                    .size(9.5)
-                                    .strong()
-                                    .color(p.fg_dim),
+                                egui::RichText::new(
+                                    "  (add a Wi-Fi Access Point to capture 802.11)",
+                                )
+                                .size(11.0)
+                                .color(p.fg_dim),
                             );
-                            ui.separator();
-                            if icon_menu_item(
-                                ui,
-                                p,
-                                UiIcon::Grid,
-                                p.info,
-                                "VLSM / Subnet Planner & IPAM",
-                                false,
-                            ) {
-                                actions.push(CanvasAction::OpenSubnetPlanner);
-                                ui.close_menu();
+                        } else {
+                            for ap in wifi_aps {
+                                let ssid = ap.wifi_ssid.as_deref().unwrap_or("LabWiFi");
+                                let cap_on =
+                                    active_captures.contains(&CaptureTarget::WifiAp(ap.id));
+                                let item_lbl = if cap_on {
+                                    format!("Stop: {} ({ssid}, Ch {})", ap.name, ap.wifi_channel)
+                                } else {
+                                    format!(
+                                        "{} ({ssid}, Ch {}) - 802.11",
+                                        ap.name, ap.wifi_channel
+                                    )
+                                };
+                                if icon_menu_item(
+                                    ui,
+                                    p,
+                                    UiIcon::Wifi,
+                                    if cap_on { p.danger } else { p.violet },
+                                    &item_lbl,
+                                    cap_on,
+                                ) {
+                                    actions.push(CanvasAction::ToggleWiresharkWifi {
+                                        node_id: ap.id,
+                                        radiotap: true,
+                                    });
+                                    ui.close_menu();
+                                }
                             }
-                            if icon_menu_item(
-                                ui,
-                                p,
-                                UiIcon::Shield,
-                                p.danger,
-                                "Packet Flow Debugger & Firewall ACL",
-                                false,
-                            ) {
-                                actions.push(CanvasAction::OpenPacketFlowDebugger {
-                                    src_node_id: None,
-                                    firewall_tab: false,
-                                });
-                                ui.close_menu();
-                            }
-                            if icon_menu_item(
-                                ui,
-                                p,
-                                UiIcon::Server,
-                                p.info,
-                                "DHCP Leases, Internal DNS & BGP",
-                                false,
-                            ) {
-                                actions.push(CanvasAction::OpenNetServices {
-                                    node_id: None,
-                                    tab: 0,
-                                });
-                                ui.close_menu();
-                            }
-                            if icon_menu_item(
-                                ui,
-                                p,
-                                UiIcon::Zap,
-                                p.warn,
-                                "Network Chaos & Failover Tester",
-                                false,
-                            ) {
-                                actions.push(CanvasAction::OpenChaosTester(None));
-                                ui.close_menu();
-                            }
-                            if icon_menu_item(
-                                ui,
-                                p,
-                                UiIcon::Gauge,
-                                p.accent,
-                                "Traffic Generator / iperf3 Benchmark",
-                                false,
-                            ) {
-                                actions.push(CanvasAction::OpenTrafficGen(None));
-                                ui.close_menu();
-                            }
-                            if icon_menu_item(
-                                ui,
-                                p,
-                                UiIcon::Download,
-                                p.info,
-                                "File Download Experiment (RF / Speed)",
-                                false,
-                            ) {
-                                actions.push(CanvasAction::OpenDownloadSim(None));
-                                ui.close_menu();
-                            }
-                            if icon_menu_item(
-                                ui,
-                                p,
-                                UiIcon::Radar,
-                                p.warn,
-                                "Nmap Security Scanner",
-                                false,
-                            ) {
-                                actions.push(CanvasAction::OpenNmap(None));
-                                ui.close_menu();
-                            }
-                            ui.add_space(4.0);
-                            ui.label(
-                                egui::RichText::new("PHYSICAL & WIRELESS")
-                                    .size(9.5)
-                                    .strong()
-                                    .color(p.fg_dim),
-                            );
-                            ui.separator();
-                            if icon_menu_item(
-                                ui,
-                                p,
-                                UiIcon::Wifi,
-                                p.violet,
-                                "RF Radio World (Wi-Fi & Antenna)",
-                                false,
-                            ) {
-                                actions.push(CanvasAction::OpenRfWorld);
-                                ui.close_menu();
-                            }
-                            if icon_menu_item(
-                                ui,
-                                p,
-                                UiIcon::Fiber,
-                                Color32::from_rgb(0xEA, 0xB3, 0x08),
-                                "FTTH / GPON Optical Lab & OTDR",
-                                false,
-                            ) {
-                                actions.push(CanvasAction::OpenPonOtdr(None));
-                                ui.close_menu();
-                            }
+                        }
+
+                        if !active_captures.is_empty() {
                             ui.add_space(4.0);
                             ui.separator();
-                            if icon_menu_item(
-                                ui,
-                                p,
-                                UiIcon::Save,
-                                p.primary,
-                                "Save Checkpoint Snapshot",
-                                false,
-                            ) {
-                                actions.push(CanvasAction::TakeSnapshot);
+                            if danger_button(ui, p, "Stop All Wireshark Captures").clicked() {
+                                actions.push(CanvasAction::StopAllWireshark);
                                 ui.close_menu();
                             }
-                        },
-                    );
-                });
+                        }
+                    },
+                );
+
+                ui.menu_button(
+                    egui::RichText::new("Tools")
+                        .size(12.5)
+                        .strong()
+                        .color(p.fg_muted),
+                    |ui| {
+                        ui.set_min_width(275.0);
+                        ui.label(
+                            egui::RichText::new("NETWORK ENGINEERING")
+                                .size(9.5)
+                                .strong()
+                                .color(p.fg_dim),
+                        );
+                        ui.separator();
+                        if icon_menu_item(
+                            ui,
+                            p,
+                            UiIcon::Grid,
+                            p.info,
+                            "VLSM / Subnet Planner & IPAM",
+                            false,
+                        ) {
+                            actions.push(CanvasAction::OpenSubnetPlanner);
+                            ui.close_menu();
+                        }
+                        if icon_menu_item(
+                            ui,
+                            p,
+                            UiIcon::Shield,
+                            p.danger,
+                            "Packet Flow Debugger & Firewall ACL",
+                            false,
+                        ) {
+                            actions.push(CanvasAction::OpenPacketFlowDebugger {
+                                src_node_id: None,
+                                firewall_tab: false,
+                            });
+                            ui.close_menu();
+                        }
+                        if icon_menu_item(
+                            ui,
+                            p,
+                            UiIcon::Server,
+                            p.info,
+                            "DHCP Leases, Internal DNS & BGP",
+                            false,
+                        ) {
+                            actions.push(CanvasAction::OpenNetServices {
+                                node_id: None,
+                                tab: 0,
+                            });
+                            ui.close_menu();
+                        }
+                        if icon_menu_item(
+                            ui,
+                            p,
+                            UiIcon::Zap,
+                            p.warn,
+                            "Network Chaos & Failover Tester",
+                            false,
+                        ) {
+                            actions.push(CanvasAction::OpenChaosTester(None));
+                            ui.close_menu();
+                        }
+                        if icon_menu_item(
+                            ui,
+                            p,
+                            UiIcon::Gauge,
+                            p.accent,
+                            "Traffic Generator / iperf3 Benchmark",
+                            false,
+                        ) {
+                            actions.push(CanvasAction::OpenTrafficGen(None));
+                            ui.close_menu();
+                        }
+                        if icon_menu_item(
+                            ui,
+                            p,
+                            UiIcon::Download,
+                            p.info,
+                            "File Download Experiment (RF / Speed)",
+                            false,
+                        ) {
+                            actions.push(CanvasAction::OpenDownloadSim(None));
+                            ui.close_menu();
+                        }
+                        if icon_menu_item(
+                            ui,
+                            p,
+                            UiIcon::Radar,
+                            p.warn,
+                            "Nmap Security Scanner",
+                            false,
+                        ) {
+                            actions.push(CanvasAction::OpenNmap(None));
+                            ui.close_menu();
+                        }
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new("PHYSICAL & WIRELESS")
+                                .size(9.5)
+                                .strong()
+                                .color(p.fg_dim),
+                        );
+                        ui.separator();
+                        if icon_menu_item(
+                            ui,
+                            p,
+                            UiIcon::Wifi,
+                            p.violet,
+                            "RF Radio World (Wi-Fi & Antenna)",
+                            false,
+                        ) {
+                            actions.push(CanvasAction::OpenRfWorld);
+                            ui.close_menu();
+                        }
+                        if icon_menu_item(
+                            ui,
+                            p,
+                            UiIcon::Fiber,
+                            Color32::from_rgb(0xEA, 0xB3, 0x08),
+                            "FTTH / GPON Optical Lab & OTDR",
+                            false,
+                        ) {
+                            actions.push(CanvasAction::OpenPonOtdr(None));
+                            ui.close_menu();
+                        }
+                        ui.add_space(4.0);
+                        ui.separator();
+                        if icon_menu_item(
+                            ui,
+                            p,
+                            UiIcon::Save,
+                            p.primary,
+                            "Save Checkpoint Snapshot",
+                            false,
+                        ) {
+                            actions.push(CanvasAction::TakeSnapshot);
+                            ui.close_menu();
+                        }
+                    },
+                );
             });
         });
 }

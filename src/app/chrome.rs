@@ -614,11 +614,15 @@ impl LabingApp {
 
                         if let Some(lab) = self.active_lab() {
                             ui.add_space(6.0);
-                            if lab.running {
+                            if is_real_vm && self.qemu.all_vms_shutting_down() {
+                                status_dot_pill(ui, p, "Stopping VMs", p.warn, true);
+                            } else if is_real_vm && self.qemu.has_queue() {
+                                status_dot_pill(ui, p, &format!("{} queued", self.qemu.queued_count()), p.info, true);
+                            } else if lab.running {
                                 status_dot_pill(
                                     ui,
                                     p,
-                                    &format!("Running · {}/{} up", lab.running_count(), lab.nodes.len()),
+                                    &format!("{} · {}/{}", if is_real_vm { "Active" } else { "Simulating" }, lab.running_count(), lab.nodes.len()),
                                     p.accent,
                                     true,
                                 );

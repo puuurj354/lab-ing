@@ -992,11 +992,30 @@ fn boot_queue_rejects_cycles_and_deduplicates() {
         n.boot_after = Some(3-id);
         lab.nodes.push(n);
     }
-    for n in &lab.nodes {q.schedule(&lab,n);q.schedule(&lab,n);}
+    for n in &lab.nodes {
+        assert!(q.schedule(&lab, n));
+        assert!(!q.schedule(&lab, n));
+    }
+    assert_eq!(q.queued_count(), 2);
     q.poll_processes(&mut lab);
     assert!(!q.has_queue());
     assert_eq!(q.events.len(), 2);
     assert!(q.events.iter().all(|e|e.contains("cyclic")));
+}
+
+#[test]
+fn boot_queue_counts_only_admitted_nodes_and_clears_on_shutdown() {
+    let mut q = QemuRuntimeManager::new();
+    let mut lab = Lab::empty("queue".into(), "Queue".into(), String::new());
+    let id = lab.add_node("R1".into(), NodeKind::Router, 0., 0., 1, 256, 1);
+    let node = lab.node(id).unwrap();
+    q.disk_jobs.insert(id);
+    assert!(!q.schedule(&lab, node));
+    assert_eq!(q.queued_count(), 0);
+    q.disk_jobs.remove(&id);
+    assert!(q.schedule(&lab, node));
+    q.shutdown_all();
+    assert!(!q.has_queue());
 }
 
 fn temp_dir(tag: &str) -> PathBuf {

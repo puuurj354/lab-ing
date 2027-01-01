@@ -767,13 +767,18 @@ impl QemuRuntimeManager {
     pub fn queued(&self, id: u32) -> bool {
         self.queue.iter().any(|(_, n)| *n == id)
     }
+    pub fn queued_count(&self) -> usize {
+        self.queue.len()
+    }
     pub fn has_queue(&self) -> bool {
         !self.queue.is_empty()
     }
-    pub fn schedule(&mut self, lab: &Lab, n: &Node) {
+    pub fn schedule(&mut self, lab: &Lab, n: &Node) -> bool {
         if !self.queued(n.id) && !self.is_running(n.id) && !self.disk_jobs.contains(&n.id) {
             self.queue.push_back((lab.id.clone(), n.id));
+            return true;
         }
+        false
     }
     pub fn cancel_queue(&mut self) {
         self.queue.clear();

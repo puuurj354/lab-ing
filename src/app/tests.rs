@@ -1,5 +1,31 @@
 //! Unit tests for mode switching, undo/redo history, and live runtime reconciliation.
 
+#[test]
+fn empty_simulation_stays_stopped_and_nonempty_simulation_starts_instantly() {
+    use super::*;
+    let mut lab = Lab::empty("sim".into(), "Simulation".into(), String::new());
+    lab.start_all();
+    assert!(!lab.running);
+    let id = lab.add_node("R1".into(), NodeKind::Router, 0., 0., 1, 256, 1);
+    lab.start_all();
+    assert!(lab.running);
+    assert_eq!(lab.running_count(), 1);
+    lab.delete_node(id);
+    assert!(!lab.running);
+}
+
+#[test]
+fn adding_a_vm_to_a_running_lab_does_not_fake_guest_startup() {
+    use super::*;
+    let mut lab = Lab::empty("vm".into(), "VM".into(), String::new());
+    lab.mode = LabMode::RealQemu;
+    lab.running = true;
+    let id = lab.add_node("R1".into(), NodeKind::Router, 0., 0., 1, 256, 1);
+    let node = lab.node(id).unwrap();
+    assert_eq!(node.state, NodeState::Stopped);
+    assert_eq!(node.mem_used_mb, 0);
+}
+
 #[cfg(test)]
 mod mode_switch_tests {
     use super::super::*;

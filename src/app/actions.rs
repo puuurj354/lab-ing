@@ -557,17 +557,7 @@ impl LabingApp {
                         }
                     } else if is_real {
                         if self.qemu.is_running(nid) {
-                            let msg = self.qemu.stop_node(nid, false);
-                            let any_vms = self.qemu.running_count() > 0;
-                            if let Some(lab) = self.active_lab_mut() {
-                                if let Some(n) = lab.node_mut(nid) {
-                                    n.state = NodeState::Stopped;
-                                    n.cpu_pct = 0.0;
-                                    n.mem_used_mb = 0;
-                                }
-                                lab.running = any_vms || lab.nodes.iter().any(|n| n.state == NodeState::Running);
-                            }
-                            self.set_toast(msg, now);
+                            self.request_force_off(nid);
                         } else if let Some(lab_snap) = self.active_lab().cloned() {
                             if let Some(node_snap) = lab_snap.node(nid).cloned() {
                                 match self.qemu.start_node(&lab_snap, &node_snap) {
@@ -747,7 +737,11 @@ impl LabingApp {
                             if let Some(n) = lab.node(nid) {
                                 let is_on = n.state == NodeState::Running;
                                 if is_on != power_on {
-                                    toggled.push(CanvasAction::NodePowerToggle(nid));
+                                    if !power_on && lab.mode == LabMode::RealQemu && QemuRuntimeManager::is_vm_node(n) {
+                                        toggled.push(CanvasAction::NodeGracefulShutdown(nid));
+                                    } else {
+                                        toggled.push(CanvasAction::NodePowerToggle(nid));
+                                    }
                                 }
                             }
                         }
@@ -758,7 +752,7 @@ impl LabingApp {
                         self.set_toast(
                             format!(
                                 "{} {cnt} selected device(s)",
-                                if power_on { "Powered ON" } else { "Powered OFF" }
+                                if power_on { "Powered ON" } else { "Requested power off for" }
                             ),
                             now,
                         );
@@ -1204,6 +1198,10 @@ impl LabingApp {
                     }
                 }
                 CanvasAction::ResetActiveTicket => {
+                    if let Some(reason) = self.lab_change_blocker() {
+                        self.set_toast(reason.to_string(), now);
+                        continue;
+                    }
                     let reset_meta = self.active_lab().and_then(|l| {
                         l.ticket
                             .as_ref()
@@ -1265,16 +1263,20 @@ impl LabingApp {
                     let Some(lab_snap) = self.active_lab().cloned() else {
                         continue;
                     };
+                    if !lab_snap.running && lab_snap.nodes.is_empty() {
+                        self.set_toast("Add a device before starting the lab.".into(), now);
+                        continue;
+                    }
                     if lab_snap.mode == LabMode::RealQemu {
                         if lab_snap.running {
                             self.docker.stop_all();
                             self.office_mgr.stop_all();
                             let msg = if self.qemu.all_vms_shutting_down() {
-                                self.qemu.stop_all();
-                                "Force-stopped remaining QEMU VMs, Docker containers & office devices"
+                                self.qemu.cancel_queue();
+                                "Shutdown pending. Use VM Runtime to confirm a forced stop."
                             } else if self.qemu.running_count() > 0 {
                                 self.qemu.shutdown_all();
-                                "Graceful VM shutdown requested (click Stop again to force off); Docker & office devices stopped"
+                                "Graceful VM shutdown requested; Docker & office devices stopped"
                             } else {
                                 self.qemu.cancel_queue();
                                 "Cancelled VM boot queue; Docker & office devices stopped"
@@ -1295,6 +1297,7 @@ impl LabingApp {
                             self.set_toast(msg.to_string(), now);
                         } else {
                             let mut started = 0usize;
+                            let mut skipped = 0usize;
                             let mut docker_started = 0usize;
                             let mut built_in_started = 0usize;
                             let mut first_err: Option<String> = None;
@@ -1347,11 +1350,15 @@ impl LabingApp {
                                     built_in_started += 1;
                                     continue;
                                 }
-                                self.qemu.schedule(&lab_snap, n);
-                                started += 1;
+                                if self.qemu.schedule(&lab_snap, n) {
+                                    started += 1;
+                                } else {
+                                    skipped += 1;
+                                }
                             }
+                            let vm_busy = self.qemu.has_queue() || self.qemu.running_count() > 0;
                             if let Some(lab) = self.active_lab_mut() {
-                                lab.running = started > 0 || docker_started > 0 || built_in_started > 0;
+                                lab.running = vm_busy || docker_started > 0 || built_in_started > 0;
                             }
                             if let Some(lab) = self.active_lab() {
                                 self.qemu.sync_fabric(lab);
@@ -1361,10 +1368,10 @@ impl LabingApp {
                                     format!("Queued {started} VM(s), {docker_started} Docker; error: {err}"),
                                     now,
                                 );
-                            } else if started > 0 || docker_started > 0 {
+                            } else if started + skipped + docker_started > 0 {
                                 self.set_toast(
                                     format!(
-                                        "Queued {started} QEMU VM(s); started {docker_started} Docker container(s)"
+                                        "Queued {started} QEMU VM(s), skipped {skipped}; started {docker_started} Docker container(s)"
                                     ),
                                     now,
                                 );
@@ -1383,7 +1390,7 @@ impl LabingApp {
                         } else {
                             lab.start_all();
                             self.workspace_dirty = true;
-                            self.set_toast("Lab started — all devices online".to_string(), now);
+                            self.set_toast("Simulation started".to_string(), now);
                         }
                     }
                 }
@@ -1687,5 +1694,4 @@ pub(crate) fn reconcile_real_lab_node_states(
         || !live_office.is_empty()
         || lab.nodes.iter().any(|n| n.state == NodeState::Running);
 }
-
 

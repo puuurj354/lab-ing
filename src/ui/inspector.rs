@@ -209,6 +209,10 @@ fn render_node_inspector(
         }
     });
 
+    if engine == NodeEngine::RealQemu && running {
+        ui.label(RichText::new("QEMU is active. Guest readiness is not verified.").size(11.5).color(p.fg_muted));
+    }
+
     // ---- Floor placement selector ----
     ui.add_space(SP_S);
     ui.horizontal_wrapped(|ui| {
@@ -235,8 +239,10 @@ fn render_node_inspector(
     if engine.has_power() {
         ui.columns(2, |cols| {
             if running {
-                if icon_action_button(&mut cols[0], p, UiIcon::Power, "Power Off", Some(p.danger), BtnKind::Danger, true).clicked() {
-                    actions.push(CanvasAction::NodePowerToggle(nid));
+                let vm = engine == NodeEngine::RealQemu;
+                let label = if vm { "Shut Down" } else { "Power Off" };
+                if icon_action_button(&mut cols[0], p, UiIcon::Power, label, Some(p.danger), BtnKind::Danger, true).clicked() {
+                    actions.push(if vm { CanvasAction::NodeGracefulShutdown(nid) } else { CanvasAction::NodePowerToggle(nid) });
                 }
                 let can_restart = matches!(engine, NodeEngine::Docker | NodeEngine::RealQemu | NodeEngine::Simulation);
                 cols[1].add_enabled_ui(can_restart, |ui| {

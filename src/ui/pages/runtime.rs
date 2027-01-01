@@ -32,6 +32,7 @@ pub struct RuntimePageState {
     snapshots: Vec<String>,
     confirm_snapshot_op: Option<(u32, String, String)>,
     confirm_force_stop_all: bool,
+    pub force_request: Option<u32>,
     profile_name: String,
     selected_profile: Option<String>,
     event_filter: String,
@@ -52,6 +53,7 @@ impl RuntimePageState {
         self.snapshots.clear();
         self.confirm_snapshot_op = None;
         self.confirm_force_stop_all = false;
+        self.force_request = None;
         self.event_filter.clear();
         self.message = None;
     }
@@ -217,6 +219,9 @@ pub fn render_runtime_page(
             .collect();
 
         let running_cnt = qemu.running_count();
+        if running_cnt == 0 {
+            state.confirm_force_stop_all = false;
+        }
         let rss_total: u64 = qemu
             .running_node_ids()
             .iter()
@@ -288,8 +293,7 @@ pub fn render_runtime_page(
                         let mut queued = 0usize;
                         for (id, _) in &vm_nodes {
                             if let Some(n) = snap.node(*id) {
-                                if !qemu.is_running(*id) && !qemu.queued(*id) && !qemu.disk_job_active(*id) {
-                                    qemu.schedule(&snap, n);
+                                if qemu.schedule(&snap, n) {
                                     queued += 1;
                                 }
                             }
@@ -351,6 +355,7 @@ pub fn render_runtime_page(
                         if action_button(ui, p, "Confirm Force Stop", BtnKind::Danger, false).clicked() {
                             qemu.stop_all();
                             for (id, _) in &vm_nodes {
+                                if qemu.is_running(*id) { continue; }
                                 if let Some(n) = lab.node_mut(*id) {
                                     n.state = NodeState::Stopped;
                                     n.cpu_pct = 0.0;
@@ -359,7 +364,11 @@ pub fn render_runtime_page(
                             }
                             lab.running = lab.nodes.iter().any(|n| n.state == NodeState::Running);
                             state.confirm_force_stop_all = false;
-                            let msg = "Force-stopped all QEMU VMs".to_string();
+                            let msg = if qemu.running_count() == 0 {
+                                "Force-stopped all QEMU VMs".to_string()
+                            } else {
+                                format!("Failed to stop {} VM(s)", qemu.running_count())
+                            };
                             state.message = Some((msg.clone(), p.warn));
                             *toast = Some(msg);
                         }
@@ -447,7 +456,7 @@ pub fn render_runtime_page(
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(name).size(14.0).strong().color(p.fg));
                         let (status_lbl, status_col, lit) = match &info {
-                            Some(v) if v.state == "running" => ("RUNNING", p.accent, true),
+                            Some(v) if v.state == "running" => ("QEMU RUNNING", p.accent, true),
                             Some(v) if v.state == "paused" => ("PAUSED", p.warn, true),
                             Some(v) if v.state == "Stopping" => ("STOPPING", p.warn, true),
                             Some(v) if v.state == "Shutdown timeout" => ("SHUTDOWN TIMEOUT", p.danger, true),
@@ -467,13 +476,7 @@ pub fn render_runtime_page(
                             if let Some(v) = &info {
                                 let paused = v.state == "paused";
                                 if action_button(ui, p, "Force Off", BtnKind::Danger, false).clicked() {
-                                    let msg = qemu.stop_node(id, false);
-                                    if let Some(nm) = lab.node_mut(id) {
-                                        nm.state = NodeState::Stopped;
-                                        nm.cpu_pct = 0.0;
-                                        nm.mem_used_mb = 0;
-                                    }
-                                    state.message = Some((format!("{name}: {msg}"), p.warn));
+                                    state.force_request = Some(id);
                                 }
                                 let stopping = qemu.is_shutting_down(id);
                                 ui.add_enabled_ui(!stopping, |ui| {
@@ -524,9 +527,8 @@ pub fn render_runtime_page(
                             } else if idle {
                                 ui.add_enabled_ui(ready.is_ok() && !disk_busy, |ui| {
                                     if action_button(ui, p, "Queue Boot", BtnKind::Primary, false)
-                                        .clicked()
+                                        .clicked() && qemu.schedule(lab, &node)
                                     {
-                                        qemu.schedule(lab, &node);
                                         lab.running = true;
                                         state.message =
                                             Some((format!("Queued {name} for boot"), p.info));
