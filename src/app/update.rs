@@ -318,6 +318,7 @@ impl eframe::App for LabingApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
 
+        if self.qemu.running_count()>0 || self.qemu.has_queue(){ctx.request_repaint_after(std::time::Duration::from_millis(250));}
         // Periodic live simulation tick
         if now - self.last_tick_time >= 0.45 {
             self.last_tick_time = now;
@@ -332,6 +333,7 @@ impl eframe::App for LabingApp {
                 if is_real_vm {
                     self.qemu.poll_processes(&mut self.saved_labs[idx]);
                     self.docker.poll_containers(&mut self.saved_labs[idx]);
+                    if let Some(msg) = self.qemu.notice.take() { self.set_toast(msg, now); }
                     let mut tg_links: Vec<u32> = Vec::new();
                     if self.traffic_gen.running {
                         tg_links.extend_from_slice(&self.traffic_gen.active_path_links);
@@ -544,6 +546,7 @@ impl eframe::App for LabingApp {
                         );
                     }
                 }
+                Page::Runtime => self.render_runtime(ui,&p),
                 Page::BulkActions => {
                     if let Some(idx) = self.active_lab_idx {
                         render_bulk_page(

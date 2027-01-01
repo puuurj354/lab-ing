@@ -19,6 +19,8 @@ pub struct RealConsoleDrawerState {
     pub inputs: HashMap<u32, String>,
     pub histories: HashMap<u32, Vec<String>>,
     pub history_idx: HashMap<u32, Option<usize>>,
+    pub filter: String,
+    pub split: bool,
     pub font_size: f32,
 }
 
@@ -31,6 +33,8 @@ impl Default for RealConsoleDrawerState {
             inputs: HashMap::new(),
             histories: HashMap::new(),
             history_idx: HashMap::new(),
+            filter:String::new(),
+            split:false,
             font_size: 12.0,
         }
     }
@@ -57,6 +61,8 @@ impl RealConsoleDrawerState {
 
     pub fn reset(&mut self) {
         self.open = false;
+        self.filter.clear();
+        self.split=false;
         self.tabs.clear();
         self.active_node_id = None;
         self.inputs.clear();
@@ -469,7 +475,14 @@ pub fn render_real_console_window(
                     .unwrap_or((false, Vec::new()))
             };
 
-            // ---- Terminal Output Viewport ----
+            let other=state.tabs.iter().copied().find(|id|*id!=active_id);
+            ui.horizontal(|ui|{
+                ui.add(egui::TextEdit::singleline(&mut state.filter).hint_text("Search output").desired_width(180.));
+                if other.is_some(){ui.checkbox(&mut state.split,"Compare tabs");}
+            });
+            let filter=state.filter.to_lowercase();
+            let render=|ui:&mut egui::Ui,id:u32,lines:&[String]|{
+
             egui::Frame::new()
                 .fill(p.term_bg)
                 .stroke(Stroke::new(1.0_f32, p.border))
@@ -478,7 +491,7 @@ pub fn render_real_console_window(
                 .show(ui, |ui| {
                     let scroll_h = (ui.available_height() - 38.0).max(140.0);
                     egui::ScrollArea::vertical()
-                        .id_salt(("real_cons_scroll", active_id))
+                        .id_salt(("real_cons_scroll", id))
                         .max_height(scroll_h)
                         .stick_to_bottom(true)
                         .show(ui, |ui| {
@@ -493,7 +506,7 @@ pub fn render_real_console_window(
                                     .color(p.fg_dim),
                                 );
                             } else {
-                                for line in &lines {
+                                for line in lines.iter().filter(|s|filter.is_empty()||s.to_lowercase().contains(&filter)) {
                                     let col = if line.starts_with("[Lab-ing")
                                         || line.starts_with("$ ")
                                     {
@@ -517,6 +530,15 @@ pub fn render_real_console_window(
                         });
                 });
 
+            };
+            if let Some(other)=other.filter(|_|state.split){
+                let other_lines=qemu.serial_lines_snapshot(other).or_else(||docker.console_lines_snapshot(other)).unwrap_or_default().1;
+                ui.columns(2,|cols|{
+                    cols[0].small(format!("{} · active",node.name));
+                    cols[1].small(format!("{} · view only",lab.node(other).map(|n|n.name.as_str()).unwrap_or("Offline")));
+                    render(&mut cols[0],active_id,&lines);render(&mut cols[1],other,&other_lines);
+                });
+            }else{render(ui,active_id,&lines);}
             ui.add_space(SP_XS);
 
             // ---- Interactive Command Input with History ----

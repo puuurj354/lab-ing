@@ -4,6 +4,8 @@ mod fabric;
 mod hardware;
 mod images;
 mod runtime;
+mod qmp;
+mod ops;
 
 #[cfg(test)]
 mod tests;

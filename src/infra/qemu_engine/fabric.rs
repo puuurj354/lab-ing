@@ -144,6 +144,7 @@ impl Default for FabricLinkRule {
 
 #[derive(Default)]
 pub struct FabricShared {
+    pub vm_slots: HashMap<u32,u32>,
     pub links: Arc<Vec<FabricLinkRule>>,
     pub l2_nodes: Arc<HashMap<u32, FabricL2Node>>,
     pub switch_mac_tables: HashMap<u32, HashMap<(u16, [u8; 6]), FabricMacEntry>>,
@@ -714,7 +715,16 @@ pub fn spawn_fabric_port_relay(
     stop: Arc<AtomicBool>,
     started_at: Instant,
 ) -> Option<JoinHandle<()>> {
-    let bind_port = fabric_udp_port(src_node, src_port_idx);
+    spawn_slotted_relay(src_node,src_node,src_port_idx,fabric,stop,started_at)
+}
+pub(super) fn spawn_slotted_relay(slot:u32,
+    src_node: u32,
+    src_port_idx: usize,
+    fabric: Arc<Mutex<FabricShared>>,
+    stop: Arc<AtomicBool>,
+    started_at: Instant,
+) -> Option<JoinHandle<()>> {
+    let bind_port = fabric_udp_port(slot, src_port_idx);
     let sock = match UdpSocket::bind(("127.0.0.1", bind_port)) {
         Ok(s) => s,
         Err(err) => {
@@ -879,7 +889,16 @@ pub fn spawn_fabric_port_relay(
                 };
                 let base_delay_ms = ((target.delay_ms.min(2000) as i64) + jitter_offset_ms).max(0) as u64;
                 let total_delay_ms = base_delay_ms.saturating_add(pacing_delay_ms);
-                let dst_udp = vm_udp_port(target.dst_node, target.dst_port_idx);
+                let slot = {
+                    let Ok(shared) = fabric.lock() else { continue };
+                    match shared.vm_slots.get(&target.dst_node) {
+                        Some(&slot) => slot,
+                        // Never deliver a stopped node's frames to a different VM reusing its slot.
+                        None if shared.vm_slots.values().any(|&slot| slot == target.dst_node % 200) => continue,
+                        None => target.dst_node,
+                    }
+                };
+                let dst_udp = vm_udp_port(slot, target.dst_port_idx);
                 if total_delay_ms > 0 {
                     // Bound queue size to prevent unbounded memory growth under saturation
                     if delayed_queue.len() < 1024 {

@@ -461,6 +461,7 @@ impl LabingApp {
                     ui.add_space(4.0);
                 }
                 for (pg, label) in [
+                    (Page::Runtime, "VM Runtime"),
                     (Page::Images, "Device Images"),
                     (Page::Snapshots, "Snapshots"),
                     (Page::Profile, "Profile"),
@@ -820,6 +821,9 @@ fn draw_nav_icon(painter: &egui::Painter, page: Page, c: Pos2, col: Color32) {
             for pt in [t, bl, br] {
                 painter.circle_filled(pt, 2.1, col);
             }
+        }
+        Page::Runtime => {
+            for (dx,h) in [(-5.,3.),(0.,7.),(5.,5.)] {painter.line_segment([c+Vec2::new(dx,6.),c+Vec2::new(dx,-h)],s);}
         }
         Page::BulkActions => {
             let pts = vec![

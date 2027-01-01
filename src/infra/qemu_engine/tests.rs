@@ -163,7 +163,7 @@ fn host_qemu_discovery_and_real_vm_boot() {
 
         if node.vm_image_path.is_some() {
             let msg = mgr.start_node(&lab, &node).expect("QEMU VM should start cleanly");
-            assert!(msg.contains("Booted"), "unexpected start msg: {msg}");
+            assert!(msg.contains("Launched"), "unexpected start msg: {msg}");
             assert!(mgr.is_running(node.id));
 
             let mut connected = false;
@@ -179,7 +179,7 @@ fn host_qemu_discovery_and_real_vm_boot() {
             assert!(connected, "TCP serial proxy should connect to running QEMU VM");
 
             // Also verify multi-client serial proxy accepts external terminal connection
-            let proxy_p = console_proxy_port(node.id);
+            let proxy_p = mgr.vm_info(node.id).unwrap().proxy_port;
             let client = TcpStream::connect(("127.0.0.1", proxy_p));
             assert!(client.is_ok(), "External terminal proxy port should accept connections");
 
@@ -933,4 +933,67 @@ fn l2_fabric_telemetry_tracks_bytes_pps_and_mtu_drops() {
     assert!(link.traffic_kbps > 30.0, "Expected live smoothed kbps > 30, got {}", link.traffic_kbps);
     assert!(link.live_pps > 3.0, "Expected live smoothed pps > 3, got {}", link.live_pps);
     assert!(link.format_rate_label().contains("drop"));
+}
+
+#[test]
+#[ignore = "requires qemu-system-x86_64 and qemu-img; uses disposable blank disks"]
+fn tcg_lifecycle_and_snapshots() {
+    let mut q = QemuRuntimeManager::new();
+    let tmp = std::env::temp_dir().join(format!("lab-tcg-{}", std::process::id()));
+    fs::create_dir(&tmp).unwrap();
+    q.host.data_dir = tmp.clone();
+    q.host.kvm_available = false;
+    let base = tmp.join("base.qcow2");
+    assert!(Command::new("qemu-img").args(["create", "-f", "qcow2"]).arg(&base).arg("32M").status().unwrap().success());
+    let mut lab = Lab::empty("tcg".into(), "TCG".into(), String::new());
+    lab.mode = LabMode::RealQemu;
+    for id in [1, 1801] {
+        let mut n = Node::new(id, format!("r{id}"), NodeKind::Router, 0., 0., 1);
+        n.vm_image_path = Some(base.to_string_lossy().into_owned());
+        n.qemu_mgmt_mode = Some(QemuMgmtNicMode::Disabled);
+        n.ram_mb = 128;
+        lab.nodes.push(n.clone());
+        q.start_node(&lab, &n).unwrap();
+    }
+    assert_ne!(q.vm_info(1).unwrap().console_port, q.vm_info(1801).unwrap().console_port);
+    assert_ne!(q.vm_info(1).unwrap().proxy_port, q.vm_info(1801).unwrap().proxy_port);
+    for (idx,state) in ["running", "paused", "running"].into_iter().enumerate() {
+        for _ in 0..100 {
+            thread::sleep(Duration::from_millis(60));
+            q.poll_processes(&mut lab);
+            if q.vm_info(1).is_some_and(|v|v.state==state) {break;}
+        }
+        assert_eq!(q.vm_info(1).map(|v|v.state.as_str()), Some(state), "{:?}", q.events);
+        assert!(q.is_running(1801));
+        if idx<2 { q.pause(1,state=="running").unwrap(); }
+    }
+    assert!(q.events.iter().any(|s|s.contains("Link(0, false) acknowledged")),"{:?}",q.events);
+    q.shutdown_seconds=1;
+    q.stop_node(1,true);
+    thread::sleep(Duration::from_millis(1200));
+    q.poll_processes(&mut lab);
+    assert!(q.is_running(1), "Timeout must not kill a VM");
+    assert!(q.disk_snapshot(&lab.id,1,"Create","baseline").is_err());
+    q.stop_all();
+    for op in ["Create","Restore","Delete"] {
+        let names=q.disk_snapshot(&lab.id,1,op,"baseline").unwrap();
+        assert_eq!(names.is_empty(),op=="Delete");
+    }
+    fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn boot_queue_rejects_cycles_and_deduplicates() {
+    let mut q = QemuRuntimeManager::new();
+    let mut lab = Lab::empty("cycle".into(), "test".into(), String::new());
+    for id in [1,2] {
+        let mut n = Node::new(id, format!("R{id}"), NodeKind::Router, 0., 0., 1);
+        n.boot_after = Some(3-id);
+        lab.nodes.push(n);
+    }
+    for n in &lab.nodes {q.schedule(&lab,n);q.schedule(&lab,n);}
+    q.poll_processes(&mut lab);
+    assert!(!q.has_queue());
+    assert_eq!(q.events.len(), 2);
+    assert!(q.events.iter().all(|e|e.contains("cyclic")));
 }

@@ -450,6 +450,14 @@ pub fn build_qemu_network_and_machine_args(
     default_nic_model: &str,
     kvm_available: bool,
 ) -> (String, Vec<String>, Vec<bool>) {
+    network_args_for_slot(lab,node,default_nic_model,kvm_available,node.id)
+}
+pub(super) fn network_args_for_slot(
+    lab: &Lab,
+    node: &Node,
+    default_nic_model: &str,
+    kvm_available: bool,slot:u32,
+) -> (String, Vec<String>, Vec<bool>) {
     let effective_nic = node
         .qemu_nic_model
         .as_deref()
@@ -501,8 +509,8 @@ pub fn build_qemu_network_and_machine_args(
             net_args.push(format!("{effective_nic},id=nic_p{port_idx},netdev=p{port_idx},mac={mac}"));
             needs_udp_relay.push(false);
         } else {
-            let vm_p = vm_udp_port(node.id, port_idx);
-            let fab_p = fabric_udp_port(node.id, port_idx);
+            let vm_p = vm_udp_port(slot, port_idx);
+            let fab_p = fabric_udp_port(slot, port_idx);
             net_args.push("-netdev".into());
             net_args.push(format!(
                 "socket,id=p{port_idx},udp=127.0.0.1:{fab_p},localaddr=127.0.0.1:{vm_p}"

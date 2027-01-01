@@ -418,12 +418,8 @@ fn render_qemu_bulk_page(
                                         ok_dk += 1;
                                     }
                                 } else if QemuRuntimeManager::is_vm_node(n) {
-                                    if qemu.start_node(&snap, n).is_ok() {
-                                        if let Some(nm) = lab.node_mut(n.id) {
-                                            nm.state = NodeState::Running;
-                                        }
-                                        ok_vm += 1;
-                                    }
+                                    qemu.schedule(&snap,n);
+                                    ok_vm += 1;
                                 } else if let Some(nm) = lab.node_mut(n.id) {
                                     nm.state = NodeState::Running;
                                 }
@@ -432,7 +428,7 @@ fn render_qemu_bulk_page(
                             lab.running =
                                 ok_vm > 0 || ok_dk > 0 || lab.nodes.iter().any(|n| n.state == NodeState::Running);
                             *workspace_dirty = true;
-                            *toast = Some(format!("Started {ok_vm} QEMU VM(s) & {ok_dk} Docker container(s)"));
+                            *toast = Some(format!("Scheduled {ok_vm} QEMU VM(s); started {ok_dk} Docker container(s)"));
                         }
                         if icon_action_button(ui, p, UiIcon::Refresh, "Hard Reset (QMP)", Some(p.violet), BtnKind::Neutral, false).clicked() {
                             let mut cnt = 0;
@@ -441,14 +437,14 @@ fn render_qemu_bulk_page(
                                     cnt += 1;
                                 }
                             }
-                            *toast = Some(format!("Sent QMP reset to {cnt} VM(s)"));
+                            *toast = Some(format!("Queued QMP reset to {cnt} VM(s)"));
                         }
                         if icon_action_button(ui, p, UiIcon::Power, "Stop All", None, BtnKind::Danger, false).clicked() {
-                            qemu.stop_all();
+                            qemu.shutdown_all();
                             docker.stop_all();
                             lab.stop_all();
                             *workspace_dirty = true;
-                            *toast = Some("Stopped all QEMU VMs & Docker containers".to_string());
+                            *toast = Some("Requested VM shutdown and stopped Docker containers".to_string());
                         }
                     });
                 },

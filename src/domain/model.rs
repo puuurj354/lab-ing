@@ -900,6 +900,8 @@ pub struct Node {
     pub qemu_iso_path: Option<String>,
     #[serde(default)]
     pub qemu_extra_args: String,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub boot_after: Option<u32>,
     /// When true, Lab-ing injects interface IPs, gateway, routing, and `startup_script`
     /// automatically into Real QEMU / Docker guests on boot (Zero-Touch Provisioning).
     #[serde(default)]
@@ -1516,6 +1518,7 @@ impl Node {
             qemu_display: None,
             qemu_iso_path: None,
             qemu_extra_args: String::new(),
+            boot_after: None,
             ztp_enabled: false,
             startup_script: String::new(),
         }
@@ -2178,6 +2181,7 @@ impl Lab {
     }
 
     pub fn delete_node(&mut self, node_id: u32) {
+        for n in &mut self.nodes {if n.boot_after==Some(node_id){n.boot_after=None;}}
         self.links.retain(|l| l.a_node != node_id && l.b_node != node_id);
         self.nodes.retain(|n| n.id != node_id);
     }

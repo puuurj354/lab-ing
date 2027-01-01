@@ -608,15 +608,6 @@ impl LabingApp {
                 }
                 CanvasAction::NodeGracefulShutdown(nid) => {
                     let msg = self.qemu.stop_node(nid, true);
-                    let any_vms = self.qemu.running_count() > 0;
-                    if let Some(lab) = self.active_lab_mut() {
-                        if let Some(n) = lab.node_mut(nid) {
-                            n.state = NodeState::Stopped;
-                            n.cpu_pct = 0.0;
-                            n.mem_used_mb = 0;
-                        }
-                        lab.running = any_vms || lab.nodes.iter().any(|n| n.state == NodeState::Running);
-                    }
                     self.set_toast(msg, now);
                 }
                 CanvasAction::NodeReboot(nid) => {
@@ -1275,13 +1266,13 @@ impl LabingApp {
                     };
                     if lab_snap.mode == LabMode::RealQemu {
                         if lab_snap.running {
-                            self.qemu.stop_all();
+                            self.qemu.shutdown_all();
                             self.docker.stop_all();
                             self.office_mgr.stop_all();
                             if let Some(lab) = self.active_lab_mut() {
                                 lab.stop_all();
                             }
-                            self.set_toast("Stopped all VMs, Docker containers & office devices cleanly".to_string(), now);
+                            self.set_toast("VM shutdown requested; Docker and office devices stopped".to_string(), now);
                         } else {
                             let mut started = 0usize;
                             let mut docker_started = 0usize;
@@ -1336,19 +1327,8 @@ impl LabingApp {
                                     built_in_started += 1;
                                     continue;
                                 }
-                                match self.qemu.start_node(&lab_snap, n) {
-                                    Ok(_) => {
-                                        if let Some(nm) = self.active_lab_mut().and_then(|l| l.node_mut(n.id)) {
-                                            nm.state = NodeState::Running;
-                                        }
-                                        started += 1;
-                                    }
-                                    Err(e) => {
-                                        if first_err.is_none() {
-                                            first_err = Some(e);
-                                        }
-                                    }
-                                }
+                                self.qemu.schedule(&lab_snap,n);
+                                started+=1;
                             }
                             if let Some(lab) = self.active_lab_mut() {
                                 lab.running = started > 0 || docker_started > 0 || built_in_started > 0;
@@ -1358,13 +1338,13 @@ impl LabingApp {
                             }
                             if let Some(err) = first_err {
                                 self.set_toast(
-                                    format!("Started {started} VM(s), {docker_started} Docker; error: {err}"),
+                                    format!("Queued {started} VM(s), {docker_started} Docker; error: {err}"),
                                     now,
                                 );
                             } else if started > 0 || docker_started > 0 {
                                 self.set_toast(
                                     format!(
-                                        "Started {started} QEMU VM(s) & {docker_started} Docker container(s)"
+                                        "Queued {started} QEMU VM(s); started {docker_started} Docker container(s)"
                                     ),
                                     now,
                                 );
