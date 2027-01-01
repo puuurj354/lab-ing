@@ -264,6 +264,8 @@ pub struct LabingApp {
     pub undo_stack: LabUndoStack,
     pub workspace_dirty: bool,
     pub last_saved_label: String,
+    last_persist_time: f64,
+    startup_notice: Option<String>,
 
     pub runtime_page: RuntimePageState,
     pub qemu: QemuRuntimeManager,
@@ -370,6 +372,8 @@ impl LabingApp {
             undo_stack: LabUndoStack::default(),
             workspace_dirty: false,
             last_saved_label: "Synced".to_string(),
+            last_persist_time: f64::NEG_INFINITY,
+            startup_notice: None,
             runtime_page: RuntimePageState::default(),
             qemu,
             docker,
@@ -454,7 +458,9 @@ impl LabingApp {
     pub(super) fn enter_account(&mut self, rec: AccountRecord, ctx: &egui::Context) {
         self.qemu.set_active_account(&rec.username);
         self.docker.set_account(&rec.username);
-        let ws = self.account_store.load_workspace(&rec.username);
+        let loaded = self.account_store.load_workspace_checked(&rec.username);
+        self.startup_notice = loaded.notice;
+        let ws = loaded.workspace;
         self.saved_labs = ws.labs;
         self.last_sim_lab_id = ws.last_sim_lab_id;
         self.last_qemu_lab_id = ws.last_qemu_lab_id;

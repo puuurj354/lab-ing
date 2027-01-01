@@ -84,6 +84,11 @@ impl eframe::App for LabingApp {
             }
         }
 
+        if let Some(msg) = self.startup_notice.take() {
+            // Recovery notices matter more than routine toasts, so keep them visible longer.
+            self.toast = Some((msg, now + 12.0));
+        }
+
         // If signed out, render the clean Login / Create Account screen
         if self.signed_in_user.is_none() {
             self.render_auth_screen(ctx);
@@ -1246,7 +1251,13 @@ impl eframe::App for LabingApp {
         self.render_auxiliary_popups(ctx, &p, now);
 
         if self.workspace_dirty {
-            self.persist_active_workspace();
+            // Coalesce bursts of edits (e.g. dragging) into at most one disk write per second.
+            if now - self.last_persist_time >= 1.0 {
+                self.last_persist_time = now;
+                self.persist_active_workspace();
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(500));
+            }
         }
 
         self.handle_screenshot_lifecycle(ctx);
