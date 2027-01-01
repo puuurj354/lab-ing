@@ -1,0 +1,10 @@
+{
+  "description": "The app’s purpose and audience aren’t specified; the request only describes setup and deployment checks, so its user-facing value can’t be determined.",
+  "robots": {
+    "index": false
+  },
+  "accessibility": {
+    "addBypassLinks": false,
+    "ignoreReducedMotion": false
+  }
+}
