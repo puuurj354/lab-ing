@@ -2,6 +2,7 @@
 
 mod actions;
 mod chrome;
+mod palette;
 mod popups;
 mod update;
 
@@ -238,6 +239,8 @@ pub struct LabingApp {
     pub ui_scale: f32,
     pub page: Page,
     pub sidebar_collapsed: bool,
+    command_palette: crate::ui::command_palette::CommandPaletteState,
+    explorer_filter: String,
     pub inspector_open: bool,
 
     // Per-account authentication & isolated storage
@@ -348,6 +351,8 @@ impl LabingApp {
             ui_scale: 1.0,
             page: Page::Topology,
             sidebar_collapsed: false,
+            command_palette: Default::default(),
+            explorer_filter: String::new(),
             inspector_open: true,
             account_store,
             signed_in_user: None,

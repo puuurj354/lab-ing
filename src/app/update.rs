@@ -96,6 +96,10 @@ impl eframe::App for LabingApp {
             return;
         }
 
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
+            self.command_palette.toggle();
+        }
+
         // Global UI & Inspector font zoom shortcuts (Ctrl +/- / Ctrl 0) and smooth zoom_factor sync
         if !ctx.wants_keyboard_input() {
             let (z_in, z_out, z_reset) = ctx.input(|i| {
@@ -1249,6 +1253,7 @@ impl eframe::App for LabingApp {
         }
 
         self.render_auxiliary_popups(ctx, &p, now);
+        self.render_command_palette_overlay(ctx, &p, now);
 
         if self.workspace_dirty {
             // Coalesce bursts of edits (e.g. dragging) into at most one disk write per second.
