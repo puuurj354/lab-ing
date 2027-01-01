@@ -285,53 +285,14 @@ pub fn render_topology_toolbar(
                                 .step_by(0.05)
                                 .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
                         );
-                        if (view.label_scale - prev_ls).abs() > 1e-4 {
-                            actions.push(CanvasAction::MarkWorkspaceDirty);
-                        }
-                    },
-                );
-
-                // Quick Cable & Canvas Label Font Size control right on the toolbar
-                ui.menu_button(
-                    egui::RichText::new(format!("Aa {:.0}%", view.label_scale * 100.0))
-                        .size(12.0)
-                        .strong()
-                        .color(if (view.label_scale - 1.15).abs() > 0.05 {
-                            p.readable_accent(p.primary)
-                        } else {
-                            p.fg_muted
-                        }),
-                    |ui| {
-                        ui.set_min_width(220.0);
-                        ui.label(
-                            egui::RichText::new("CABLE, PORT & NODE FONT SIZE")
-                                .size(10.0)
-                                .strong()
-                                .color(p.fg_dim),
-                        );
-                        ui.separator();
-                        let prev = view.label_scale;
-                        ui.add(
-                            egui::Slider::new(&mut view.label_scale, 0.80..=1.80)
-                                .step_by(0.05)
-                                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
-                        );
-                        ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
-                            for (lbl, sc) in [
-                                ("90%", 0.90_f32),
-                                ("115%", 1.15_f32),
-                                ("140%", 1.40_f32),
-                                ("165%", 1.65_f32),
-                            ] {
-                                if subtle_button(ui, p, lbl, (view.label_scale - sc).abs() < 0.04)
-                                    .clicked()
-                                {
+                            for (lbl, sc) in [("90%", 0.90_f32), ("115%", 1.15), ("140%", 1.40), ("165%", 1.65)] {
+                                if subtle_button(ui, p, lbl, (view.label_scale - sc).abs() < 0.04).clicked() {
                                     view.label_scale = sc;
                                 }
                             }
                         });
-                        if (view.label_scale - prev).abs() > 1e-4 {
+                        if (view.label_scale - prev_ls).abs() > 1e-4 {
                             actions.push(CanvasAction::MarkWorkspaceDirty);
                         }
                     },
@@ -705,4 +666,49 @@ pub fn render_topology_toolbar(
                 );
             });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::test_support::run_frames;
+
+    fn sample_lab(real: bool) -> Lab {
+        let mut lab = Lab::empty("t".into(), "Toolbar".into(), String::new());
+        lab.mode = if real { LabMode::RealQemu } else { LabMode::Simulation };
+        lab.add_node("R1".into(), NodeKind::Router, 0., 0., 4, 256, 1);
+        lab
+    }
+
+    fn toolbar_height(width: f32, real: bool, inspector_open: bool) -> f32 {
+        let lab = sample_lab(real);
+        let p = ThemePalette::for_mode(crate::domain::model::ThemeMode::Day);
+        let mut view = CanvasViewState::default();
+        let captures = HashSet::new();
+        let mut inspector = inspector_open;
+        let mut height = 0.0;
+        run_frames(width, 800.0, 3, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut actions = Vec::new();
+                let top = ui.cursor().min.y;
+                render_topology_toolbar(ui, &p, &lab, &mut view, &captures, true, &mut inspector, false, 0, 0, &mut actions);
+                // Cursor travel is the toolbar's real height; `min_rect` of a central panel always fills the screen.
+                height = ui.cursor().min.y - top;
+            });
+        });
+        height
+    }
+
+    #[test]
+    fn toolbar_wraps_instead_of_overflowing_at_every_window_width() {
+        for real in [false, true] {
+            let wide = toolbar_height(1900.0, real, false);
+            for width in [620.0, 900.0, 1280.0, 1900.0] {
+                let h = toolbar_height(width, real, true);
+                assert!(h.is_finite() && h > 20.0, "toolbar must render at {width}px");
+                assert!(h < 260.0, "toolbar took {h}px at {width}px wide; controls are not wrapping");
+            }
+            assert!(wide < 110.0, "a wide window should fit the toolbar on at most two rows, got {wide}px");
+        }
+    }
 }

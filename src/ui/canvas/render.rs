@@ -54,6 +54,17 @@ pub fn render_topology_canvas(
         }
     }
 
+    if let Some(id) = view.focus_node.take() {
+        if let Some(n) = lab.node(id) {
+            if view.active_floor.is_some_and(|f| f != n.floor) {
+                view.active_floor = Some(n.floor);
+            }
+            view.cancel_auto_fit();
+            let center = Vec2::new(n.x + super::NODE_W * 0.5, n.y + super::NODE_H * 0.5);
+            view.pan = rect.size() * 0.5 - center * view.zoom;
+        }
+    }
+
     handle_canvas_shortcuts(ui, lab, view, pro, actions);
 
     // Zoom with scroll wheel centered on pointer

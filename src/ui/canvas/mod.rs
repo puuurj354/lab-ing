@@ -180,7 +180,11 @@ pub struct CanvasViewState {
     pub highlighted_links: Vec<u32>,
     pub highlight_label: Option<String>,
     pub grid_snap: bool,
+    /// Running VMs whose guest has not shown a prompt yet (filled by the app every frame).
+    pub booting_nodes: HashSet<u32>,
     pub needs_fit: bool,
+    /// Device the 2D canvas should scroll to on the next frame (set by search / explorer).
+    pub focus_node: Option<u32>,
     pub fit_settle_frames: u8,
     pub label_scale: f32,
     pub view_mode: CanvasViewMode,
@@ -213,7 +217,9 @@ impl Default for CanvasViewState {
             highlighted_links: Vec::new(),
             highlight_label: None,
             grid_snap: true,
+            booting_nodes: HashSet::new(),
             needs_fit: true,
+            focus_node: None,
             fit_settle_frames: 3,
             label_scale: 1.15,
             view_mode: CanvasViewMode::Mode2D,

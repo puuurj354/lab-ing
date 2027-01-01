@@ -2,10 +2,10 @@ use crate::domain::model::{Lab, LabMode, LabSnapshot, ThemeMode, TicketResolutio
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const PBKDF2_PREFIX: &str = "pbkdf2_sha256";
 const PBKDF2_ITERATIONS: u32 = 10_000;
@@ -83,10 +83,21 @@ impl Default for AccountWorkspace {
     }
 }
 
+/// Minimum delay between refreshes of `workspace.yaml.bak` during one session.
+const BACKUP_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Result of loading an account workspace, including any recovery that was needed.
+pub struct WorkspaceLoad {
+    pub workspace: AccountWorkspace,
+    /// Set when the primary file was missing or damaged; explains what was done about it.
+    pub notice: Option<String>,
+}
+
 pub struct AccountStore {
     pub data_dir: PathBuf,
     pub registry: AccountsRegistry,
     lab_count_cache: HashMap<String, usize>,
+    last_backup: HashMap<String, Instant>,
 }
 
 impl AccountStore {
@@ -113,6 +124,7 @@ impl AccountStore {
             data_dir,
             registry,
             lab_count_cache: HashMap::new(),
+            last_backup: HashMap::new(),
         };
         store.refresh_lab_count_cache();
         store
@@ -287,10 +299,42 @@ impl AccountStore {
     }
 
     pub fn load_workspace(&self, username: &str) -> AccountWorkspace {
-        let ws_path = self.account_dir(username).join("workspace.yaml");
-        fs::read_to_string(&ws_path)
-            .ok()
-            .and_then(|s| serde_yaml::from_str::<AccountWorkspace>(&s).ok())
+        self.load_workspace_checked(username).workspace
+    }
+
+    /// Loads a workspace without modifying any file. A damaged primary file falls back to the
+    /// latest backup; the damaged file itself is preserved by `save_workspace`.
+    pub fn load_workspace_checked(&self, username: &str) -> WorkspaceLoad {
+        let dir = self.account_dir(username);
+        let primary = dir.join("workspace.yaml");
+        let backup = dir.join("workspace.yaml.bak");
+        let (loaded, notice) = match read_workspace(&primary) {
+            Ok(ws) => (Some(ws), None),
+            Err(_) if !primary.exists() && !backup.exists() => (None, None),
+            Err(primary_err) => match read_workspace(&backup) {
+                Ok(ws) => {
+                    let why = if primary.exists() {
+                        format!("unreadable ({primary_err})")
+                    } else {
+                        "missing".to_string()
+                    };
+                    (
+                        Some(ws),
+                        Some(format!(
+                            "Workspace file was {why}. Restored your labs from the latest backup; recent changes may be missing."
+                        )),
+                    )
+                }
+                Err(_) => (
+                    None,
+                    Some(
+                        "Workspace file and backup are both unreadable. Starting empty; the damaged file is kept next to it as workspace.corrupt-*.yaml."
+                            .to_string(),
+                    ),
+                ),
+            },
+        };
+        let workspace = loaded
             .map(|mut ws| {
                 // Ensure QEMU labs always start stopped when re-opened after restart
                 for l in &mut ws.labs {
@@ -300,14 +344,37 @@ impl AccountStore {
                 }
                 ws
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        WorkspaceLoad { workspace, notice }
     }
 
     pub fn save_workspace(&mut self, username: &str, ws: &AccountWorkspace) -> Result<(), String> {
         let dir = self.account_dir(username);
         fs::create_dir_all(&dir)
             .map_err(|e| format!("Failed to create workspace directory: {e}"))?;
-        write_yaml_atomic(&dir.join("workspace.yaml"), ws)?;
+        let primary = dir.join("workspace.yaml");
+        let key = sanitize_username(username);
+        let due = self
+            .last_backup
+            .get(&key)
+            .is_none_or(|t| t.elapsed() >= BACKUP_INTERVAL);
+        if due && primary.exists() {
+            if read_workspace(&primary).is_ok() {
+                // Only a file that still parses may replace the last known-good backup.
+                let _ = fs::copy(&primary, dir.join("workspace.yaml.bak"));
+            } else {
+                // Never overwrite a damaged file: keep it for manual recovery.
+                let stamp = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let _ = fs::rename(&primary, dir.join(format!("workspace.corrupt-{stamp}.yaml")));
+            }
+        }
+        write_yaml_atomic(&primary, ws)?;
+        if due {
+            self.last_backup.insert(key.clone(), Instant::now());
+        }
         self.lab_count_cache
             .insert(sanitize_username(username), ws.labs.len());
         Ok(())
@@ -587,6 +654,11 @@ fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32]
     out
 }
 
+fn read_workspace(path: &Path) -> Result<AccountWorkspace, String> {
+    let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    serde_yaml::from_str(&text).map_err(|e| e.to_string())
+}
+
 fn write_yaml_atomic<T: Serialize>(path: &Path, val: &T) -> Result<(), String> {
     let text = serde_yaml::to_string(val).map_err(|e| e.to_string())?;
     let tmp_name = format!(
@@ -597,7 +669,14 @@ fn write_yaml_atomic<T: Serialize>(path: &Path, val: &T) -> Result<(), String> {
         std::process::id()
     );
     let tmp_path = path.with_file_name(tmp_name);
-    fs::write(&tmp_path, text).map_err(|e| format!("Write error ({}): {e}", tmp_path.display()))?;
+    let write = fs::File::create(&tmp_path).and_then(|mut f| {
+        f.write_all(text.as_bytes())?;
+        f.sync_all() // flush to disk before rename so a crash cannot leave a truncated file
+    });
+    write.map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("Write error ({}): {e}", tmp_path.display())
+    })?;
     fs::rename(&tmp_path, path).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
         format!("Rename error ({}): {e}", path.display())
@@ -670,6 +749,76 @@ mod tests {
         assert!(store.authenticate("purnama", "newpass99").is_ok());
         assert!(store.authenticate("purnama", "secret123").is_err());
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn recovery_store(tag: &str) -> (AccountStore, PathBuf) {
+        let tmp = std::env::temp_dir().join(format!("labing-recover-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        (AccountStore::load(tmp.clone()), tmp)
+    }
+
+    fn workspace_with(ids: &[&str]) -> AccountWorkspace {
+        let mut ws = AccountWorkspace::default();
+        for id in ids {
+            ws.labs.push(Lab::empty((*id).into(), (*id).into(), String::new()));
+        }
+        ws
+    }
+
+    #[test]
+    fn damaged_workspace_falls_back_to_backup_without_losing_the_damaged_file() {
+        let (mut store, tmp) = recovery_store("fallback");
+        // First save creates the file; second save (new session) backs it up.
+        store.save_workspace("admin", &workspace_with(&["a", "b"])).unwrap();
+        let mut store = AccountStore::load(tmp.clone());
+        store.save_workspace("admin", &workspace_with(&["a", "b", "c"])).unwrap();
+        let dir = store.account_dir("admin");
+        assert!(dir.join("workspace.yaml.bak").is_file());
+
+        fs::write(dir.join("workspace.yaml"), "labs: [this is : not valid").unwrap();
+        let load = store.load_workspace_checked("admin");
+        assert_eq!(load.workspace.labs.len(), 2, "restored from backup");
+        assert!(load.notice.is_some());
+
+        // Loading never modifies files; saving must quarantine the damaged file, not destroy it.
+        let mut store = AccountStore::load(tmp.clone());
+        store.save_workspace("admin", &load.workspace).unwrap();
+        let kept = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("workspace.corrupt-"))
+            .count();
+        assert_eq!(kept, 1);
+        assert_eq!(store.load_workspace_checked("admin").workspace.labs.len(), 2);
+        assert!(store.load_workspace_checked("admin").notice.is_none());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn workspace_and_backup_both_damaged_reports_and_preserves_data() {
+        let (store, tmp) = recovery_store("both");
+        let dir = store.account_dir("admin");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("workspace.yaml"), "{{{{").unwrap();
+        fs::write(dir.join("workspace.yaml.bak"), "}}}}").unwrap();
+        let load = store.load_workspace_checked("admin");
+        assert!(load.workspace.labs.is_empty());
+        assert!(load.notice.is_some());
+        assert_eq!(fs::read_to_string(dir.join("workspace.yaml")).unwrap(), "{{{{");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn fresh_account_has_no_recovery_notice_and_backup_is_rate_limited() {
+        let (mut store, tmp) = recovery_store("fresh");
+        assert!(store.load_workspace_checked("admin").notice.is_none());
+        store.save_workspace("admin", &workspace_with(&["a"])).unwrap();
+        store.save_workspace("admin", &workspace_with(&["a", "b"])).unwrap();
+        let dir = store.account_dir("admin");
+        // The first save had nothing to back up and the second is inside the interval.
+        assert!(!dir.join("workspace.yaml.bak").exists());
+        assert!(store.load_workspace_checked("admin").notice.is_none());
         let _ = fs::remove_dir_all(&tmp);
     }
 }

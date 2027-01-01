@@ -1018,6 +1018,48 @@ fn boot_queue_counts_only_admitted_nodes_and_clears_on_shutdown() {
     assert!(!q.has_queue());
 }
 
+#[test]
+fn lab_preflight_reports_all_problems_together() {
+    use super::ops::PreflightLevel;
+    let dir = temp_dir("preflight");
+    let fake_bin = dir.join("fake-qemu");
+    fs::write(&fake_bin, b"").unwrap();
+    let disk = dir.join("ok.qcow2");
+    fs::write(&disk, b"").unwrap();
+
+    let mut lab = Lab::empty("pf".into(), "Preflight".into(), String::new());
+    let good = lab.add_node("R1".into(), NodeKind::Router, 0., 0., 2, 64, 1);
+    let bad = lab.add_node("R2".into(), NodeKind::Router, 0., 0., 2, 64, 1);
+    lab.node_mut(good).unwrap().vm_image_path = Some(disk.display().to_string());
+    lab.node_mut(bad).unwrap().vm_image_path = Some(dir.join("missing.qcow2").display().to_string());
+
+    let mut q = QemuRuntimeManager::new();
+    q.host.qemu_bin = None;
+    let items = q.preflight_lab(&lab);
+    assert_eq!(items.len(), 1, "missing host tools are reported once, not per VM");
+    assert_eq!(items[0].level, PreflightLevel::Error);
+    assert!(items[0].message.contains("qemu-system-x86_64"));
+
+    q.host.qemu_bin = Some(fake_bin.clone());
+    q.host.qemu_img_bin = Some(fake_bin);
+    q.host.kvm_available = false;
+    let items = q.preflight_lab(&lab);
+    let errors: Vec<_> = items.iter().filter(|i| i.level == PreflightLevel::Error).collect();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].subject, "R2");
+    assert!(items.iter().any(|i| i.subject == "KVM" && i.level == PreflightLevel::Warning));
+
+    lab.delete_node(bad);
+    let items = q.preflight_lab(&lab);
+    assert!(items.iter().all(|i| i.level != PreflightLevel::Error));
+    assert!(items.iter().any(|i| i.subject == "Disk images"));
+
+    // A lab with nothing for QEMU to start has nothing to report.
+    lab.delete_node(good);
+    assert!(q.preflight_lab(&lab).is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}
+
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("labing-{tag}-{}-{:?}", std::process::id(), thread::current().id()));
     let _ = fs::remove_dir_all(&dir);

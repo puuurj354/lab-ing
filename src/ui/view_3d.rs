@@ -306,6 +306,8 @@ pub fn render_topology_3d_canvas(
     let (x0, y0, x1, y1) = compute_building_footprint(lab);
     let floor_count = lab.floor_count();
 
+    view.focus_node = None; // device focus only applies to the 2D canvas
+
     // Resilient startup & 'F' auto-fit for 3D building view
     if view.needs_fit || view.fit_settle_frames > 0 {
         if view.cam_3d.fit_to_footprint(x0, y0, x1, y1, floor_count, rect.size()) {

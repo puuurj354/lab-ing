@@ -1,7 +1,7 @@
 use super::qmp::Action;
 use super::QemuRuntimeManager;
 use super::{sanitize_path_component, DiscoveredImage};
-use crate::domain::model::{HardwareProfile, Node, NodeKind};
+use crate::domain::model::{HardwareProfile, Lab, Node, NodeKind};
 use std::{
     fs,
     io::ErrorKind,
@@ -152,14 +152,102 @@ impl Telemetry {
         }
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreflightLevel {
+    Ok,
+    Warning,
+    Error,
+}
+
+/// One line of a lab-wide preflight report.
+#[derive(Debug, Clone)]
+pub struct PreflightItem {
+    pub level: PreflightLevel,
+    pub subject: String,
+    pub message: String,
+}
+
+impl PreflightItem {
+    pub fn new(level: PreflightLevel, subject: impl Into<String>, message: impl Into<String>) -> Self {
+        Self { level, subject: subject.into(), message: message.into() }
+    }
+}
+
 impl QemuRuntimeManager {
-    pub fn preflight(&self, node: &Node) -> Result<(), String> {
+    fn preflight_host(&self) -> Result<(), String> {
         if !self.host.qemu_bin.as_ref().is_some_and(|p| p.is_file()) {
             return Err("Missing qemu-system-x86_64".into());
         }
         if !self.host.qemu_img_bin.as_ref().is_some_and(|p| p.is_file()) {
             return Err("Missing qemu-img".into());
         }
+        Ok(())
+    }
+
+    /// Checks every QEMU VM that is not yet running, so problems are reported together
+    /// before any device is started. Returns nothing when the lab has no VMs to start.
+    pub fn preflight_lab(&self, lab: &Lab) -> Vec<PreflightItem> {
+        use PreflightLevel::{Error, Ok as Pass, Warning};
+        let vms: Vec<&Node> = lab
+            .nodes
+            .iter()
+            .filter(|n| Self::is_vm_node(n) && !self.is_running(n.id))
+            .collect();
+        let mut items = Vec::new();
+        if vms.is_empty() {
+            return items;
+        }
+        if let Err(e) = self.preflight_host() {
+            items.push(PreflightItem::new(Error, "QEMU", format!("{e}; {} VM(s) cannot start", vms.len())));
+            return items;
+        }
+        items.push(PreflightItem::new(Pass, "QEMU", "qemu-system-x86_64 and qemu-img found"));
+        if self.host.kvm_available {
+            items.push(PreflightItem::new(Pass, "KVM", "Hardware acceleration available"));
+        } else {
+            items.push(PreflightItem::new(
+                Warning,
+                "KVM",
+                "Unavailable. VMs will use slow software emulation (TCG).",
+            ));
+        }
+        let mut node_errors = 0;
+        for n in &vms {
+            if let Err(e) = self.preflight_node(n) {
+                node_errors += 1;
+                items.push(PreflightItem::new(Error, n.name.clone(), e));
+            }
+        }
+        if node_errors == 0 {
+            items.push(PreflightItem::new(Pass, "Disk images", format!("{} VM image(s) available", vms.len())));
+        }
+        let needed: u64 = vms.iter().map(|n| u64::from(n.ram_mb)).sum();
+        let reserve = self.memory_reserve_mb;
+        match host_memory_available_mb() {
+            Some(avail) if needed + reserve > avail => items.push(PreflightItem::new(
+                Warning,
+                "Memory",
+                format!(
+                    "VMs are configured for {needed} MiB but about {} MiB is free ({reserve} MiB kept for the host). Some VMs may be refused at boot.",
+                    avail.saturating_sub(reserve)
+                ),
+            )),
+            Some(avail) => items.push(PreflightItem::new(
+                Pass,
+                "Memory",
+                format!("{needed} MiB needed, {avail} MiB free"),
+            )),
+            None => {}
+        }
+        items
+    }
+
+    pub fn preflight(&self, node: &Node) -> Result<(), String> {
+        self.preflight_host()?;
+        self.preflight_node(node)
+    }
+
+    fn preflight_node(&self, node: &Node) -> Result<(), String> {
         if node.interfaces.len() > 16 {
             return Err("Maximum 16 canvas NICs".into());
         }

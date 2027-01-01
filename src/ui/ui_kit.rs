@@ -233,6 +233,66 @@ pub fn section_heading(ui: &mut egui::Ui, p: &ThemePalette, text: &str) {
     ui.add_space(SP_S - 2.0);
 }
 
+/// Guest readiness of a running VM: booting (amber), ready (green) or unverified (grey).
+pub fn guest_readiness_pill(ui: &mut egui::Ui, p: &ThemePalette, s: &crate::infra::qemu_engine::GuestStatus) {
+    use crate::infra::qemu_engine::GuestReadiness::*;
+    match s.state {
+        Booting => status_dot_pill(ui, p, &format!("Guest booting · {}s", s.uptime.as_secs()), p.warn, true),
+        Ready => status_dot_pill(ui, p, "Guest ready", p.accent, true),
+        Unverified => status_dot_pill(ui, p, "Guest unverified", p.fg_dim, false),
+    }
+}
+
+/// Section header that folds its body. The open/closed state is remembered per section title
+/// (shared across devices), and `summary` stays visible on the right while folded.
+pub fn collapsible_section(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    title: &str,
+    summary: &str,
+    default_open: bool,
+    add_body: impl FnOnce(&mut egui::Ui),
+) {
+    let id = ui.make_persistent_id(("labing_section", title));
+    let mut open = ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(default_open);
+    ui.add_space(SP_M);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.clicked() {
+        open = !open;
+        ui.ctx().data_mut(|d| d.insert_temp(id, open));
+    }
+    let col = if resp.hovered() { p.fg } else { p.fg_dim };
+    let c = rect.left_center() + Vec2::new(7.0, 0.0);
+    let tri = if open {
+        vec![c + Vec2::new(-4.0, -2.0), c + Vec2::new(4.0, -2.0), c + Vec2::new(0.0, 3.0)]
+    } else {
+        vec![c + Vec2::new(-2.0, -4.0), c + Vec2::new(-2.0, 4.0), c + Vec2::new(3.0, 0.0)]
+    };
+    ui.painter().add(egui::Shape::convex_polygon(tri, col, Stroke::NONE));
+    ui.painter().text(
+        rect.left_center() + Vec2::new(18.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        title,
+        egui::FontId::proportional(10.5),
+        col,
+    );
+    if !summary.is_empty() {
+        ui.painter().text(
+            rect.right_center() - Vec2::new(2.0, 0.0),
+            egui::Align2::RIGHT_CENTER,
+            summary,
+            egui::FontId::proportional(10.5),
+            p.fg_dim,
+        );
+    }
+    ui.painter().hline(rect.x_range(), rect.bottom(), Stroke::new(1.0_f32, p.border));
+    if open {
+        ui.add_space(SP_S - 2.0);
+        add_body(ui);
+    }
+}
+
 /// Painted LED status pill (e.g. ONLINE / POWERED OFF) with high-contrast text.
 pub fn status_dot_pill(ui: &mut egui::Ui, p: &ThemePalette, label: &str, color: Color32, lit: bool) {
     let fg = if lit { p.readable_accent(color) } else { p.fg_muted };

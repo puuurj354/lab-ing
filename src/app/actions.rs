@@ -1296,6 +1296,13 @@ impl LabingApp {
                             }
                             self.set_toast(msg.to_string(), now);
                         } else {
+                            if !std::mem::take(&mut self.preflight_cleared) {
+                                let items = self.run_lab_preflight(&lab_snap);
+                                if items.iter().any(|i| i.level != PreflightLevel::Ok) {
+                                    self.preflight_modal = Some(items);
+                                    continue;
+                                }
+                            }
                             let mut started = 0usize;
                             let mut skipped = 0usize;
                             let mut docker_started = 0usize;
@@ -1406,6 +1413,27 @@ impl LabingApp {
                 CanvasAction::ShowToast(msg) => self.set_toast(msg, now),
             }
         }
+    }
+
+    /// Writes a device's console output to `<data dir>/console-logs/` and reports the path.
+    pub(super) fn save_console_log(&mut self, node_id: u32, text: String, now: f64) {
+        let Some((lab_name, node_name)) = self
+            .active_lab()
+            .and_then(|l| l.node(node_id).map(|n| (l.name.clone(), n.name.clone())))
+        else {
+            return;
+        };
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let dir = self.qemu.host.data_dir.join("console-logs");
+        let path = dir.join(console_log_file_name(&lab_name, &node_name, stamp));
+        let msg = match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, text)) {
+            Ok(()) => format!("Saved console log: {}", path.display()),
+            Err(e) => format!("Could not save console log: {e}"),
+        };
+        self.set_toast(msg, now);
     }
 
     pub(super) fn execute_wipe_node(&mut self, nid: u32, now: f64) {
@@ -1660,6 +1688,15 @@ impl LabingApp {
 
 /// Reconciles `NodeState` of process-backed nodes in a `RealQemu` lab against the actual live
 /// QEMU/Docker/Office process sets so Undo/Redo never leaves ghost `Running` or stale `Stopped` badges.
+/// Log file name such as `lab-1-r1-1700000000.log`, safe on every filesystem.
+pub(super) fn console_log_file_name(lab: &str, node: &str, unix_secs: u64) -> String {
+    format!(
+        "{}-{}-{unix_secs}.log",
+        crate::infra::qemu_engine::sanitize_path_component(lab),
+        crate::infra::qemu_engine::sanitize_path_component(node)
+    )
+}
+
 pub(crate) fn reconcile_real_lab_node_states(
     lab: &mut Lab,
     live_qemu: &std::collections::HashSet<u32>,

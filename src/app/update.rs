@@ -84,11 +84,20 @@ impl eframe::App for LabingApp {
             }
         }
 
+        if let Some(msg) = self.startup_notice.take() {
+            // Recovery notices matter more than routine toasts, so keep them visible longer.
+            self.toast = Some((msg, now + 12.0));
+        }
+
         // If signed out, render the clean Login / Create Account screen
         if self.signed_in_user.is_none() {
             self.render_auth_screen(ctx);
             self.handle_screenshot_lifecycle(ctx);
             return;
+        }
+
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
+            self.command_palette.toggle();
         }
 
         // Global UI & Inspector font zoom shortcuts (Ctrl +/- / Ctrl 0) and smooth zoom_factor sync
@@ -457,6 +466,12 @@ impl eframe::App for LabingApp {
         }
 
         let p = ThemePalette::for_mode(self.theme);
+
+        self.canvas_view.booting_nodes = if self.current_canvas_mode() == LabMode::RealQemu {
+            self.qemu.booting_node_ids()
+        } else {
+            Default::default()
+        };
 
         // Shell layout
         self.render_sidebar(ctx, &p);
@@ -908,9 +923,13 @@ impl eframe::App for LabingApp {
                     &mut self.real_console,
                 );
                 if !rc_acts.is_empty() {
-                    let mapped: Vec<CanvasAction> = rc_acts
-                        .into_iter()
-                        .map(|a| match a {
+                    let mut mapped: Vec<CanvasAction> = Vec::new();
+                    for a in rc_acts {
+                        if let RealConsoleAction::SaveLog { node_id, text } = a {
+                            self.save_console_log(node_id, text, now);
+                            continue;
+                        }
+                        mapped.push(match a {
                             RealConsoleAction::PopOutTerminal { node_id, ssh } => {
                                 CanvasAction::OpenNativeTerminal { node_id, ssh }
                             }
@@ -918,8 +937,9 @@ impl eframe::App for LabingApp {
                             RealConsoleAction::StartNode(nid) => {
                                 CanvasAction::NodePowerToggle(nid)
                             }
-                        })
-                        .collect();
+                            RealConsoleAction::SaveLog { .. } => continue,
+                        });
+                    }
                     self.handle_canvas_actions(mapped, now);
                 }
             }
@@ -1244,9 +1264,16 @@ impl eframe::App for LabingApp {
         }
 
         self.render_auxiliary_popups(ctx, &p, now);
+        self.render_command_palette_overlay(ctx, &p, now);
 
         if self.workspace_dirty {
-            self.persist_active_workspace();
+            // Coalesce bursts of edits (e.g. dragging) into at most one disk write per second.
+            if now - self.last_persist_time >= 1.0 {
+                self.last_persist_time = now;
+                self.persist_active_workspace();
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(500));
+            }
         }
 
         self.handle_screenshot_lifecycle(ctx);

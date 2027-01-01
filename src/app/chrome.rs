@@ -438,6 +438,18 @@ impl LabingApp {
                 });
 
                 ui.add_space(12.0);
+                if !self.sidebar_collapsed {
+                    let hint = if cfg!(target_os = "macos") { "Search…    Cmd K" } else { "Search…    Ctrl K" };
+                    let search = egui::Button::new(RichText::new(hint).size(12.0).color(p.fg_dim))
+                        .fill(p.bg_elev_2)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(Vec2::new(ui.available_width(), 30.0));
+                    if ui.add(search).on_hover_text("Find devices and run commands").clicked() {
+                        self.command_palette.toggle();
+                    }
+                    ui.add_space(10.0);
+                }
                 ui.separator();
                 ui.add_space(8.0);
 
@@ -470,6 +482,10 @@ impl LabingApp {
                     self.sidebar_nav_item(ui, p, pg, label);
                 }
 
+                if !self.sidebar_collapsed {
+                    self.render_device_explorer(ui, p);
+                }
+
                 // Bottom footer: collapse toggle & version label
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     let col_lbl = if self.sidebar_collapsed { ">" } else { "< Collapse" };
@@ -482,6 +498,99 @@ impl LabingApp {
                     }
                 });
             });
+    }
+
+    /// Compact device list under the navigation: status at a glance, click to select and jump to a device.
+    fn render_device_explorer(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
+        let Some(idx) = self.active_lab_idx else {
+            return;
+        };
+        // Leave room for the collapse button and version label pinned to the bottom.
+        let room = ui.available_height() - 64.0;
+        if room < 120.0 {
+            return;
+        }
+        let lab = &self.saved_labs[idx];
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("DEVICES").size(10.0).strong().color(p.fg_dim));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let up = lab.running_count();
+                ui.label(RichText::new(format!("{up}/{} up", lab.nodes.len())).size(10.0).color(p.fg_dim));
+            });
+        });
+        ui.add_space(4.0);
+        ui.add(
+            egui::TextEdit::singleline(&mut self.explorer_filter)
+                .hint_text("Filter devices…")
+                .desired_width(f32::INFINITY),
+        );
+        ui.add_space(4.0);
+
+        let needle = self.explorer_filter.trim().to_lowercase();
+        let mut rows: Vec<&Node> = lab
+            .nodes
+            .iter()
+            .filter(|n| needle.is_empty() || n.name.to_lowercase().contains(&needle))
+            .collect();
+        rows.sort_by_key(|n| super::palette::natural_name_key(&n.name));
+
+        let booting = self.qemu.booting_node_ids();
+        let mut clicked: Option<u32> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("labing_device_explorer")
+            .max_height((room - 64.0).max(60.0))
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                if rows.is_empty() {
+                    ui.label(RichText::new("No devices").size(11.5).color(p.fg_dim));
+                }
+                for n in rows {
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), egui::Sense::click());
+                    let selected = self.canvas_view.selected_node == Some(n.id)
+                        || self.canvas_view.selected_nodes.contains(&n.id);
+                    if selected {
+                        ui.painter().rect_filled(
+                            rect,
+                            CornerRadius::same(6),
+                            p.tint(p.primary, if p.is_dark() { 40 } else { 24 }),
+                        );
+                    } else if resp.hovered() {
+                        ui.painter().rect_filled(rect, CornerRadius::same(6), p.bg_hover);
+                    }
+                    let dot = match n.state {
+                        NodeState::Running if booting.contains(&n.id) => p.warn,
+                        NodeState::Running => p.accent,
+                        NodeState::Booting => p.warn,
+                        NodeState::Fault => p.danger,
+                        NodeState::Stopped => p.fg_dim,
+                    };
+                    ui.painter().circle_filled(rect.left_center() + Vec2::new(11.0, 0.0), 3.4, dot);
+                    let clip = ui.painter().with_clip_rect(rect.shrink2(Vec2::new(2.0, 0.0)));
+                    clip.text(
+                        rect.left_center() + Vec2::new(24.0, 0.0),
+                        Align2::LEFT_CENTER,
+                        &n.name,
+                        egui::FontId::proportional(12.5),
+                        if selected { p.fg } else { p.fg_muted },
+                    );
+                    clip.text(
+                        rect.right_center() - Vec2::new(6.0, 0.0),
+                        Align2::RIGHT_CENTER,
+                        n.kind.label(),
+                        egui::FontId::proportional(10.0),
+                        p.fg_dim,
+                    );
+                    if resp.on_hover_text(format!("{} · {} · {}", n.name, n.kind.label(), n.state.label())).clicked() {
+                        clicked = Some(n.id);
+                    }
+                }
+            });
+        if let Some(id) = clicked {
+            let now = ui.ctx().input(|i| i.time);
+            self.focus_device(id, now);
+        }
     }
 
     pub(super) fn sidebar_nav_item(&mut self, ui: &mut egui::Ui, p: &ThemePalette, target: Page, label: &str) {

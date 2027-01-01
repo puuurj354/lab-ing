@@ -128,6 +128,21 @@ impl SerialSession {
         lines
     }
 
+    /// The last `n` output lines plus the unfinished line being typed (a prompt has no newline).
+    pub fn tail_lines(&self, n: usize) -> Vec<String> {
+        let mut lines: Vec<String> = self
+            .output
+            .lock()
+            .map(|o| o.iter().rev().take(n).rev().cloned().collect())
+            .unwrap_or_default();
+        if let Ok(part) = self.partial_line.lock() {
+            if !part.is_empty() {
+                lines.push(part.clone());
+            }
+        }
+        lines
+    }
+
     #[allow(dead_code)]
     pub fn is_connected(&self) -> bool {
         self.connected.load(Ordering::Relaxed)
@@ -149,6 +164,7 @@ pub(super) struct RunningVm {
     pub(super) serial: SerialSession,
     pub(super) port_sockets_stop: Arc<AtomicBool>,
     pub(super) relay_handles: Vec<JoinHandle<()>>,
+    pub(super) readiness: super::readiness::ReadinessTracker,
 }
 
 pub struct QemuRuntimeManager {
@@ -157,6 +173,10 @@ pub struct QemuRuntimeManager {
     pub(super) vms: HashMap<u32, RunningVm>,
     pub profiles: Vec<HardwareProfile>,
     pub memory_reserve_mb: u64,
+    /// Hold back dependents (`boot_after`) until the guest prints a prompt, not just until QEMU runs.
+    pub wait_for_guest_ready: bool,
+    /// Seconds before a guest with no recognizable prompt is reported as unverified.
+    pub guest_ready_timeout_secs: u64,
     pub(super) disk_jobs: HashSet<u32>,
     pub fabric: Arc<Mutex<FabricShared>>,
     pub events: VecDeque<String>,
@@ -184,6 +204,8 @@ impl QemuRuntimeManager {
             queue: VecDeque::new(),
             profiles: Vec::new(),
             memory_reserve_mb: 512,
+            wait_for_guest_ready: false,
+            guest_ready_timeout_secs: super::readiness::DEFAULT_TIMEOUT_SECS,
             disk_jobs: HashSet::new(),
             next_boot: Instant::now(),
             fabric_started_at: Instant::now(),
@@ -228,6 +250,20 @@ impl QemuRuntimeManager {
 
     pub fn running_node_ids(&self) -> Vec<u32> {
         self.vms.keys().copied().collect()
+    }
+
+    /// Guest readiness of a running VM, or `None` when it is not running.
+    pub fn guest_status(&self, node_id: u32) -> Option<super::readiness::GuestStatus> {
+        self.vms.get(&node_id).map(|v| v.readiness.status())
+    }
+
+    /// Running VMs whose guest has not shown a prompt yet.
+    pub fn booting_node_ids(&self) -> std::collections::HashSet<u32> {
+        self.vms
+            .iter()
+            .filter(|(_, v)| v.readiness.state() == super::readiness::GuestReadiness::Booting)
+            .map(|(id, _)| *id)
+            .collect()
     }
 
     pub fn vm_info(&self, node_id: u32) -> Option<&LiveVmHandleInfo> {
@@ -677,6 +713,26 @@ impl QemuRuntimeManager {
                 let _ = vm.monitor.send(Action::Status);
                 vm.status_at = Instant::now() + Duration::from_secs(3);
             }
+            let uptime = vm.readiness.uptime();
+            let serial = &vm.serial;
+            // Never press Enter on behalf of the user at an installer menu (boot ISO attached).
+            let has_iso = lab
+                .node(nid)
+                .and_then(|n| n.qemu_iso_path.as_deref())
+                .is_some_and(|s| !s.trim().is_empty());
+            if let Some(msg) = vm.readiness.update(
+                uptime,
+                Duration::from_secs(self.guest_ready_timeout_secs),
+                serial.is_connected(),
+                || serial.tail_lines(40),
+                || {
+                    if !has_iso {
+                        serial.send_bytes(b"\r");
+                    }
+                },
+            ) {
+                messages.push((nid, msg));
+            }
             vm.info.rss_mb = read_proc_rss_mb(vm.info.pid);
             vm.info.telemetry.sample(vm.info.pid);
             if let Some(n) = lab.node_mut(nid) {
@@ -703,9 +759,13 @@ impl QemuRuntimeManager {
         if Instant::now() >= self.next_boot && !self.queue.is_empty() {
             // Start only when the prerequisite hypervisor is running (not guest service readiness).
             let ready = self.queue.iter().position(|(_, id)| {
-                lab.node(*id)
-                    .and_then(|n| n.boot_after)
-                    .is_none_or(|dep| self.vm_info(dep).is_some_and(|v| v.state == "running"))
+                lab.node(*id).and_then(|n| n.boot_after).is_none_or(|dep| {
+                    super::readiness::dependency_satisfied(
+                        self.vm_info(dep).is_some_and(|v| v.state == "running"),
+                        self.wait_for_guest_ready,
+                        self.vms.get(&dep).map(|v| v.readiness.state()),
+                    )
+                })
             });
             if let Some(pos) = ready {
                 self.queue.rotate_left(pos);
@@ -1246,6 +1306,7 @@ impl QemuRuntimeManager {
                 serial,
                 port_sockets_stop: port_stop,
                 relay_handles,
+                readiness: super::readiness::ReadinessTracker::new(),
             },
         );
         self.fabric
@@ -1308,9 +1369,10 @@ impl QemuRuntimeManager {
             });
         }
     }
-    pub fn reset_node(&self, id: u32) -> Result<String, String> {
-        let vm = self.vms.get(&id).ok_or("VM is not running")?;
+    pub fn reset_node(&mut self, id: u32) -> Result<String, String> {
+        let vm = self.vms.get_mut(&id).ok_or("VM is not running")?;
         vm.monitor.send(Action::Reset)?;
+        vm.readiness.restart(); // the guest reboots, so it is booting again
         Ok("QMP reset queued".into())
     }
 
