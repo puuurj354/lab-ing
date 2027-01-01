@@ -917,9 +917,13 @@ impl eframe::App for LabingApp {
                     &mut self.real_console,
                 );
                 if !rc_acts.is_empty() {
-                    let mapped: Vec<CanvasAction> = rc_acts
-                        .into_iter()
-                        .map(|a| match a {
+                    let mut mapped: Vec<CanvasAction> = Vec::new();
+                    for a in rc_acts {
+                        if let RealConsoleAction::SaveLog { node_id, text } = a {
+                            self.save_console_log(node_id, text, now);
+                            continue;
+                        }
+                        mapped.push(match a {
                             RealConsoleAction::PopOutTerminal { node_id, ssh } => {
                                 CanvasAction::OpenNativeTerminal { node_id, ssh }
                             }
@@ -927,8 +931,9 @@ impl eframe::App for LabingApp {
                             RealConsoleAction::StartNode(nid) => {
                                 CanvasAction::NodePowerToggle(nid)
                             }
-                        })
-                        .collect();
+                            RealConsoleAction::SaveLog { .. } => continue,
+                        });
+                    }
                     self.handle_canvas_actions(mapped, now);
                 }
             }

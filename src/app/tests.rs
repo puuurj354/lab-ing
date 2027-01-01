@@ -95,6 +95,14 @@ mod mode_switch_tests {
 }
 
 
+#[test]
+fn console_log_names_are_filesystem_safe() {
+    use super::actions::console_log_file_name;
+    let name = console_log_file_name("Lab: A/B", "R1 ../x", 42);
+    assert!(name.ends_with("-42.log"));
+    assert!(!name.contains('/') && !name.contains(".."), "{name}");
+}
+
 #[cfg(test)]
 mod undo_stack_tests {
     use super::super::*;
