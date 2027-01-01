@@ -2192,7 +2192,7 @@ impl Lab {
         let mut node = Node::new(id, name, kind, x, y, ports.max(1));
         node.ram_mb = ram_mb;
         node.cpus = cpus.max(1);
-        if self.running {
+        if self.running && self.mode == LabMode::Simulation {
             node.state = NodeState::Running;
             node.boot_progress = 1.0;
             node.cpu_pct = if kind.is_l3_router() { 4.2 } else { 1.1 };
@@ -2246,6 +2246,9 @@ impl Lab {
         }
         self.links.retain(|l| l.a_node != node_id && l.b_node != node_id);
         self.nodes.retain(|n| n.id != node_id);
+        if self.nodes.is_empty() {
+            self.running = false;
+        }
     }
 
     /// Returns true if setting `node_id.boot_after = Some(candidate_dep)` creates a dependency cycle.
@@ -2273,7 +2276,7 @@ impl Lab {
     }
 
     pub fn start_all(&mut self) {
-        self.running = true;
+        self.running = !self.nodes.is_empty();
         for n in &mut self.nodes {
             n.state = NodeState::Running;
             n.boot_progress = 1.0;

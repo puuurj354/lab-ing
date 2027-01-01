@@ -77,6 +77,12 @@ use std::path::PathBuf;
 impl eframe::App for LabingApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let now = ctx.input(|i| i.time);
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if let Some(reason) = self.lab_change_blocker() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.set_toast(reason.to_string(), now);
+            }
+        }
 
         // If signed out, render the clean Login / Create Account screen
         if self.signed_in_user.is_none() {
@@ -579,6 +585,9 @@ impl eframe::App for LabingApp {
                         &mut self.workspace_dirty,
                         &mut page_toast,
                     );
+                    if let Some(node_id) = self.runtime_page.force_request.take() {
+                        self.request_force_off(node_id);
+                    }
                 }
                 Page::BulkActions => {
                     if let Some(idx) = self.active_lab_idx {
@@ -608,8 +617,10 @@ impl eframe::App for LabingApp {
                 }
                 Page::Labs => {
                     let mut lab_context_changed = false;
+                    let blocker = self.lab_change_blocker();
                     render_labs_page(
                         ui,
+                        blocker,
                         &p,
                         &mut self.saved_labs,
                         &mut self.active_lab_idx,
@@ -648,6 +659,10 @@ impl eframe::App for LabingApp {
                                 is_ticket,
                                 is_custom,
                             } => {
+                                if let Some(reason) = self.lab_change_blocker() {
+                                    page_toast = Some(reason.to_string());
+                                    return;
+                                }
                                 let built = if is_custom {
                                     self.external_catalog.build_lab(&catalog_id)
                                 } else {
@@ -774,9 +789,11 @@ impl eframe::App for LabingApp {
                 }
                 Page::Snapshots => {
                     let mut restored_snapshot = false;
+                    let blocker = self.lab_change_blocker();
                     let active_mut = self.active_lab_idx.and_then(|i| self.saved_labs.get_mut(i));
                     render_snapshots_page(
                         ui,
+                        blocker,
                         &p,
                         active_mut,
                         &mut self.snapshots,
@@ -1235,4 +1252,3 @@ impl eframe::App for LabingApp {
         self.handle_screenshot_lifecycle(ctx);
     }
 }
-

@@ -154,6 +154,7 @@ struct ZoneModalState {
 
 #[derive(Debug, Clone)]
 enum PendingConfirmAction {
+    ForceOff { node_id: u32, pid: u32, name: String },
     DeleteNode {
         node_id: u32,
         name: String,
@@ -500,8 +501,35 @@ impl LabingApp {
         ctx.request_repaint();
     }
 
+    fn request_force_off(&mut self, node_id: u32) {
+        if let (Some(vm), Some(node)) = (
+            self.qemu.vm_info(node_id),
+            self.active_lab().and_then(|lab| lab.node(node_id)),
+        ) {
+            self.pending_confirm = Some(PendingConfirmAction::ForceOff {
+                node_id,
+                pid: vm.pid,
+                name: node.name.clone(),
+            });
+        }
+    }
+
+    // Runtime handles use lab-local node IDs. Never rebind them to a different topology.
+    fn lab_change_blocker(&self) -> Option<&'static str> {
+        if self.runtime_page.export_active() {
+            Some("Wait for the disk export to finish before continuing.")
+        } else if self.qemu.running_count() > 0 || self.qemu.has_queue()
+            || self.docker.running_count() > 0 || !self.office_mgr.running_node_ids().is_empty()
+        {
+            Some("Stop the current lab and wait for shutdown before continuing.")
+        } else {
+            None
+        }
+    }
+
     /// Stops active runtime engines and clears all lab-scoped floating windows/selections cleanly.
     pub(super) fn reset_lab_runtime_state(&mut self, stop_qemu: bool) {
+        self.pending_confirm = None;
         if stop_qemu {
             self.wireshark.stop_all(&self.qemu.fabric);
             self.qemu.stop_all();
@@ -596,9 +624,11 @@ impl LabingApp {
     }
 
     pub(super) fn sign_out(&mut self) {
+        if let Some(reason) = self.lab_change_blocker() {
+            self.set_toast(reason.to_string(), self.last_tick_time);
+            return;
+        }
         self.persist_active_workspace();
-        // Give guests time to flush disks before the runtime is torn down for another account.
-        self.qemu.shutdown_graceful_blocking(std::time::Duration::from_secs(8));
         self.reset_lab_runtime_state(true);
         self.auth_theme_applied = false;
         if let Err(err) = self.account_store.set_signed_out() {
@@ -781,6 +811,10 @@ impl LabingApp {
     }
 
     pub(super) fn switch_canvas_mode(&mut self, target_mode: LabMode, now: f64) {
+        if let Some(reason) = self.lab_change_blocker() {
+            self.set_toast(reason.to_string(), now);
+            return;
+        }
         // Save the lab currently open in the previous mode before switching away
         self.record_active_lab_for_mode();
         self.reset_lab_runtime_state(true);
@@ -857,5 +891,4 @@ pub(super) fn resolve_mode_switch_target(
     }
     labs.iter().rposition(|l| l.mode == target_mode)
 }
-
 

@@ -960,6 +960,12 @@ impl LabingApp {
                     });
                 });
             if submit_new_lab {
+                if let Some(reason) = self.lab_change_blocker() {
+                    self.set_toast(reason.into(), now);
+                    submit_new_lab = false;
+                }
+            }
+            if submit_new_lab {
                 let name = self.new_lab_modal.name.trim().to_string();
                 if !name.is_empty() {
                     self.reset_lab_runtime_state(true);
@@ -970,7 +976,6 @@ impl LabingApp {
                         self.new_lab_modal.description.trim().to_string(),
                     );
                     new_lab.mode = self.new_lab_modal.mode;
-                    new_lab.running = self.new_lab_modal.mode == LabMode::Simulation;
                     self.saved_labs.push(new_lab);
                     self.active_lab_idx = Some(self.saved_labs.len() - 1);
                     self.preferred_mode = self.new_lab_modal.mode;
@@ -1014,6 +1019,10 @@ impl LabingApp {
                     ui.horizontal(|ui| {
                         if self.yaml_modal.is_import {
                             if primary_button(ui, p, "Import Lab").clicked() {
+                                if let Some(reason) = self.lab_change_blocker() {
+                                    self.set_toast(reason.into(), now);
+                                    return;
+                                }
                                 match serde_yaml::from_str::<Lab>(&self.yaml_modal.text) {
                                     Ok(mut imported) => {
                                         self.reset_lab_runtime_state(true);
@@ -1179,6 +1188,11 @@ impl LabingApp {
                 confirmed = true;
             }
             let (title, body, cta) = match &pending {
+                PendingConfirmAction::ForceOff { name, .. } => (
+                    format!("Force power off {name}?"),
+                    "This skips guest shutdown. Unsaved changes may be lost and disk writes interrupted.".to_string(),
+                    "Force Power Off",
+                ),
                 PendingConfirmAction::DeleteNode { name, cables, .. } => {
                     let cable_note = if *cables == 0 {
                         "This device has no connected cables.".to_string()
@@ -1237,6 +1251,25 @@ impl LabingApp {
             if confirmed {
                 self.pending_confirm = None;
                 match pending {
+                    PendingConfirmAction::ForceOff { node_id, pid, .. } => {
+                        if self.qemu.vm_info(node_id).map(|vm| vm.pid) != Some(pid) {
+                            self.set_toast("VM changed or stopped. Force off cancelled.".into(), now);
+                            return;
+                        }
+                        let msg = self.qemu.stop_node(node_id, false);
+                        if !self.qemu.is_running(node_id) {
+                            let busy = self.qemu.has_queue() || self.qemu.running_count() > 0;
+                            if let Some(lab) = self.active_lab_mut() {
+                                if let Some(n) = lab.node_mut(node_id) {
+                                    n.state = NodeState::Stopped;
+                                    n.cpu_pct = 0.0;
+                                    n.mem_used_mb = 0;
+                                }
+                                lab.running = busy || lab.running_count() > 0;
+                            }
+                        }
+                        self.set_toast(msg, now);
+                    }
                     PendingConfirmAction::DeleteNode { node_id, .. } => self.execute_delete_node(node_id, now),
                     PendingConfirmAction::DeleteNodes { node_ids, .. } => self.execute_delete_nodes(node_ids, now),
                     PendingConfirmAction::WipeNode { node_id, .. } => self.execute_wipe_node(node_id, now),

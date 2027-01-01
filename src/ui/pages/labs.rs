@@ -121,6 +121,7 @@ pub fn render_empty_workspace_card(
 #[allow(clippy::too_many_arguments)]
 pub fn render_labs_page(
     ui: &mut egui::Ui,
+    blocker: Option<&str>,
     p: &ThemePalette,
     saved_labs: &mut Vec<Lab>,
     active_lab_idx: &mut Option<usize>,
@@ -380,6 +381,14 @@ pub fn render_labs_page(
                     }
                 });
 
+                if let Some(reason) = blocker {
+                    if switch_to.is_some_and(|i| Some(i) != *active_lab_idx)
+                        || delete_idx.is_some_and(|i| Some(i) == *active_lab_idx)
+                    {
+                        *toast = Some(reason.to_string());
+                        return;
+                    }
+                }
                 if let Some(idx) = switch_to {
                     if *active_lab_idx != Some(idx) {
                         *lab_context_changed = true;
