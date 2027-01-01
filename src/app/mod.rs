@@ -27,6 +27,7 @@ use crate::infra::office_engine::{wall_clock_date_hms, OfficeDeviceManager};
 use crate::infra::pcap_capture::{CaptureEncapsulation, CaptureTarget, WiresharkManager};
 #[allow(unused_imports)]
 use crate::infra::qemu_engine::{
+    PreflightItem, PreflightLevel,
     build_office_vm_provision_script, compute_guest_port_mapping, infer_kind_from_filename,
     is_proxmox_node, node_has_host_port_forwards, AsyncFilePicker, FilePickResult,
     FilePickerContext, QemuRuntimeManager,
@@ -313,6 +314,8 @@ pub struct LabingApp {
     pub rename_modal: RenameModalState,
     zone_modal: ZoneModalState,
     pending_confirm: Option<PendingConfirmAction>,
+    preflight_modal: Option<Vec<PreflightItem>>,
+    preflight_cleared: bool,
     pub capture_win: CaptureWindowState,
 
     pub toast: Option<(String, f64)>,
@@ -416,6 +419,8 @@ impl LabingApp {
             rename_modal: RenameModalState::default(),
             zone_modal: ZoneModalState::default(),
             pending_confirm: None,
+            preflight_modal: None,
+            preflight_cleared: false,
             capture_win: CaptureWindowState::default(),
             toast: None,
             sim_tick: 0,
@@ -507,6 +512,36 @@ impl LabingApp {
         ctx.request_repaint();
     }
 
+    /// Lab-wide readiness report for starting a Real VM lab (QEMU, Docker).
+    fn run_lab_preflight(&mut self, lab: &Lab) -> Vec<PreflightItem> {
+        let mut items = self.qemu.preflight_lab(lab);
+        let containers = lab.nodes.iter().filter(|n| n.is_docker_node() && !self.docker.is_running(n.id)).count();
+        if containers > 0 {
+            if self.docker.host.docker_bin.is_none() {
+                items.push(PreflightItem::new(
+                    PreflightLevel::Error,
+                    "Docker",
+                    format!("Docker CLI not found; {containers} container device(s) cannot start"),
+                ));
+            } else {
+                if !self.docker.host.daemon_ready {
+                    self.docker.host.refresh();
+                }
+                if self.docker.host.daemon_ready {
+                    items.push(PreflightItem::new(PreflightLevel::Ok, "Docker", "Daemon reachable"));
+                } else {
+                    let why = self.docker.host.daemon_error.clone().unwrap_or_else(|| "daemon not running".into());
+                    items.push(PreflightItem::new(
+                        PreflightLevel::Error,
+                        "Docker",
+                        format!("{why}; {containers} container device(s) cannot start"),
+                    ));
+                }
+            }
+        }
+        items
+    }
+
     fn request_force_off(&mut self, node_id: u32) {
         if let (Some(vm), Some(node)) = (
             self.qemu.vm_info(node_id),
@@ -536,6 +571,7 @@ impl LabingApp {
     /// Stops active runtime engines and clears all lab-scoped floating windows/selections cleanly.
     pub(super) fn reset_lab_runtime_state(&mut self, stop_qemu: bool) {
         self.pending_confirm = None;
+        self.preflight_modal = None;
         if stop_qemu {
             self.wireshark.stop_all(&self.qemu.fabric);
             self.qemu.stop_all();

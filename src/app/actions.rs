@@ -1296,6 +1296,13 @@ impl LabingApp {
                             }
                             self.set_toast(msg.to_string(), now);
                         } else {
+                            if !std::mem::take(&mut self.preflight_cleared) {
+                                let items = self.run_lab_preflight(&lab_snap);
+                                if items.iter().any(|i| i.level != PreflightLevel::Ok) {
+                                    self.preflight_modal = Some(items);
+                                    continue;
+                                }
+                            }
                             let mut started = 0usize;
                             let mut skipped = 0usize;
                             let mut docker_started = 0usize;

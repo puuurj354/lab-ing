@@ -1279,6 +1279,61 @@ impl LabingApp {
             }
         }
 
+        if let Some(items) = self.preflight_modal.clone() {
+            let has_errors = items.iter().any(|i| i.level == PreflightLevel::Error);
+            let mut open = true;
+            let mut start = false;
+            let mut cancel = false;
+            egui::Window::new("Lab Preflight Check")
+                .id(egui::Id::new("labing_preflight_modal"))
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_min_width(460.0);
+                    for item in &items {
+                        ui.horizontal_wrapped(|ui| {
+                            let (tag, col) = match item.level {
+                                PreflightLevel::Ok => ("OK", p.accent),
+                                PreflightLevel::Warning => ("WARNING", p.warn),
+                                PreflightLevel::Error => ("ERROR", p.danger),
+                            };
+                            ui.label(RichText::new(tag).monospace().strong().size(11.5).color(col));
+                            ui.label(RichText::new(&item.subject).strong().color(p.fg));
+                            ui.label(RichText::new(&item.message).color(p.fg_muted));
+                        });
+                    }
+                    ui.add_space(12.0);
+                    if has_errors {
+                        notice_banner(
+                            ui,
+                            p,
+                            "Devices with errors will not start. You can still start the rest.",
+                            p.danger,
+                        );
+                        ui.add_space(8.0);
+                    }
+                    ui.horizontal(|ui| {
+                        let cta = if has_errors { "Start Available Devices" } else { "Start Lab" };
+                        if primary_button(ui, p, cta).clicked() {
+                            start = true;
+                        }
+                        if subtle_button(ui, p, "Cancel", false).clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            if start {
+                self.preflight_modal = None;
+                self.preflight_cleared = true;
+                self.handle_canvas_actions(vec![CanvasAction::ToggleLabPower], now);
+                self.preflight_cleared = false;
+            } else if cancel || !open {
+                self.preflight_modal = None;
+            }
+        }
+
         // Toast notification overlay at bottom-right
         if let Some((msg, expires)) = &self.toast {
             if now < *expires {
