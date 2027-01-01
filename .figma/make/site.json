@@ -1,0 +1,10 @@
+{
+  "description": "Serves the repository’s existing application and assets at the root URL, helping users access and verify the live app while preserving its current behavior.",
+  "robots": {
+    "index": false
+  },
+  "accessibility": {
+    "addBypassLinks": false,
+    "ignoreReducedMotion": false
+  }
+}
