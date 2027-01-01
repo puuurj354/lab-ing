@@ -2239,9 +2239,33 @@ impl Lab {
     }
 
     pub fn delete_node(&mut self, node_id: u32) {
-        for n in &mut self.nodes {if n.boot_after==Some(node_id){n.boot_after=None;}}
+        for n in &mut self.nodes {
+            if n.boot_after == Some(node_id) {
+                n.boot_after = None;
+            }
+        }
         self.links.retain(|l| l.a_node != node_id && l.b_node != node_id);
         self.nodes.retain(|n| n.id != node_id);
+    }
+
+    /// Returns true if setting `node_id.boot_after = Some(candidate_dep)` creates a dependency cycle.
+    pub fn boot_after_creates_cycle(&self, node_id: u32, candidate_dep: u32) -> bool {
+        if node_id == candidate_dep {
+            return true;
+        }
+        let mut cursor = Some(candidate_dep);
+        let mut hops = 0usize;
+        while let Some(cur) = cursor {
+            if cur == node_id {
+                return true;
+            }
+            hops += 1;
+            if hops > self.nodes.len() {
+                return true;
+            }
+            cursor = self.node(cur).and_then(|n| n.boot_after);
+        }
+        false
     }
 
     pub fn delete_link(&mut self, link_id: u32) {

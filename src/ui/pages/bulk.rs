@@ -418,7 +418,7 @@ fn render_qemu_bulk_page(
                                         ok_dk += 1;
                                     }
                                 } else if QemuRuntimeManager::is_vm_node(n) {
-                                    qemu.schedule(&snap,n);
+                                    qemu.schedule(&snap, n);
                                     ok_vm += 1;
                                 } else if let Some(nm) = lab.node_mut(n.id) {
                                     nm.state = NodeState::Running;
@@ -440,11 +440,28 @@ fn render_qemu_bulk_page(
                             *toast = Some(format!("Queued QMP reset to {cnt} VM(s)"));
                         }
                         if icon_action_button(ui, p, UiIcon::Power, "Stop All", None, BtnKind::Danger, false).clicked() {
-                            qemu.shutdown_all();
                             docker.stop_all();
-                            lab.stop_all();
+                            let vm_msg = if qemu.all_vms_shutting_down() {
+                                qemu.stop_all();
+                                "Force-stopped remaining QEMU VMs & Docker containers"
+                            } else if qemu.running_count() > 0 {
+                                qemu.shutdown_all();
+                                "Requested graceful VM shutdown (click again to force off) & stopped Docker"
+                            } else {
+                                qemu.cancel_queue();
+                                "Cancelled VM boot queue & stopped Docker containers"
+                            };
+                            for n in &mut lab.nodes {
+                                if !qemu.is_running(n.id) {
+                                    n.state = NodeState::Stopped;
+                                    n.cpu_pct = 0.0;
+                                    n.mem_used_mb = 0;
+                                }
+                            }
+                            lab.running = qemu.running_count() > 0
+                                || lab.nodes.iter().any(|n| n.state == NodeState::Running);
                             *workspace_dirty = true;
-                            *toast = Some("Requested VM shutdown and stopped Docker containers".to_string());
+                            *toast = Some(vm_msg.to_string());
                         }
                     });
                 },

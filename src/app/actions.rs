@@ -429,19 +429,20 @@ impl LabingApp {
                         l.node(nid).cloned().map(|n| (l.id.clone(), n))
                     });
                     if let Some((lab_id, node)) = info {
-                        match self.qemu.export_node_disk_as_base_image(&lab_id, &node) {
-                            Ok(img) => {
-                                self.toast = Some((
-                                    format!(
-                                        "Saved reusable base image '{}' ({} MB) — ready in Device Images!",
-                                        img.label, img.size_mb
-                                    ),
-                                    now + 5.0,
-                                ));
-                            }
-                            Err(err) => {
-                                self.toast = Some((err, now + 5.0));
-                            }
+                        let acct = self
+                            .signed_in_user
+                            .as_ref()
+                            .map(|u| u.username.as_str())
+                            .unwrap_or("admin");
+                        match self.runtime_page.start_background_export(
+                            &mut self.qemu,
+                            acct,
+                            &lab_id,
+                            node,
+                            false,
+                        ) {
+                            Ok(msg) => self.set_toast(msg, now),
+                            Err(err) => self.set_toast(err, now),
                         }
                     }
                 }
@@ -1266,13 +1267,32 @@ impl LabingApp {
                     };
                     if lab_snap.mode == LabMode::RealQemu {
                         if lab_snap.running {
-                            self.qemu.shutdown_all();
                             self.docker.stop_all();
                             self.office_mgr.stop_all();
+                            let msg = if self.qemu.all_vms_shutting_down() {
+                                self.qemu.stop_all();
+                                "Force-stopped remaining QEMU VMs, Docker containers & office devices"
+                            } else if self.qemu.running_count() > 0 {
+                                self.qemu.shutdown_all();
+                                "Graceful VM shutdown requested (click Stop again to force off); Docker & office devices stopped"
+                            } else {
+                                self.qemu.cancel_queue();
+                                "Cancelled VM boot queue; Docker & office devices stopped"
+                            };
+                            let running_vms: std::collections::HashSet<u32> =
+                                self.qemu.running_node_ids().into_iter().collect();
                             if let Some(lab) = self.active_lab_mut() {
-                                lab.stop_all();
+                                for n in &mut lab.nodes {
+                                    if !running_vms.contains(&n.id) {
+                                        n.state = NodeState::Stopped;
+                                        n.cpu_pct = 0.0;
+                                        n.mem_used_mb = 0;
+                                    }
+                                }
+                                lab.running = !running_vms.is_empty()
+                                    || lab.nodes.iter().any(|n| n.state == NodeState::Running);
                             }
-                            self.set_toast("VM shutdown requested; Docker and office devices stopped".to_string(), now);
+                            self.set_toast(msg.to_string(), now);
                         } else {
                             let mut started = 0usize;
                             let mut docker_started = 0usize;
@@ -1327,8 +1347,8 @@ impl LabingApp {
                                     built_in_started += 1;
                                     continue;
                                 }
-                                self.qemu.schedule(&lab_snap,n);
-                                started+=1;
+                                self.qemu.schedule(&lab_snap, n);
+                                started += 1;
                             }
                             if let Some(lab) = self.active_lab_mut() {
                                 lab.running = started > 0 || docker_started > 0 || built_in_started > 0;

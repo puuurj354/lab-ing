@@ -214,18 +214,6 @@ impl QemuRuntimeManager {
         self.vm_lab_dir(lab_id).join(format!("node-{node_id}.qcow2")).is_file()
     }
 
-    /// Flattens a stopped VM's overlay disk (`node-<id>.qcow2`) into a standalone reusable base image
-    /// in `~/.local/share/lab-ing/images/` and registers it in the VM Disk catalog.
-    pub fn export_node_disk_as_base_image(
-        &mut self,
-        lab_id: &str,
-        node: &Node,
-    ) -> Result<DiscoveredImage, String> {
-        let job = self.prepare_disk_export(lab_id, node)?;
-        let result = job.run();
-        self.finish_disk_export(&job, result)
-    }
-
     pub fn fabric_started_at(&self) -> Instant {
         self.fabric_started_at
     }
@@ -738,7 +726,9 @@ impl QemuRuntimeManager {
                     if let Some(node) = lab.node(nid).cloned() {
                         match self.start_node(lab, &node) {
                             Ok(_) => {
-                                lab.node_mut(nid).unwrap().state = crate::domain::model::NodeState::Running;
+                                if let Some(nm) = lab.node_mut(nid) {
+                                    nm.state = crate::domain::model::NodeState::Running;
+                                }
                                 self.sync_fabric(lab);
                             }
                             Err(e) => self.record(nid, format!("Start failed: {e}")),
@@ -788,6 +778,12 @@ impl QemuRuntimeManager {
     pub fn cancel_queue(&mut self) {
         self.queue.clear();
         self.next_boot = Instant::now();
+    }
+    pub fn is_shutting_down(&self, id: u32) -> bool {
+        self.vms.get(&id).is_some_and(|v| v.shutdown.is_some())
+    }
+    pub fn all_vms_shutting_down(&self) -> bool {
+        !self.vms.is_empty() && self.vms.values().all(|v| v.shutdown.is_some())
     }
     pub fn pause(&self, id: u32, paused: bool) -> Result<(), String> {
         self.vms.get(&id).ok_or("VM not running")?.monitor.send(if paused {
@@ -1012,17 +1008,30 @@ impl QemuRuntimeManager {
                     .any(|n| (n.management_port()..n.management_port() + 10).contains(&port))
         };
         let con = reserve_tcp(console_tcp_port(node.id), 24000, 900, reserved)?;
-        let con_port = con.local_addr().unwrap().port();
+        let con_port = con
+            .local_addr()
+            .map_err(|e| format!("Failed reading reserved serial port: {e}"))?
+            .port();
         let proxy = reserve_tcp(console_proxy_port(node.id), 25000, 900, reserved)?;
-        let proxy_port = proxy.local_addr().unwrap().port();
+        let proxy_port = proxy
+            .local_addr()
+            .map_err(|e| format!("Failed reading reserved proxy port: {e}"))?
+            .port();
         let has_desktop = Self::is_desktop_node(node);
         let vnc = if has_desktop {
             Some(reserve_tcp(vnc_tcp_port(node.id), 5910, 80, reserved)?)
         } else {
             None
         };
-        let vnc_port = vnc.as_ref().map(|l| l.local_addr().unwrap().port());
-        let vnc_disp = vnc_port.unwrap_or(5910) - 5900;
+        let vnc_port = match vnc.as_ref() {
+            Some(l) => Some(
+                l.local_addr()
+                    .map_err(|e| format!("Failed reading reserved VNC port: {e}"))?
+                    .port(),
+            ),
+            None => None,
+        };
+        let vnc_disp = vnc_port.unwrap_or(5910).saturating_sub(5900);
         let winbox_port = node.management_port();
         let ssh_port = winbox_port + 1;
         let web_port = winbox_port + 2;
@@ -1234,7 +1243,11 @@ impl QemuRuntimeManager {
                 relay_handles,
             },
         );
-        self.fabric.lock().unwrap().vm_slots.insert(node.id, slot);
+        self.fabric
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .vm_slots
+            .insert(node.id, slot);
         self.record(node.id, format!("Started PID {pid} ({accel})"));
         self.sync_fabric(lab);
 
@@ -1277,7 +1290,11 @@ impl QemuRuntimeManager {
         if let Some(vm) = self.vms.remove(&id) {
             vm.serial.stop();
             vm.port_sockets_stop.store(true, Ordering::Relaxed);
-            self.fabric.lock().unwrap().vm_slots.remove(&id);
+            self.fabric
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .vm_slots
+                .remove(&id);
             let _ = fs::remove_file(vm.info.qmp_sock);
             thread::spawn(move || {
                 for h in vm.relay_handles {
@@ -1376,8 +1393,12 @@ impl Drop for QemuRuntimeManager {
 }
 
 fn reserve_tcp(preferred: u16, base: u16, count: u16, used: impl Fn(u16) -> bool) -> Result<TcpListener, String> {
+    if count == 0 {
+        return Err(format!("Empty TCP port pool starting at {base}"));
+    }
+    let offset = preferred.saturating_sub(base) % count;
     (0..count)
-        .map(|i| base + (preferred - base + i) % count)
+        .map(|i| base.saturating_add((offset + i) % count))
         .filter(|&p| !used(p))
         .find_map(|p| TcpListener::bind(("127.0.0.1", p)).ok())
         .ok_or_else(|| format!("No free TCP port in pool starting at {base}"))

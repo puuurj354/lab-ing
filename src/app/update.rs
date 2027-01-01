@@ -318,8 +318,19 @@ impl eframe::App for LabingApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
 
-        self.poll_clone_job();
-        if self.qemu.running_count() > 0 || self.qemu.has_queue() || self.runtime_page.clone_active() {
+        let current_acct = self.signed_in_user.as_ref().map(|u| u.username.clone());
+        let p_poll = ThemePalette::for_mode(self.theme);
+        if let Some(msg) = self.runtime_page.poll_background_export(
+            &mut self.qemu,
+            &mut self.saved_labs,
+            current_acct.as_deref(),
+            &mut self.workspace_dirty,
+            p_poll.accent,
+            p_poll.danger,
+        ) {
+            self.set_toast(msg, now);
+        }
+        if self.qemu.running_count() > 0 || self.qemu.has_queue() || self.runtime_page.export_active() {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
         // Periodic live simulation tick
@@ -549,7 +560,26 @@ impl eframe::App for LabingApp {
                         );
                     }
                 }
-                Page::Runtime => self.render_runtime(ui,&p),
+                Page::Runtime => {
+                    let acct = self
+                        .signed_in_user
+                        .as_ref()
+                        .map(|u| u.username.clone())
+                        .unwrap_or_else(|| "admin".to_string());
+                    let active_lab = self.active_lab_idx.map(|i| &mut self.saved_labs[i]);
+                    render_runtime_page(
+                        ui,
+                        &p,
+                        active_lab,
+                        &acct,
+                        &mut self.qemu,
+                        &mut self.runtime_page,
+                        &mut self.real_console,
+                        &mut go_topology,
+                        &mut self.workspace_dirty,
+                        &mut page_toast,
+                    );
+                }
                 Page::BulkActions => {
                     if let Some(idx) = self.active_lab_idx {
                         render_bulk_page(

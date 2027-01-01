@@ -823,7 +823,9 @@ fn draw_nav_icon(painter: &egui::Painter, page: Page, c: Pos2, col: Color32) {
             }
         }
         Page::Runtime => {
-            for (dx,h) in [(-5.,3.),(0.,7.),(5.,5.)] {painter.line_segment([c+Vec2::new(dx,6.),c+Vec2::new(dx,-h)],s);}
+            for (dx, h) in [(-5.0_f32, 3.0_f32), (0.0, 7.0), (5.0, 5.0)] {
+                painter.line_segment([c + Vec2::new(dx, 6.0), c + Vec2::new(dx, -h)], s);
+            }
         }
         Page::BulkActions => {
             let pts = vec![

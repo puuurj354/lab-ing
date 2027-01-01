@@ -4,7 +4,6 @@ mod actions;
 mod chrome;
 mod popups;
 mod update;
-mod runtime_page;
 
 #[cfg(test)]
 mod tests;
@@ -265,7 +264,7 @@ pub struct LabingApp {
     pub workspace_dirty: bool,
     pub last_saved_label: String,
 
-    runtime_page: runtime_page::RuntimePage,
+    pub runtime_page: RuntimePageState,
     pub qemu: QemuRuntimeManager,
     pub docker: DockerRuntimeManager,
     pub wireshark: WiresharkManager,
@@ -370,7 +369,7 @@ impl LabingApp {
             undo_stack: LabUndoStack::default(),
             workspace_dirty: false,
             last_saved_label: "Synced".to_string(),
-            runtime_page: Default::default(),
+            runtime_page: RuntimePageState::default(),
             qemu,
             docker,
             wireshark,
@@ -520,7 +519,7 @@ impl LabingApp {
         self.proxmox_panel_states.clear();
         self.consoles.clear();
         self.real_console.reset();
-        self.runtime_page=Default::default();
+        self.runtime_page.reset_ui_only();
         self.real_verify_running = false;
         if let Ok(mut g) = self.real_verify_slot.lock() {
             *g = None;

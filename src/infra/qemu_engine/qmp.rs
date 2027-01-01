@@ -126,7 +126,7 @@ impl Monitor {
         self.tx.try_send(a).map_err(|e| format!("QMP queue: {e}"))
     }
     pub fn link(&self, i: usize, up: bool) {
-        let mut l = self.links.lock().unwrap();
+        let mut l = self.links.lock().unwrap_or_else(|e| e.into_inner());
         if !l.pending.contains_key(&i)
             && l.confirmed.get(&i) != Some(&up)
             && self.send(Action::Link(i, up)).is_ok()
@@ -136,7 +136,7 @@ impl Monitor {
     }
     pub fn poll(&self) -> Option<Reply> {
         let (a, res) = self.rx.try_recv().ok()?;
-        let mut l = self.links.lock().unwrap();
+        let mut l = self.links.lock().unwrap_or_else(|e| e.into_inner());
         if let Action::Link(i, up) = a {
             l.pending.remove(&i);
             if res.is_ok() {

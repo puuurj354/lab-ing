@@ -144,7 +144,7 @@ impl Default for FabricLinkRule {
 
 #[derive(Default)]
 pub struct FabricShared {
-    pub vm_slots: HashMap<u32,u32>,
+    pub vm_slots: HashMap<u32, u32>,
     pub links: Arc<Vec<FabricLinkRule>>,
     pub l2_nodes: Arc<HashMap<u32, FabricL2Node>>,
     pub switch_mac_tables: HashMap<u32, HashMap<(u16, [u8; 6]), FabricMacEntry>>,
@@ -715,9 +715,11 @@ pub fn spawn_fabric_port_relay(
     stop: Arc<AtomicBool>,
     started_at: Instant,
 ) -> Option<JoinHandle<()>> {
-    spawn_slotted_relay(src_node,src_node,src_port_idx,fabric,stop,started_at)
+    spawn_slotted_relay(src_node, src_node, src_port_idx, fabric, stop, started_at)
 }
-pub(super) fn spawn_slotted_relay(slot:u32,
+
+pub(super) fn spawn_slotted_relay(
+    slot: u32,
     src_node: u32,
     src_port_idx: usize,
     fabric: Arc<Mutex<FabricShared>>,

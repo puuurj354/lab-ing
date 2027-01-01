@@ -1202,3 +1202,27 @@ fn start_is_refused_when_guest_ram_cannot_fit_on_the_host() {
     assert!(!q.is_running(1));
     fs::remove_dir_all(tmp).unwrap();
 }
+
+#[test]
+fn boot_after_cycle_detection_and_shutdown_state_guards() {
+    let mut lab = Lab::empty("cycle-test".into(), "Cycle Test".into(), String::new());
+    let a = lab.add_node("R1".into(), NodeKind::Router, 0.0, 0.0, 2, 256, 1);
+    let b = lab.add_node("R2".into(), NodeKind::Router, 100.0, 0.0, 2, 256, 1);
+    let c = lab.add_node("R3".into(), NodeKind::Router, 200.0, 0.0, 2, 256, 1);
+
+    assert!(lab.boot_after_creates_cycle(a, a));
+    assert!(!lab.boot_after_creates_cycle(b, a));
+    lab.node_mut(b).unwrap().boot_after = Some(a);
+    assert!(lab.boot_after_creates_cycle(a, b));
+    assert!(!lab.boot_after_creates_cycle(c, b));
+    lab.node_mut(c).unwrap().boot_after = Some(b);
+    assert!(lab.boot_after_creates_cycle(a, c));
+
+    // Deleting a node clears references to it
+    lab.delete_node(b);
+    assert_eq!(lab.node(c).unwrap().boot_after, None);
+
+    let q = QemuRuntimeManager::new();
+    assert!(!q.is_shutting_down(a));
+    assert!(!q.all_vms_shutting_down());
+}

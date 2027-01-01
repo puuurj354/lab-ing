@@ -451,13 +451,15 @@ pub fn build_qemu_network_and_machine_args(
     default_nic_model: &str,
     kvm_available: bool,
 ) -> (String, Vec<String>, Vec<bool>) {
-    network_args_for_slot(lab,node,default_nic_model,kvm_available,node.id)
+    network_args_for_slot(lab, node, default_nic_model, kvm_available, node.id)
 }
+
 pub(super) fn network_args_for_slot(
     lab: &Lab,
     node: &Node,
     default_nic_model: &str,
-    kvm_available: bool,slot:u32,
+    kvm_available: bool,
+    slot: u32,
 ) -> (String, Vec<String>, Vec<bool>) {
     let effective_nic = node
         .qemu_nic_model

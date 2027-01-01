@@ -21,6 +21,7 @@ pub struct RealConsoleDrawerState {
     pub history_idx: HashMap<u32, Option<usize>>,
     pub filter: String,
     pub split: bool,
+    pub compare_node_id: Option<u32>,
     pub font_size: f32,
 }
 
@@ -33,8 +34,9 @@ impl Default for RealConsoleDrawerState {
             inputs: HashMap::new(),
             histories: HashMap::new(),
             history_idx: HashMap::new(),
-            filter:String::new(),
-            split:false,
+            filter: String::new(),
+            split: false,
+            compare_node_id: None,
             font_size: 12.0,
         }
     }
@@ -62,7 +64,8 @@ impl RealConsoleDrawerState {
     pub fn reset(&mut self) {
         self.open = false;
         self.filter.clear();
-        self.split=false;
+        self.split = false;
+        self.compare_node_id = None;
         self.tabs.clear();
         self.active_node_id = None;
         self.inputs.clear();
@@ -475,70 +478,134 @@ pub fn render_real_console_window(
                     .unwrap_or((false, Vec::new()))
             };
 
-            let other=state.tabs.iter().copied().find(|id|*id!=active_id);
-            ui.horizontal(|ui|{
-                ui.add(egui::TextEdit::singleline(&mut state.filter).hint_text("Search output").desired_width(180.));
-                if other.is_some(){ui.checkbox(&mut state.split,"Compare tabs");}
-            });
-            let filter=state.filter.to_lowercase();
-            let render=|ui:&mut egui::Ui,id:u32,lines:&[String]|{
+            // ---- Output Filter & Split-Tab Compare Bar ----
+            let other_tabs: Vec<u32> = state
+                .tabs
+                .iter()
+                .copied()
+                .filter(|id| *id != active_id)
+                .collect();
+            let other = state
+                .compare_node_id
+                .filter(|id| other_tabs.contains(id))
+                .or_else(|| other_tabs.first().copied());
+            state.compare_node_id = other;
 
-            egui::Frame::new()
-                .fill(p.term_bg)
-                .stroke(Stroke::new(1.0_f32, p.border))
-                .corner_radius(CornerRadius::same(7))
-                .inner_margin(Margin::same(10))
-                .show(ui, |ui| {
-                    let scroll_h = (ui.available_height() - 38.0).max(140.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt(("real_cons_scroll", id))
-                        .max_height(scroll_h)
-                        .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            if lines.is_empty() {
-                                ui.label(
-                                    RichText::new(
-                                        "Waiting for console output… press Enter to wake the prompt.",
-                                    )
-                                    .monospace()
-                                    .size(state.font_size)
-                                    .color(p.fg_dim),
-                                );
-                            } else {
-                                for line in lines.iter().filter(|s|filter.is_empty()||s.to_lowercase().contains(&filter)) {
-                                    let col = if line.starts_with("[Lab-ing")
-                                        || line.starts_with("$ ")
-                                    {
-                                        p.term_prompt
-                                    } else if line.contains("error")
-                                        || line.contains("Error")
-                                        || line.contains("failed")
-                                    {
-                                        Color32::from_rgb(0xFB, 0x71, 0x85)
-                                    } else {
-                                        p.term_fg
-                                    };
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.filter)
+                        .hint_text("Search output…")
+                        .desired_width(180.0),
+                );
+                if !state.filter.is_empty() && ui.small_button("×").on_hover_text("Clear filter").clicked() {
+                    state.filter.clear();
+                }
+                if other.is_some() {
+                    ui.checkbox(&mut state.split, "Compare tabs");
+                    if state.split && other_tabs.len() > 1 {
+                        let cmp_label = other
+                            .and_then(|id| lab.node(id))
+                            .map(|n| n.name.as_str())
+                            .unwrap_or("Offline");
+                        egui::ComboBox::from_id_salt("real_cons_compare_pick")
+                            .selected_text(cmp_label)
+                            .width(110.0)
+                            .show_ui(ui, |ui| {
+                                for &tid in &other_tabs {
+                                    let tname = lab
+                                        .node(tid)
+                                        .map(|n| n.name.as_str())
+                                        .unwrap_or("Offline");
+                                    ui.selectable_value(&mut state.compare_node_id, Some(tid), tname);
+                                }
+                            });
+                    }
+                }
+            });
+            let filter = state.filter.to_lowercase();
+            let render_viewport = |ui: &mut egui::Ui, id: u32, lines: &[String]| {
+                egui::Frame::new()
+                    .fill(p.term_bg)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        let scroll_h = (ui.available_height() - 38.0).max(140.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt(("real_cons_scroll", id))
+                            .max_height(scroll_h)
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                if lines.is_empty() {
                                     ui.label(
-                                        RichText::new(line)
+                                        RichText::new(
+                                            "Waiting for console output… press Enter to wake the prompt.",
+                                        )
+                                        .monospace()
+                                        .size(state.font_size)
+                                        .color(p.fg_dim),
+                                    );
+                                } else {
+                                    let mut matched = 0usize;
+                                    for line in lines.iter().filter(|s| {
+                                        filter.is_empty() || s.to_lowercase().contains(&filter)
+                                    }) {
+                                        matched += 1;
+                                        let col = if line.starts_with("[Lab-ing")
+                                            || line.starts_with("$ ")
+                                        {
+                                            p.term_prompt
+                                        } else if line.contains("error")
+                                            || line.contains("Error")
+                                            || line.contains("failed")
+                                        {
+                                            Color32::from_rgb(0xFB, 0x71, 0x85)
+                                        } else {
+                                            p.term_fg
+                                        };
+                                        ui.label(
+                                            RichText::new(line)
+                                                .monospace()
+                                                .size(state.font_size)
+                                                .color(col),
+                                        );
+                                    }
+                                    if matched == 0 {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "No lines match '{}' ({} total lines).",
+                                                state.filter,
+                                                lines.len()
+                                            ))
                                             .monospace()
                                             .size(state.font_size)
-                                            .color(col),
-                                    );
+                                            .color(p.fg_dim),
+                                        );
+                                    }
                                 }
-                            }
-                        });
-                });
-
+                            });
+                    });
             };
-            if let Some(other)=other.filter(|_|state.split){
-                let other_lines=qemu.serial_lines_snapshot(other).or_else(||docker.console_lines_snapshot(other)).unwrap_or_default().1;
-                ui.columns(2,|cols|{
-                    cols[0].small(format!("{} · active",node.name));
-                    cols[1].small(format!("{} · view only",lab.node(other).map(|n|n.name.as_str()).unwrap_or("Offline")));
-                    render(&mut cols[0],active_id,&lines);render(&mut cols[1],other,&other_lines);
+            if let Some(other_id) = state.compare_node_id.filter(|_| state.split) {
+                let other_lines = qemu
+                    .serial_lines_snapshot(other_id)
+                    .or_else(|| docker.console_lines_snapshot(other_id))
+                    .unwrap_or_default()
+                    .1;
+                let other_name = lab
+                    .node(other_id)
+                    .map(|n| n.name.as_str())
+                    .unwrap_or("Offline");
+                ui.columns(2, |cols| {
+                    cols[0].small(format!("{} · active", node.name));
+                    cols[1].small(format!("{other_name} · view only"));
+                    render_viewport(&mut cols[0], active_id, &lines);
+                    render_viewport(&mut cols[1], other_id, &other_lines);
                 });
-            }else{render(ui,active_id,&lines);}
+            } else {
+                render_viewport(ui, active_id, &lines);
+            }
             ui.add_space(SP_XS);
 
             // ---- Interactive Command Input with History ----
